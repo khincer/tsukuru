@@ -2,9 +2,190 @@ openapi: 3.1.0
 info:
   title: Tsukuru Node protocol
   version: 0.0.1
-paths: {}
+security:
+  - bearer: []
+paths:
+  /api/v1/approvals:
+    get:
+      operationId: listApprovals
+      summary: Pending approvals, deduped by permission id (newest asked wins)
+      security: [{bearer: []}]
+      parameters:
+        - {name: state, in: query, required: false, schema: {type: string, enum: [pending]}}
+      responses:
+        '200': {description: Snapshot at as_of_seq, content: {application/json: {schema: {$ref: '#/components/schemas/ApprovalsResponse'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+  /api/v1/approvals/{permission_id}/reply:
+    post:
+      operationId: replyApproval
+      summary: Answer a permission request; the state is the command state at response time
+      security: [{bearer: []}]
+      parameters:
+        - {name: permission_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ReplyRequest'}}}
+      responses:
+        '200': {description: A command that ends REJECTED (already_resolved) or FAILED is still 200, content: {application/json: {schema: {$ref: '#/components/schemas/ReplyResponse'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+  /api/v1/sessions:
+    get:
+      operationId: listSessions
+      summary: Provider sessions with their latest known status
+      security: [{bearer: []}]
+      responses:
+        '200': {description: Sessions at as_of_seq, content: {application/json: {schema: {$ref: '#/components/schemas/SessionsResponse'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+  /api/v1/events:
+    get:
+      operationId: listEvents
+      summary: A page of the event log, seq > from_seq ascending
+      security: [{bearer: []}]
+      parameters:
+        - {name: from_seq, in: query, required: false, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 1000, default: 500}, description: Values above 1000 are capped}
+      responses:
+        '200': {description: as_of_seq is at least the last returned seq, content: {application/json: {schema: {$ref: '#/components/schemas/EventsResponse'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+  /api/v1/sessions/{session_id}/prompt:
+    post:
+      operationId: promptSession
+      summary: Record the prompt and send it to the provider; does not wait for the run
+      security: [{bearer: []}]
+      parameters:
+        - {name: session_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/PromptRequest'}}}
+      responses:
+        '202': {description: 'Accepted, no body'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+  /api/v1/sessions/{session_id}/abort:
+    post:
+      operationId: abortSession
+      summary: Cancel the session's open command, then abort the provider run
+      security: [{bearer: []}]
+      parameters:
+        - {name: session_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, additionalProperties: false}}}
+      responses:
+        '204': {description: 'Aborted, no body'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
 components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer}
+  responses:
+    Error:
+      description: Error envelope; error.code is stable
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
   schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [bad_request, unauthorized, host_forbidden, origin_forbidden, not_found, method_not_allowed,
+                unsupported_media_type, payload_too_large, unknown_permission, provider_error, internal]
+            message: {type: string, minLength: 1}
+    Approval:
+      type: object
+      additionalProperties: false
+      required: [permission_id, session_id, asked_seq]
+      properties:
+        permission_id: {type: string, minLength: 1}
+        session_id: {type: string, minLength: 1}
+        asked_seq: {type: integer, minimum: 1}
+        raw: {type: object}
+        command_id: {type: string, minLength: 1}
+        command_state: {$ref: '#/components/schemas/CommandState'}
+    ApprovalsResponse:
+      type: object
+      additionalProperties: false
+      required: [as_of_seq, approvals]
+      properties:
+        as_of_seq: {type: integer, minimum: 0}
+        approvals: {type: array, items: {$ref: '#/components/schemas/Approval'}}
+    ReplyRequest:
+      type: object
+      additionalProperties: false
+      required: [reply]
+      properties:
+        reply: {$ref: '#/components/schemas/Reply'}
+    ReplyResponse:
+      type: object
+      additionalProperties: false
+      required: [command_id, state]
+      properties:
+        command_id: {type: string, minLength: 1}
+        state: {$ref: '#/components/schemas/CommandState'}
+        reason: {type: string}
+    Session:
+      type: object
+      additionalProperties: false
+      required: [id, project_id, directory, title, updated, status]
+      properties:
+        id: {type: string, minLength: 1}
+        project_id: {type: string}
+        directory: {type: string}
+        title: {type: string}
+        updated: {type: integer, minimum: 0}
+        status: {type: string, enum: [busy, idle, unknown]}
+    SessionsResponse:
+      type: object
+      additionalProperties: false
+      required: [as_of_seq, sessions]
+      properties:
+        as_of_seq: {type: integer, minimum: 0}
+        sessions: {type: array, items: {$ref: '#/components/schemas/Session'}}
+    EventsResponse:
+      type: object
+      additionalProperties: false
+      required: [events, as_of_seq]
+      properties:
+        events: {type: array, items: {$ref: '#/components/schemas/Event'}}
+        as_of_seq: {type: integer, minimum: 0}
+    PromptRequest:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text: {type: string, minLength: 1}
     Event:
       oneOf:
         - $ref: '#/components/schemas/EventCommandTransitioned'

@@ -1,0 +1,259 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+
+	"tsukuru/node/internal/commands"
+	"tsukuru/node/internal/events"
+	"tsukuru/node/internal/provider"
+)
+
+const (
+	prefix       = "/api/v1"
+	maxBody      = 64 << 10 // POST bodies
+	defaultLimit = 500      // GET /events page size
+	maxLimit     = 1000
+)
+
+// postTimeout bounds a mutating handler, which runs on a context detached from the
+// client: a closed tab must not strand a command in DISPATCHED, but a hung provider
+// must not hold the handler (and Service.mu) forever. It exceeds the adapter's 10s
+// REST timeout so the FAILED / node.error step still gets written.
+var postTimeout = 30 * time.Second
+
+type handlers struct {
+	svc *commands.Service
+	st  *events.Store
+	p   provider.Provider
+	log *slog.Logger
+}
+
+// New builds the REST API over the service, the store and the provider.
+func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider) *Server {
+	if c.Log == nil {
+		c.Log = slog.New(slog.DiscardHandler)
+	}
+	h := &handlers{svc, st, p, c.Log}
+	m := newMux()
+	route(m, "GET", prefix+"/approvals", h.approvals)
+	route(m, "POST", prefix+"/approvals/{permission_id}/reply", h.reply)
+	route(m, "GET", prefix+"/sessions", h.sessions)
+	route(m, "GET", prefix+"/events", h.eventsPage)
+	route(m, "POST", prefix+"/sessions/{session_id}/prompt", h.prompt)
+	route(m, "POST", prefix+"/sessions/{session_id}/abort", h.abort)
+	return newServer(c, m)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+// fail maps an error to the envelope. Unknown permission is 404, a failed provider call
+// 502, anything else 500 with no detail (the cause goes to the log only).
+func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, commands.ErrUnknownPermission) {
+		writeErr(w, 404, "unknown_permission", "unknown permission")
+		return
+	}
+	h.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	if errors.Is(err, commands.ErrProvider) {
+		writeErr(w, 502, "provider_error", "provider call failed")
+		return
+	}
+	writeErr(w, 500, "internal", "internal error")
+}
+
+// readJSON decodes the single JSON value of a POST body into v: application/json only,
+// at most maxBody bytes, no unknown fields, no trailing data. It writes the error itself.
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		writeErr(w, 415, "unsupported_media_type", "Content-Type must be application/json")
+		return false
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	d.DisallowUnknownFields()
+	err := d.Decode(v)
+	if err == nil {
+		if _, err = d.Token(); err == io.EOF { // reading to EOF also lets the server notice a vanished client
+			return true
+		} else if err == nil {
+			err = errors.New("trailing data after the JSON value")
+		}
+	}
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeErr(w, 413, "payload_too_large", "request body over 64 KiB")
+	} else {
+		writeErr(w, 400, "bad_request", "invalid request body: "+err.Error())
+	}
+	return false
+}
+
+// intParam reads an optional integer query parameter >= lo.
+func intParam(q url.Values, name string, def, lo int64) (int64, error) {
+	if !q.Has(name) {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(q.Get(name), 10, 64)
+	if err != nil || n < lo {
+		return 0, fmt.Errorf("%s must be an integer >= %d", name, lo)
+	}
+	return n, nil
+}
+
+// detached returns a context that outlives the client but not postTimeout.
+func detached(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), postTimeout)
+}
+
+func (h *handlers) approvals(w http.ResponseWriter, r *http.Request) {
+	if q := r.URL.Query(); q.Has("state") && q.Get("state") != "pending" {
+		writeErr(w, 400, "bad_request", "state must be pending")
+		return
+	}
+	asOf, out, err := h.st.Pending(r.Context())
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, struct {
+		AsOf      int64             `json:"as_of_seq"`
+		Approvals []events.Approval `json:"approvals"`
+	}{asOf, out})
+}
+
+func (h *handlers) reply(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Reply provider.Reply `json:"reply"`
+	}
+	if !readJSON(w, r, &b) {
+		return
+	}
+	if b.Reply != provider.Once && b.Reply != provider.Reject {
+		writeErr(w, 400, "bad_request", "reply must be once or reject")
+		return
+	}
+	ctx, cancel := detached(r)
+	defer cancel()
+	id, err := h.svc.Approve(ctx, r.PathValue("permission_id"), b.Reply)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	// the state at response time: the winner is typically ACKNOWLEDGED, SUCCEEDED shows up later on the stream
+	last, ok, err := h.st.Latest(ctx, id)
+	if err == nil && !ok {
+		err = errors.New("api: command has no transition")
+	}
+	var p struct{ State, Reason string }
+	if err == nil {
+		err = json.Unmarshal(last.Payload, &p)
+	}
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, struct {
+		CommandID string `json:"command_id"`
+		State     string `json:"state"`
+		Reason    string `json:"reason,omitempty"`
+	}{id, p.State, p.Reason})
+}
+
+func (h *handlers) sessions(w http.ResponseWriter, r *http.Request) {
+	ss, err := h.p.Sessions(r.Context())
+	if err != nil {
+		h.fail(w, r, fmt.Errorf("%w: %w", commands.ErrProvider, err))
+		return
+	}
+	asOf, status, err := h.st.SessionStatus(r.Context())
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	type view struct {
+		provider.Session
+		Status string `json:"status"`
+	}
+	out := make([]view, len(ss))
+	for i, s := range ss {
+		st := status[s.ID]
+		if st != "busy" && st != "idle" { // retry and anything new read as unknown
+			st = "unknown"
+		}
+		out[i] = view{s, st}
+	}
+	writeJSON(w, 200, struct {
+		AsOf     int64  `json:"as_of_seq"`
+		Sessions []view `json:"sessions"`
+	}{asOf, out})
+}
+
+func (h *handlers) eventsPage(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, err := intParam(q, "from_seq", 0, 0)
+	limit, err2 := intParam(q, "limit", defaultLimit, 1) // 0 would mean unbounded to the store
+	if err = errors.Join(err, err2); err != nil {
+		writeErr(w, 400, "bad_request", err.Error())
+		return
+	}
+	evs, err := h.st.ReadN(r.Context(), from, int(min(limit, maxLimit)))
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	head, err := h.st.Head(r.Context()) // after the page, so as_of_seq >= every returned seq
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, struct {
+		Events []events.Event `json:"events"`
+		AsOf   int64          `json:"as_of_seq"`
+	}{evs, head})
+}
+
+func (h *handlers) prompt(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Text string `json:"text"`
+	}
+	if !readJSON(w, r, &b) {
+		return
+	}
+	if b.Text == "" {
+		writeErr(w, 400, "bad_request", "text must not be empty")
+		return
+	}
+	ctx, cancel := detached(r)
+	defer cancel()
+	if err := h.svc.Prompt(ctx, r.PathValue("session_id"), b.Text); err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (h *handlers) abort(w http.ResponseWriter, r *http.Request) {
+	if !readJSON(w, r, &struct{}{}) {
+		return
+	}
+	ctx, cancel := detached(r)
+	defer cancel()
+	if err := h.svc.Abort(ctx, r.PathValue("session_id")); err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

@@ -1,0 +1,176 @@
+// Command tsukuru is the Node: it wires config, store, service, provider and the
+// loopback API, and serves until it is signalled.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"syscall"
+	"time"
+
+	"tsukuru/node/internal/api"
+	"tsukuru/node/internal/commands"
+	"tsukuru/node/internal/config"
+	"tsukuru/node/internal/events"
+	"tsukuru/node/internal/provider"
+	"tsukuru/node/internal/provider/fake"
+	"tsukuru/node/internal/provider/opencode"
+)
+
+// shutdownTimeout covers the slowest detached POST (30s) plus slack. It is a
+// variable so a test can shorten it.
+var shutdownTimeout = 35 * time.Second
+
+// newProvider builds the provider TSUKURU_PROVIDER selects. It is a variable so a
+// test can substitute one that observes the startup order.
+var newProvider = func() (provider.Provider, error) {
+	if config.Provider() == "fake" {
+		return fake.New(), nil
+	}
+	return opencode.New(opencode.NewConfig(config.OpenCodeURL(), config.OpenCodePassword()))
+}
+
+var tokenRe = regexp.MustCompile(`^[A-Za-z0-9_-]{32,}$`)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+// loopbackAddr refuses anything but a loopback IP literal with a port: a name could
+// resolve elsewhere, and P0 has no opt-out.
+func loopbackAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("TSUKURU_ADDR: %w", err)
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("TSUKURU_ADDR host %q is not a loopback IP literal", host)
+	}
+	return nil
+}
+
+// newToken validates the supplied token, or generates 32 random bytes (base64url).
+// Errors never echo the token.
+func newToken(supplied string) (tok string, generated bool, err error) {
+	if supplied != "" {
+		if !tokenRe.MatchString(supplied) {
+			return "", false, errors.New("TSUKURU_TOKEN must match " + tokenRe.String())
+		}
+		return supplied, false, nil
+	}
+	b := make([]byte, 32)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b), true, nil
+}
+
+// run is the Node. It returns 0 after a clean shutdown, 2 for a configuration
+// refused before anything was opened, and 1 for any runtime failure. Cancelling ctx
+// is the shutdown signal.
+func run(ctx context.Context, stderr io.Writer) int {
+	log := slog.New(slog.NewTextHandler(stderr, nil))
+	refuse := func(err error) int { log.Error("config", "err", err); return 2 }
+	fail := func(what string, err error) int { log.Error(what, "err", err); return 1 }
+
+	// 1. Everything that can be refused without side effects.
+	addr := config.Addr()
+	if err := loopbackAddr(addr); err != nil {
+		return refuse(err)
+	}
+	tok, generated, err := newToken(config.Token())
+	if err != nil {
+		return refuse(err)
+	}
+	dbPath, err := config.DBPath()
+	if err != nil {
+		return refuse(err)
+	}
+	p, err := newProvider()
+	if err != nil {
+		return refuse(err)
+	}
+
+	// 2. The store.
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return fail("db dir", err)
+	}
+	st, err := events.Open(dbPath)
+	if err != nil {
+		return fail("open store", err)
+	}
+	keepStore := false
+	defer func() {
+		if !keepStore {
+			st.Close()
+		}
+	}()
+
+	// 3. Connect BEFORE listening: an unreachable OpenCode leaves nothing bound and prints no token.
+	root, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch, err := p.Connect(root)
+	if err != nil {
+		return fail("provider", err)
+	}
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fail("listen", err)
+	}
+
+	// 4. Serve. The Port is the one actually bound: Host and Origin are checked against it.
+	svc := commands.New(st, p, time.Now)
+	runErr := make(chan error, 1)
+	go func() { runErr <- svc.Run(root, ch) }()
+	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: config.AllowedOrigins(), Log: log}, svc, st, p)
+	srv := &http.Server{
+		Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, // no Read/WriteTimeout: WS is hijacked
+		BaseContext: func(net.Listener) context.Context { return root },
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(l) }()
+	url := "http://" + l.Addr().String() + "/"
+	if generated {
+		url += "#token=" + tok // the only place a token is ever printed
+	}
+	fmt.Fprintln(stderr, "tsukuru: open", url)
+
+	code, runDone := 0, false
+	select {
+	case <-ctx.Done():
+	case err := <-runErr: // Run only returns early on a store failure: fatal
+		runDone = true
+		if ctx.Err() == nil {
+			code = fail("service stopped", err)
+		}
+	case err := <-serveErr:
+		code = fail("server stopped", err)
+	}
+
+	// 5. Shutdown: cancel, drain HTTP (covers detached POSTs), drain WS handlers, wait for Run, close the store.
+	cancel()
+	sctx, stop := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer stop()
+	if err := srv.Shutdown(sctx); err != nil {
+		srv.Close()
+		keepStore = true // a handler may still be writing; SQLite is crash-safe
+		return fail("shutdown", err)
+	}
+	h.Wait()
+	if !runDone {
+		<-runErr
+	}
+	return code
+}

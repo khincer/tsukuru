@@ -1,0 +1,795 @@
+package api
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"tsukuru/node/internal/commands"
+	"tsukuru/node/internal/events"
+	"tsukuru/node/internal/provider"
+	"tsukuru/node/internal/provider/fake"
+	"tsukuru/node/internal/schematest"
+)
+
+var ctx = context.Background()
+
+// rig is the real handlers over an in-memory store, the real service and the fake provider.
+type rig struct {
+	t   *testing.T
+	srv *Server
+	st  *events.Store
+	svc *commands.Service
+	f   *fake.Fake
+	p   provider.Provider
+}
+
+func newRig(t *testing.T, wrap ...func(*fake.Fake) provider.Provider) *rig {
+	t.Helper()
+	st, err := events.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	f := fake.New()
+	var p provider.Provider = f
+	if len(wrap) > 0 && wrap[0] != nil {
+		p = wrap[0](f)
+	}
+	svc := commands.New(st, p, func() time.Time { return time.Unix(0, 0) })
+	return &rig{t, New(cfg(), svc, st, p), st, svc, f, p}
+}
+
+// call sends an authenticated request through the full chain. POSTs default to a JSON
+// content type; a kv pair with an empty value removes that header.
+func (g *rig) call(method, path, body string, kv ...string) *httptest.ResponseRecorder {
+	g.t.Helper()
+	r := httptest.NewRequest(method, base+"/api/v1"+path, strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+tok)
+	if method == "POST" {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	for i := 0; i < len(kv); i += 2 {
+		if kv[i+1] == "" {
+			r.Header.Del(kv[i])
+		} else {
+			r.Header.Set(kv[i], kv[i+1])
+		}
+	}
+	rec := httptest.NewRecorder()
+	g.srv.ServeHTTP(rec, r)
+	return rec
+}
+
+// want asserts the status and that the body is JSON valid against the named schema
+// (schema "" means an empty body).
+func (g *rig) want(rec *httptest.ResponseRecorder, status int, schema string) {
+	g.t.Helper()
+	if rec.Code != status {
+		g.t.Fatalf("status %d, want %d (body %q)", rec.Code, status, rec.Body)
+	}
+	if schema == "" {
+		if rec.Body.Len() != 0 {
+			g.t.Fatalf("status %d should have an empty body, got %q", status, rec.Body)
+		}
+		return
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		g.t.Fatalf("content-type %q, want application/json", ct)
+	}
+	if err := schematest.Valid(g.t, schema, rec.Body.Bytes()); err != nil {
+		g.t.Fatalf("body does not match %s: %v\n%s", schema, err, rec.Body)
+	}
+}
+
+func (g *rig) wantErr(rec *httptest.ResponseRecorder, status int, code string) {
+	g.t.Helper()
+	g.want(rec, status, "Error")
+	var e struct{ Error struct{ Code string } }
+	decode(g.t, rec, &e)
+	if e.Error.Code != code {
+		g.t.Fatalf("error code %q, want %q (body %q)", e.Error.Code, code, rec.Body)
+	}
+}
+
+func decode(t *testing.T, rec *httptest.ResponseRecorder, v any) {
+	t.Helper()
+	if err := json.Unmarshal(rec.Body.Bytes(), v); err != nil {
+		t.Fatalf("body %q: %v", rec.Body, err)
+	}
+}
+
+func (g *rig) ingest(evs ...provider.Event) {
+	g.t.Helper()
+	for _, ev := range evs {
+		if err := g.svc.Ingest(ctx, ev); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+}
+
+func asked(pid, sid string) provider.Event {
+	return provider.Event{Type: provider.PermissionAsked, SessionID: sid, PermissionID: pid, Raw: []byte(`{"tool":"bash"}`)}
+}
+
+func replied(pid, sid string) provider.Event {
+	return provider.Event{Type: provider.PermissionReplied, SessionID: sid, PermissionID: pid}
+}
+
+func sessStatus(sid, typ string) provider.Event {
+	return provider.Event{Type: provider.SessionStatus, SessionID: sid, Raw: []byte(`{"status":{"type":"` + typ + `"}}`)}
+}
+
+// seed appends n schema-valid events straight to the log.
+func (g *rig) seed(n int) {
+	g.t.Helper()
+	for i := 0; i < n; i++ {
+		if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "node.abort", SessionID: "s1", Payload: []byte(`{"session_id":"s1"}`)}); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+}
+
+func (g *rig) log() []events.Event {
+	g.t.Helper()
+	evs, err := g.st.Read(ctx, 0)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return evs
+}
+
+// eventually waits (bounded) for an event of the log to satisfy ok.
+func (g *rig) eventually(what string, ok func(events.Event) bool) {
+	g.t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if slices.ContainsFunc(g.log(), ok) {
+			return
+		}
+	}
+	g.t.Fatalf("%s never happened; log: %+v", what, g.log())
+}
+
+type abortFails struct{ *fake.Fake }
+
+func (abortFails) Abort(context.Context, string) error { return errors.New("boom-secret") }
+
+type row struct {
+	method, path, body string
+	hdr                []string
+	setup              func(*rig)
+	wrap               func(*fake.Fake) provider.Provider
+	status             int
+	code               string // error code; "" for a 2xx
+	resp               string // response schema of a 2xx with a body
+	req                string // when set: the body is schema-valid exactly when the status is < 400
+}
+
+func TestStatusCodes(t *testing.T) {
+	const limit = 64 << 10
+	text := func(n int) string { return `{"text":"` + strings.Repeat("a", n) + `"}` } // n+11 bytes
+	ct := func(v string) []string { return []string{"Content-Type", v} }
+	asked1 := func(g *rig) { g.ingest(asked("per_1", "s1")) }
+	closed := func(g *rig) { g.st.Close() }
+	promptFails := func(g *rig) {
+		g.f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom-secret") }
+	}
+	sessionsFail := func(g *rig) { g.f.SessionsErr = errors.New("boom-secret") }
+	once, post := `{"reply":"once"}`, "POST"
+	for _, tc := range []row{
+		{path: "/approvals", status: 200, resp: "ApprovalsResponse"},
+		{path: "/approvals?state=pending", status: 200, resp: "ApprovalsResponse"},
+		{path: "/approvals?state=all", status: 400, code: "bad_request"},
+		{path: "/approvals?state=", status: 400, code: "bad_request"},
+		{path: "/events?from_seq=0&limit=10", status: 200, resp: "EventsResponse"},
+		{path: "/events?from_seq=abc", status: 400, code: "bad_request"},
+		{path: "/events?from_seq=-1", status: 400, code: "bad_request"},
+		{path: "/events?from_seq=99999999999999999999", status: 400, code: "bad_request"},
+		{path: "/events?limit=abc", status: 400, code: "bad_request"},
+		{path: "/events?limit=0", status: 400, code: "bad_request"},
+		{path: "/events?limit=-5", status: 400, code: "bad_request"},
+		{path: "/sessions", status: 200, resp: "SessionsResponse"},
+		{path: "/sessions", setup: sessionsFail, status: 502, code: "provider_error"},
+
+		{method: post, path: "/approvals/per_1/reply", body: once, setup: asked1, status: 200, resp: "ReplyResponse", req: "ReplyRequest"},
+		{method: post, path: "/approvals/per_1/reply", body: `{"reply":"reject"}`, setup: asked1, status: 200, resp: "ReplyResponse", req: "ReplyRequest"},
+		{method: post, path: "/approvals/per_1/reply", body: once, hdr: ct("application/json; charset=utf-8"), setup: asked1, status: 200, resp: "ReplyResponse"},
+		{method: post, path: "/approvals/per_1/reply", body: `{"reply":"always"}`, setup: asked1, status: 400, code: "bad_request", req: "ReplyRequest"},
+		{method: post, path: "/approvals/per_1/reply", body: `{}`, setup: asked1, status: 400, code: "bad_request", req: "ReplyRequest"},
+		{method: post, path: "/approvals/per_1/reply", body: `{"reply":"once","x":1}`, setup: asked1, status: 400, code: "bad_request", req: "ReplyRequest"},
+		{method: post, path: "/approvals/per_1/reply", body: `{"reply":`, setup: asked1, status: 400, code: "bad_request"},
+		{method: post, path: "/approvals/per_1/reply", body: ``, setup: asked1, status: 400, code: "bad_request"},
+		{method: post, path: "/approvals/per_1/reply", body: once + ` {}`, setup: asked1, status: 400, code: "bad_request"},
+		{method: post, path: "/approvals/per_1/reply", body: once, hdr: ct("text/plain"), setup: asked1, status: 415, code: "unsupported_media_type"},
+		{method: post, path: "/approvals/per_1/reply", body: once, hdr: ct(""), setup: asked1, status: 415, code: "unsupported_media_type"},
+		{method: post, path: "/approvals/per_1/reply", body: text(limit), setup: asked1, status: 413, code: "payload_too_large"},
+		{method: post, path: "/approvals/per_x/reply", body: once, status: 404, code: "unknown_permission"},
+		{method: post, path: "/approvals/per_1/reply", body: once, setup: closed, status: 500, code: "internal"},
+		{path: "/approvals", setup: closed, status: 500, code: "internal"},
+
+		{method: post, path: "/sessions/s1/prompt", body: `{"text":"hi"}`, status: 202, req: "PromptRequest"},
+		{method: post, path: "/sessions/s1/prompt", body: text(limit - 11), status: 202, req: "PromptRequest"}, // exactly 64 KiB
+		{method: post, path: "/sessions/s1/prompt", body: text(limit - 10), status: 413, code: "payload_too_large"},
+		{method: post, path: "/sessions/s1/prompt", body: `{"text":""}`, status: 400, code: "bad_request", req: "PromptRequest"},
+		{method: post, path: "/sessions/s1/prompt", body: `{}`, status: 400, code: "bad_request", req: "PromptRequest"},
+		{method: post, path: "/sessions/s1/prompt", body: `{"text":5}`, status: 400, code: "bad_request", req: "PromptRequest"},
+		{method: post, path: "/sessions/s1/prompt", body: `{"text":"hi","x":1}`, status: 400, code: "bad_request", req: "PromptRequest"},
+		{method: post, path: "/sessions/s1/prompt", body: `{"text":"hi"}`, hdr: ct("text/plain"), status: 415, code: "unsupported_media_type"},
+		{method: post, path: "/sessions/s1/prompt", body: `{"text":"hi"}`, setup: promptFails, status: 502, code: "provider_error"},
+		{method: post, path: "/sessions/s1/prompt", body: `{"text":"hi"}`, setup: closed, status: 500, code: "internal"},
+
+		{method: post, path: "/sessions/s1/abort", body: `{}`, status: 204},
+		{method: post, path: "/sessions/s1/abort", body: `{}`, hdr: ct("text/plain"), status: 415, code: "unsupported_media_type"},
+		{method: post, path: "/sessions/s1/abort", body: `{"x":1}`, status: 400, code: "bad_request"},
+		{method: post, path: "/sessions/s1/abort", body: ``, status: 400, code: "bad_request"},
+		{method: post, path: "/sessions/s1/abort", body: text(limit - 10), status: 413, code: "payload_too_large"},
+		{method: post, path: "/sessions/s1/abort", body: `{}`, wrap: func(f *fake.Fake) provider.Provider { return abortFails{f} }, status: 502, code: "provider_error"},
+	} {
+		method := cmp.Or(tc.method, "GET")
+		name := method + " " + tc.path + " " + strings.Join(tc.hdr, "=") + " " + tc.body[:min(len(tc.body), 30)]
+		t.Run(name, func(t *testing.T) {
+			g := newRig(t, tc.wrap)
+			if tc.setup != nil {
+				tc.setup(g)
+			}
+			rec := g.call(method, tc.path, tc.body, tc.hdr...)
+			if tc.code != "" {
+				g.wantErr(rec, tc.status, tc.code)
+			} else {
+				g.want(rec, tc.status, tc.resp)
+			}
+			for _, leak := range []string{"boom-secret", "database is closed"} {
+				if strings.Contains(rec.Body.String(), leak) {
+					t.Fatalf("error body leaks internals: %q", rec.Body)
+				}
+			}
+			if tc.req != "" {
+				if err := schematest.Valid(t, tc.req, []byte(tc.body)); (err == nil) != (tc.status < 400) {
+					t.Fatalf("status %d but request schema %s says %v", tc.status, tc.req, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRouting(t *testing.T) {
+	g := newRig(t)
+	for path, allow := range map[string]string{
+		"/approvals": "GET", "/approvals/x/reply": "POST", "/sessions": "GET",
+		"/events": "GET", "/sessions/x/prompt": "POST", "/sessions/x/abort": "POST",
+	} {
+		rec := g.call("PUT", path, "")
+		g.wantErr(rec, 405, "method_not_allowed")
+		if got := rec.Header().Get("Allow"); got != allow {
+			t.Errorf("%s: Allow %q, want %q", path, got, allow)
+		}
+	}
+	// an unknown route answers the envelope through New, not the stdlib plain-text 404
+	g.wantErr(g.call("GET", "/nope", ""), 404, "not_found")
+	g.wantErr(g.call("POST", "/approvals/x/reply/extra", `{}`), 404, "not_found")
+}
+
+type approvalsBody struct {
+	AsOf      int64             `json:"as_of_seq"`
+	Approvals []events.Approval `json:"approvals"`
+}
+
+func (g *rig) approvals() approvalsBody {
+	g.t.Helper()
+	rec := g.call("GET", "/approvals", "")
+	g.want(rec, 200, "ApprovalsResponse")
+	var b approvalsBody
+	decode(g.t, rec, &b)
+	return b
+}
+
+func ids(as []events.Approval) (out []string) {
+	for _, a := range as {
+		out = append(out, a.PermissionID)
+	}
+	return out
+}
+
+type replyBody struct {
+	CommandID string `json:"command_id"`
+	State     string `json:"state"`
+	Reason    string `json:"reason"`
+}
+
+func (g *rig) reply(pid, r string) replyBody {
+	g.t.Helper()
+	rec := g.call("POST", "/approvals/"+pid+"/reply", `{"reply":"`+r+`"}`)
+	g.want(rec, 200, "ReplyResponse")
+	var b replyBody
+	decode(g.t, rec, &b)
+	return b
+}
+
+func TestApprovals(t *testing.T) {
+	t.Run("empty log", func(t *testing.T) {
+		if b := newRig(t).approvals(); b.AsOf != 0 || len(b.Approvals) != 0 {
+			t.Fatalf("%+v", b)
+		}
+	})
+	t.Run("dedup after restart", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"), asked("per_2", "s2"))
+		g.ingest(provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "per_1", Raw: []byte(`{"tool":"edit"}`)})
+		b := g.approvals()
+		if got := ids(b.Approvals); !slices.Equal(got, []string{"per_2", "per_1"}) { // by asked_seq
+			t.Fatalf("approvals %v, want [per_2 per_1]", got)
+		}
+		if a := b.Approvals[1]; a.AskedSeq != 3 || string(a.Raw) != `{"tool":"edit"}` || a.SessionID != "s1" || a.CommandID != "" {
+			t.Fatalf("newest asked must win: %+v", a)
+		}
+		if b.AsOf != 3 {
+			t.Fatalf("as_of_seq %d, want the log head 3", b.AsOf)
+		}
+	})
+	t.Run("resolved excluded", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"), asked("per_2", "s1"), replied("per_1", "s1"))
+		if b := g.approvals(); !slices.Equal(ids(b.Approvals), []string{"per_2"}) || b.AsOf != 3 {
+			t.Fatalf("%+v", b)
+		}
+	})
+	t.Run("failed command hidden", func(t *testing.T) {
+		g := newRig(t)
+		g.f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+		g.ingest(asked("per_1", "s1"), asked("per_2", "s1"))
+		if r := g.reply("per_1", "once"); r.State != "FAILED" {
+			t.Fatalf("reply %+v, want 200 FAILED", r)
+		}
+		if b := g.approvals(); !slices.Equal(ids(b.Approvals), []string{"per_2"}) {
+			t.Fatalf("a FAILED command must hide its approval: %v", ids(b.Approvals))
+		}
+	})
+	t.Run("open command shown with its state", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		r := g.reply("per_1", "once")
+		b := g.approvals()
+		if len(b.Approvals) != 1 || b.Approvals[0].CommandID != r.CommandID || b.Approvals[0].CommandState != "ACKNOWLEDGED" {
+			t.Fatalf("%+v vs reply %+v", b.Approvals, r)
+		}
+	})
+}
+
+func TestReplyBody(t *testing.T) {
+	t.Run("state at response time", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		r := g.reply("per_1", "once")
+		if r.State != "ACKNOWLEDGED" || r.Reason != "" || !strings.HasPrefix(r.CommandID, "cmd-") {
+			t.Fatalf("%+v: the winner answers at response time, SUCCEEDED comes later over the stream", r)
+		}
+		last := g.log()[len(g.log())-1]
+		if last.CorrelationID != r.CommandID || !strings.Contains(string(last.Payload), `"ACKNOWLEDGED"`) {
+			t.Fatalf("the response must be the latest transition of its command: %+v", last)
+		}
+		want := []fake.Call{{Method: "ReplyPermission", SessionID: "s1", PermissionID: "per_1", Reply: provider.Once}}
+		if !slices.Equal(g.f.Calls, want) {
+			t.Fatalf("calls %+v, want %+v", g.f.Calls, want)
+		}
+	})
+	t.Run("reject passes through", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_7", "s9"))
+		g.reply("per_7", "reject")
+		if c := g.f.Calls; len(c) != 1 || c[0].Reply != provider.Reject || c[0].SessionID != "s9" || c[0].PermissionID != "per_7" {
+			t.Fatalf("calls %+v", c)
+		}
+	})
+	t.Run("already resolved is data", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		first := g.reply("per_1", "once")
+		second := g.reply("per_1", "once")
+		if second.State != "REJECTED" || second.Reason != "already_resolved" || second.CommandID == first.CommandID {
+			t.Fatalf("first %+v second %+v", first, second)
+		}
+		if len(g.f.Calls) != 1 {
+			t.Fatalf("the loser must not reach the provider: %+v", g.f.Calls)
+		}
+	})
+	t.Run("provider failure is data", func(t *testing.T) {
+		g := newRig(t)
+		g.f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+		g.ingest(asked("per_1", "s1"))
+		if r := g.reply("per_1", "once"); r.State != "FAILED" || r.Reason != "" {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("unknown permission", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		rec := g.call("POST", "/approvals/per_x/reply", `{"reply":"once"}`)
+		g.wantErr(rec, 404, "unknown_permission")
+		if len(g.f.Calls) != 0 || len(g.log()) != 1 {
+			t.Fatalf("a 404 must create no command and reach no provider: calls %+v log %d", g.f.Calls, len(g.log()))
+		}
+	})
+}
+
+type eventsBody struct {
+	Events []events.Event `json:"events"`
+	AsOf   int64          `json:"as_of_seq"`
+}
+
+func (g *rig) page(query string) (b eventsBody) {
+	g.t.Helper()
+	rec := g.call("GET", "/events?"+query, "")
+	g.want(rec, 200, "EventsResponse")
+	decode(g.t, rec, &b)
+	return b
+}
+
+func seqs(evs []events.Event) (out []int64) {
+	for _, e := range evs {
+		out = append(out, e.Seq)
+	}
+	return out
+}
+
+func rng(lo, hi int64) (out []int64) {
+	for i := lo; i <= hi; i++ {
+		out = append(out, i)
+	}
+	return out
+}
+
+func TestEventsAsOfSeq(t *testing.T) {
+	g := newRig(t)
+	g.seed(5)
+	for _, tc := range []struct {
+		q    string
+		want []int64
+	}{
+		{"from_seq=1&limit=2", rng(2, 3)},
+		{"from_seq=3&limit=2", rng(4, 5)},
+		{"", rng(1, 5)},
+		{"from_seq=2", rng(3, 5)},
+		{"from_seq=5", nil}, // past the end
+		{"from_seq=99", nil},
+		{"limit=1", rng(1, 1)},
+	} {
+		b := g.page(tc.q)
+		if !slices.Equal(seqs(b.Events), tc.want) || b.AsOf != 5 {
+			t.Errorf("?%s: seqs %v as_of %d, want %v as_of 5", tc.q, seqs(b.Events), b.AsOf, tc.want)
+		}
+	}
+	t.Run("default and cap", func(t *testing.T) {
+		g := newRig(t)
+		g.seed(1200)
+		for _, tc := range []struct {
+			q        string
+			first, n int64
+		}{
+			{"", 1, 500}, {"limit=1000", 1, 1000}, {"limit=5000", 1, 1000}, {"limit=7&from_seq=1195", 1196, 5}, {"limit=7&from_seq=100", 101, 7},
+		} {
+			b := g.page(tc.q)
+			if !slices.Equal(seqs(b.Events), rng(tc.first, tc.first+tc.n-1)) || b.AsOf != 1200 {
+				t.Errorf("?%s: %d events from %v as_of %d, want %d from %d", tc.q, len(b.Events), seqs(b.Events)[:1], b.AsOf, tc.n, tc.first)
+			}
+		}
+	})
+}
+
+// as_of_seq is read AFTER the page, so a page never holds a seq above it, even while a
+// writer appends between the two queries (statistical: the reader spins at the tail).
+func TestEventsAsOfSeqUnderAppends(t *testing.T) {
+	g := newRig(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1500; i++ {
+			if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "node.abort", SessionID: "s1", Payload: []byte(`{"session_id":"s1"}`)}); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	for from := int64(0); ; {
+		rec := g.call("GET", "/events?limit=3&from_seq="+strconv.FormatInt(from, 10), "")
+		if rec.Code != 200 {
+			t.Fatalf("status %d", rec.Code)
+		}
+		var b eventsBody
+		decode(t, rec, &b)
+		if len(b.Events) == 0 {
+			select {
+			case <-done:
+				return
+			default:
+				continue
+			}
+		}
+		if last := b.Events[len(b.Events)-1].Seq; b.AsOf < last {
+			t.Fatalf("as_of_seq %d is below the last returned seq %d", b.AsOf, last)
+		} else {
+			from = last
+		}
+	}
+}
+
+type sessionsBody struct {
+	AsOf     int64 `json:"as_of_seq"`
+	Sessions []struct {
+		provider.Session
+		Status string `json:"status"`
+	} `json:"sessions"`
+}
+
+func TestSessionsList(t *testing.T) {
+	g := newRig(t)
+	g.f.AddSession(provider.Session{ID: "s1", ProjectID: "prj", Directory: "/a", Title: "one", Updated: 11})
+	g.f.AddSession(provider.Session{ID: "s2", ProjectID: "prj", Directory: "/b", Title: "two", Updated: 22})
+	g.f.AddSession(provider.Session{ID: "s3", ProjectID: "prj", Directory: "/c", Title: "three", Updated: 33})
+	g.f.AddSession(provider.Session{ID: "s4", ProjectID: "prj", Directory: "/d", Title: "four", Updated: 44})
+	g.ingest(sessStatus("s1", "busy"), sessStatus("s2", "busy"), sessStatus("s2", "idle"), sessStatus("s4", "retry"), sessStatus("sX", "busy"))
+	rec := g.call("GET", "/sessions", "")
+	g.want(rec, 200, "SessionsResponse")
+	var b sessionsBody
+	decode(t, rec, &b)
+	type pair struct{ id, status string }
+	var got []pair
+	for _, s := range b.Sessions {
+		got = append(got, pair{s.ID, s.Status})
+	}
+	want := []pair{{"s1", "busy"}, {"s2", "idle"}, {"s3", "unknown"}, {"s4", "unknown"}} // latest wins; none and retry are unknown; sX is not listed
+	if !slices.Equal(got, want) || b.AsOf != 5 {
+		t.Fatalf("sessions %v as_of %d, want %v as_of 5", got, b.AsOf, want)
+	}
+	if s := b.Sessions[1]; s.ProjectID != "prj" || s.Directory != "/b" || s.Title != "two" || s.Updated != 22 {
+		t.Fatalf("session fields not passed through: %+v", s)
+	}
+	t.Run("none", func(t *testing.T) {
+		g := newRig(t)
+		g.want(g.call("GET", "/sessions", ""), 200, "SessionsResponse") // an array, never null
+	})
+}
+
+func TestSessionsProviderDown(t *testing.T) {
+	g := newRig(t)
+	g.f.SessionsErr = errors.New("boom-secret")
+	g.wantErr(g.call("GET", "/sessions", ""), 502, "provider_error")
+	g.f.SessionsErr = nil
+	g.want(g.call("GET", "/sessions", ""), 200, "SessionsResponse")
+}
+
+func TestPromptRecorded(t *testing.T) {
+	g := newRig(t)
+	text := "say \"hi\"\n\tünï ✓"
+	b, _ := json.Marshal(map[string]string{"text": text})
+	g.want(g.call("POST", "/sessions/s1/prompt", string(b)), 202, "")
+	if want := []fake.Call{{Method: "SendPrompt", SessionID: "s1", Text: text}}; !slices.Equal(g.f.Calls, want) {
+		t.Fatalf("calls %+v, want %+v", g.f.Calls, want)
+	}
+	evs := g.log()
+	var p struct{ Session_id, Text string }
+	if len(evs) != 1 || evs[0].Type != "node.prompt" || json.Unmarshal(evs[0].Payload, &p) != nil || p.Text != text || p.Session_id != "s1" {
+		t.Fatalf("log %+v", evs)
+	}
+	g.f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+	g.wantErr(g.call("POST", "/sessions/s2/prompt", `{"text":"x"}`), 502, "provider_error")
+	if evs := g.log(); len(evs) != 3 || evs[2].Type != "node.error" || !strings.Contains(string(evs[2].Payload), `"op":"prompt"`) {
+		t.Fatalf("a failed prompt must record node.error: %+v", evs)
+	}
+	g.want(g.call("GET", "/events", ""), 200, "EventsResponse")
+}
+
+func TestAbort(t *testing.T) {
+	t.Run("open command", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		r := g.reply("per_1", "once")
+		g.want(g.call("POST", "/sessions/s2/abort", `{}`), 204, "") // another session: s1's command stays open
+		if st, _ := g.st.LatestState(ctx, r.CommandID); st != "ACKNOWLEDGED" {
+			t.Fatalf("aborting s2 touched s1's command: %s", st)
+		}
+		g.want(g.call("POST", "/sessions/s1/abort", `{}`), 204, "")
+		if st, _ := g.st.LatestState(ctx, r.CommandID); st != "CANCELLED" {
+			t.Fatalf("command state %s, want CANCELLED", st)
+		}
+		evs := g.log()
+		n := len(evs) // abort s2: node.abort; abort s1: CANCELLED, then node.abort
+		if evs[n-3].Type != "node.abort" || evs[n-3].SessionID != "s2" || evs[n-2].Type != "command.transitioned" || evs[n-1].Type != "node.abort" || evs[n-1].SessionID != "s1" {
+			t.Fatalf("log tail %+v", evs[n-3:])
+		}
+		calls := g.f.Calls
+		if len(calls) != 3 || calls[1] != (fake.Call{Method: "Abort", SessionID: "s2"}) || calls[2] != (fake.Call{Method: "Abort", SessionID: "s1"}) {
+			t.Fatalf("calls %+v", calls)
+		}
+	})
+	t.Run("idle session still reaches the provider", func(t *testing.T) {
+		g := newRig(t)
+		g.want(g.call("POST", "/sessions/s9/abort", `{}`), 204, "")
+		if c := g.f.Calls; len(c) != 1 || c[0] != (fake.Call{Method: "Abort", SessionID: "s9"}) {
+			t.Fatalf("calls %+v", c)
+		}
+	})
+	t.Run("provider failure", func(t *testing.T) {
+		g := newRig(t, func(f *fake.Fake) provider.Provider { return abortFails{f} })
+		g.wantErr(g.call("POST", "/sessions/s1/abort", `{}`), 502, "provider_error")
+		if evs := g.log(); len(evs) != 2 || evs[1].Type != "node.error" || !strings.Contains(string(evs[1].Payload), `"op":"abort"`) {
+			t.Fatalf("log %+v", evs)
+		}
+	})
+}
+
+// gated holds a provider call until release (or the call's own ctx ends); prompt and abort then fail.
+type gated struct {
+	*fake.Fake
+	entered chan struct{} // buffered: one signal per blocked call
+	release chan struct{}
+}
+
+func (g *gated) wait(c context.Context) error {
+	g.entered <- struct{}{}
+	select {
+	case <-g.release:
+		return nil
+	case <-c.Done():
+		return c.Err()
+	}
+}
+
+func (g *gated) ReplyPermission(c context.Context, sid, pid string, r provider.Reply) error {
+	if err := g.wait(c); err != nil {
+		return err
+	}
+	return g.Fake.ReplyPermission(c, sid, pid, r)
+}
+
+func (g *gated) SendPrompt(c context.Context, _, _ string) error {
+	if err := g.wait(c); err != nil {
+		return err
+	}
+	return errors.New("boom")
+}
+
+func (g *gated) Abort(c context.Context, _ string) error {
+	if err := g.wait(c); err != nil {
+		return err
+	}
+	return errors.New("boom")
+}
+
+func newGated(t *testing.T) (*rig, *gated) {
+	var gp *gated
+	g := newRig(t, func(f *fake.Fake) provider.Provider {
+		gp = &gated{Fake: f, entered: make(chan struct{}, 1), release: make(chan struct{})}
+		return gp
+	})
+	return g, gp
+}
+
+// live serves the rig on a real listener and hands out the request context the handler saw.
+func (g *rig) live() (url string, ctxs <-chan context.Context) {
+	ts := httptest.NewUnstartedServer(nil)
+	c := cfg()
+	c.Port = ts.Listener.Addr().(*net.TCPAddr).Port
+	api := New(c, g.svc, g.st, g.p)
+	ch := make(chan context.Context, 1)
+	ts.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ch <- r.Context()
+		api.ServeHTTP(w, r)
+	})
+	ts.Start()
+	g.t.Cleanup(ts.Close)
+	return ts.URL, ch
+}
+
+// A client that disconnects mid-call must not strand the work: the provider call and the
+// store writes that follow it run on a context detached from the request.
+func TestClientVanishes(t *testing.T) {
+	for _, tc := range []struct {
+		op, path, body, what string
+		done                 func(events.Event) bool
+	}{
+		{"reply", "/approvals/per_1/reply", `{"reply":"once"}`, "command SUCCEEDED", func(e events.Event) bool {
+			return e.Type == "command.transitioned" && strings.Contains(string(e.Payload), `"SUCCEEDED"`)
+		}},
+		{"prompt", "/sessions/s1/prompt", `{"text":"hi"}`, "node.error for the failed prompt", func(e events.Event) bool {
+			return e.Type == "node.error" && strings.Contains(string(e.Payload), `"op":"prompt"`)
+		}},
+		{"abort", "/sessions/s1/abort", `{}`, "node.error for the failed abort", func(e events.Event) bool {
+			return e.Type == "node.error" && strings.Contains(string(e.Payload), `"op":"abort"`)
+		}},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			g, gp := newGated(t)
+			g.ingest(asked("per_1", "s1"))
+			rctx, stop := context.WithCancel(ctx)
+			t.Cleanup(stop)
+			ch, _ := gp.Connect(rctx)
+			go g.svc.Run(rctx, ch)
+			url, ctxs := g.live()
+			cctx, cancel := context.WithCancel(ctx)
+			req, _ := http.NewRequestWithContext(cctx, "POST", url+"/api/v1"+tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Content-Type", "application/json")
+			gone := make(chan error, 1)
+			go func() {
+				resp, err := http.DefaultClient.Do(req)
+				if err == nil {
+					resp.Body.Close()
+				}
+				gone <- err
+			}()
+			rc := <-ctxs
+			<-gp.entered // the provider call is in flight
+			cancel()
+			if err := <-gone; !errors.Is(err, context.Canceled) {
+				t.Fatalf("client error %v", err)
+			}
+			select {
+			case <-rc.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("the server never saw the disconnect, so this test proves nothing")
+			}
+			close(gp.release)
+			g.eventually(tc.what, tc.done)
+		})
+	}
+}
+
+// The detached context is still bounded: a provider call that never returns is cut at postTimeout.
+func TestPostTimeout(t *testing.T) {
+	old := postTimeout
+	postTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { postTimeout = old })
+	g, _ := newGated(t)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- g.call("POST", "/sessions/s1/prompt", `{"text":"hi"}`) }()
+	select {
+	case rec := <-done:
+		if rec.Code < 500 {
+			t.Fatalf("status %d after the deadline, want a 5xx", rec.Code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler outlived postTimeout")
+	}
+}
+
+func TestPathsDefined(t *testing.T) {
+	doc := schematest.Doc(t)
+	paths, _ := doc["paths"].(map[string]any)
+	want := map[string]string{
+		"/api/v1/approvals": "get", "/api/v1/approvals/{permission_id}/reply": "post", "/api/v1/sessions": "get",
+		"/api/v1/events": "get", "/api/v1/sessions/{session_id}/prompt": "post", "/api/v1/sessions/{session_id}/abort": "post",
+	}
+	for p, m := range want {
+		item, _ := paths[p].(map[string]any)
+		op, _ := item[m].(map[string]any)
+		resp, _ := op["responses"].(map[string]any)
+		if len(item) != 1 || op == nil || op["security"] == nil || resp["401"] == nil || resp["403"] == nil || resp["200"] == nil && resp["202"] == nil && resp["204"] == nil {
+			t.Errorf("%s: want exactly %s with security, 401, 403 and a success response; got %v", p, m, item)
+		}
+	}
+	comps, _ := doc["components"].(map[string]any)
+	if ss, _ := comps["securitySchemes"].(map[string]any); ss["bearer"] == nil {
+		t.Error("components.securitySchemes.bearer is missing")
+	}
+	// every documented operation is actually routed: an unrouted one answers the 404/405 envelope
+	g := newRig(t)
+	param := regexp.MustCompile(`\{[^}]+\}`)
+	for p, item := range paths {
+		for m := range item.(map[string]any) {
+			rec := g.call(strings.ToUpper(m), strings.TrimPrefix(param.ReplaceAllString(p, "x"), "/api/v1"), "")
+			if b := rec.Body.String(); strings.Contains(b, `"not_found"`) || strings.Contains(b, `"method_not_allowed"`) {
+				t.Errorf("%s %s is documented but not routed: %d %s", m, p, rec.Code, b)
+			}
+		}
+	}
+}

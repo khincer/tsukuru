@@ -1,0 +1,184 @@
+// Package api is the loopback REST/WS surface of the Node. Every request passes
+// logReq -> hostOK -> originOK -> auth before it reaches a handler.
+package api
+
+import (
+	"bufio"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Config holds the server settings. Token is masked in every formatted rendering.
+type Config struct {
+	Port         int      // the port the listener actually bound; Host and Origin are checked against it
+	Token        string   // bearer token; an empty token rejects every request
+	ExtraOrigins []string // TSUKURU_ALLOWED_ORIGINS, matched exactly
+	Log          *slog.Logger
+}
+
+func (c Config) String() string {
+	return fmt.Sprintf("api.Config{Port:%d, Token:***, ExtraOrigins:%q}", c.Port, c.ExtraOrigins)
+}
+func (c Config) GoString() string { return c.String() }
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(slog.Int("port", c.Port), slog.String("token", "***"), slog.Any("extra_origins", c.ExtraOrigins))
+}
+
+// Server is the HTTP handler plus the bookkeeping shutdown needs.
+type Server struct {
+	h  http.Handler
+	wg sync.WaitGroup // hijacked WS handlers, which http.Server.Shutdown does not track
+}
+
+func newServer(c Config, mux http.Handler) *Server {
+	if c.Log == nil {
+		c.Log = slog.New(slog.DiscardHandler)
+	}
+	return &Server{h: logReq(c.Log, hostOK(c.Port, originOK(c, auth(c.Token, mux))))}
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.h.ServeHTTP(w, r) }
+
+// Wait blocks until every hijacked handler returned; call it only after http.Server.Shutdown.
+func (s *Server) Wait() { s.wg.Wait() }
+
+// writeErr sends the error envelope {"error":{"code","message"}}.
+func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]map[string]string{"error": {"code": code, "message": msg}})
+}
+
+// newMux answers 404 in the envelope for anything no route claims.
+func newMux() *http.ServeMux {
+	m := http.NewServeMux()
+	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { writeErr(w, 404, "not_found", "no such route") })
+	return m
+}
+
+// route registers "METHOD path" plus a method-less fallback for the same path that
+// answers 405 with Allow. Go's ServeMux lets the method pattern win for its own
+// method. One method per path: registering a path twice panics at startup.
+func route(m *http.ServeMux, method, path string, h http.HandlerFunc) {
+	m.HandleFunc(method+" "+path, h)
+	m.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", method)
+		writeErr(w, 405, "method_not_allowed", "method not allowed")
+	})
+}
+
+// statusWriter records the status for the request log and keeps http.Hijacker
+// reachable for the WS upgrade.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("api: response writer cannot hijack")
+	}
+	if w.status == 0 {
+		w.status = http.StatusSwitchingProtocols
+	}
+	return h.Hijack()
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// logReq logs method, path, status and duration only: never the query or any header.
+func logReq(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+		if sw.status == 0 {
+			sw.status = http.StatusOK
+		}
+		log.Info("request", "method", r.Method, "path", r.URL.Path, "status", sw.status, "dur", time.Since(start))
+	})
+}
+
+// loopbackHosts renders the three names a browser may use for this node.
+func loopbackHosts(port int) []string {
+	p := strconv.Itoa(port)
+	return []string{"127.0.0.1:" + p, "localhost:" + p, "[::1]:" + p}
+}
+
+// hostOK defeats DNS rebinding: the Host must be one of the node's own loopback names.
+func hostOK(port int, next http.Handler) http.Handler {
+	allowed := loopbackHosts(port)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !slices.Contains(allowed, r.Host) {
+			writeErr(w, 403, "host_forbidden", "host not allowed")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// originOK allows a request with no Origin; otherwise the single Origin must be
+// one of the node's own origins or a configured extra one. "null" never matches.
+func originOK(c Config, next http.Handler) http.Handler {
+	allowed := slices.Clone(c.ExtraOrigins)
+	for _, h := range loopbackHosts(c.Port) {
+		allowed = append(allowed, "http://"+h)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v, present := r.Header["Origin"]; present && (len(v) != 1 || !slices.Contains(allowed, v[0])) {
+			writeErr(w, 403, "origin_forbidden", "origin not allowed")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// auth compares the presented token in constant time. The Authorization header
+// wins; the WS subprotocol "bearer.<token>" is the fallback. The query is never read.
+func auth(token string, next http.Handler) http.Handler {
+	want := []byte(token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := presented(r)
+		if len(want) == 0 || subtle.ConstantTimeCompare([]byte(got), want) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeErr(w, 401, "unauthorized", "missing or invalid token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func presented(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); h != "" {
+		if len(h) >= 7 && strings.EqualFold(h[:7], "bearer ") {
+			return h[7:]
+		}
+		return ""
+	}
+	for _, line := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for _, p := range strings.Split(line, ",") {
+			if t, ok := strings.CutPrefix(strings.TrimSpace(p), "bearer."); ok {
+				return t
+			}
+		}
+	}
+	return ""
+}
