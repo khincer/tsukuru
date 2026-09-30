@@ -1,0 +1,145 @@
+package opencode
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"time"
+
+	"tsukuru/node/internal/provider"
+)
+
+const (
+	basicUser   = "opencode"
+	restTimeout = 10 * time.Second
+)
+
+// Rule is one per-session permission rule (permission, pattern, action allow|deny|ask).
+type Rule struct {
+	Permission string `json:"permission"`
+	Pattern    string `json:"pattern"`
+	Action     string `json:"action"`
+}
+
+type health struct {
+	Healthy bool   `json:"healthy"`
+	Version string `json:"version"`
+}
+
+// client is the hand-written OpenCode REST client. Basic auth is set per request
+// and never put in a URL; errors carry method, path, status and _tag only.
+type client struct {
+	base, password string
+	tr             *http.Transport
+	rest, stream   *http.Client // stream has no timeout
+}
+
+func newClient(base, password string) *client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DisableCompression = true
+	return &client{base: base, password: password, tr: tr,
+		rest: &http.Client{Transport: tr, Timeout: restTimeout}, stream: &http.Client{Transport: tr}}
+}
+
+// send issues one request and returns the response when its status is 2xx.
+func (c *client) send(ctx context.Context, hc *http.Client, method, path string, body any) (*http.Response, error) {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
+	if err != nil {
+		return nil, fmt.Errorf("opencode: %s %s: %w", method, path, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.password != "" {
+		req.SetBasicAuth(basicUser, c.password)
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("opencode: %s %s: %w", method, path, err)
+	}
+	if resp.StatusCode/100 != 2 {
+		defer resp.Body.Close()
+		return nil, statusErr(method, path, resp)
+	}
+	return resp, nil
+}
+
+// statusErr never includes headers or bodies, only status and the body's _tag.
+func statusErr(method, path string, resp *http.Response) error {
+	var b struct {
+		Tag string `json:"_tag"`
+	}
+	json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&b) // untagged body: Tag stays empty
+	msg := fmt.Sprintf("opencode: %s %s: status %d", method, path, resp.StatusCode)
+	if b.Tag != "" {
+		msg += " (" + b.Tag + ")"
+	}
+	if resp.StatusCode == http.StatusNotFound && b.Tag == "PermissionNotFoundError" {
+		return fmt.Errorf("%s: %w", msg, provider.ErrAlreadyResolved)
+	}
+	return fmt.Errorf("%s", msg)
+}
+
+// call is a REST request that decodes a JSON response into out (when non-nil).
+func (c *client) call(ctx context.Context, method, path string, body, out any) error {
+	resp, err := c.send(ctx, c.rest, method, path, body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out == nil {
+		io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("opencode: %s %s: decode: %w", method, path, err)
+	}
+	return nil
+}
+
+func (c *client) Health(ctx context.Context) (h health, err error) {
+	return h, c.call(ctx, "GET", "/global/health", nil, &h)
+}
+
+func (c *client) ReplyPermission(ctx context.Context, sid, pid string, r provider.Reply) error {
+	return c.call(ctx, "POST", "/permission/"+url.PathEscape(pid)+"/reply", map[string]string{"reply": string(r)}, nil)
+}
+
+func (c *client) SendPrompt(ctx context.Context, sid, text string) error {
+	body := map[string]any{"parts": []map[string]string{{"type": "text", "text": text}}}
+	return c.call(ctx, "POST", "/session/"+url.PathEscape(sid)+"/prompt_async", body, nil)
+}
+
+func (c *client) Abort(ctx context.Context, sid string) error {
+	return c.call(ctx, "POST", "/session/"+url.PathEscape(sid)+"/abort", nil, nil)
+}
+
+// CreateSession creates a session whose permission rules force the given actions.
+func (c *client) CreateSession(ctx context.Context, rules []Rule) (string, error) {
+	var s struct {
+		ID string `json:"id"`
+	}
+	err := c.call(ctx, "POST", "/session", map[string]any{"permission": rules}, &s)
+	return s.ID, err
+}
+
+// subscribe opens GET /event; the caller closes the body. It has no timeout.
+func (c *client) subscribe(ctx context.Context) (io.ReadCloser, error) {
+	resp, err := c.send(ctx, c.stream, "GET", "/event", nil)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}

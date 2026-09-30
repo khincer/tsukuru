@@ -13,6 +13,8 @@ import (
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
+	"tsukuru/node/internal/provider/opencode"
+	"tsukuru/node/internal/provider/opencode/ocstub"
 )
 
 var ctx = context.Background()
@@ -42,12 +44,36 @@ func (b fakeBackend) Replies() (n int) {
 	return
 }
 
+// stubBackend is the real OpenCode adapter talking to the in-process ocstub.
+type stubBackend struct {
+	stub *ocstub.Stub
+	a    *opencode.Adapter
+}
+
+func (b stubBackend) Provider() provider.Provider  { return b.a }
+func (b stubBackend) Ask(sid, pid string)          { b.stub.Ask(sid, pid) }
+func (b stubBackend) ResolveExternally(pid string) { b.stub.ResolveExternally(pid) }
+func (b stubBackend) FailReplies(status int)       { b.stub.FailReplies(status) }
+func (b stubBackend) Replies() int                 { return b.stub.Replies() }
+
+func newStubBackend(t *testing.T) backend {
+	const pw = "s3cret"
+	stub := ocstub.New(pw)
+	t.Cleanup(stub.Close)
+	a, err := opencode.New(opencode.NewConfig(stub.URL(), pw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stubBackend{stub, a}
+}
+
 // backends lists every backend the shared scenarios run against.
 var backends = []struct {
 	name string
 	make func(t *testing.T) backend
 }{
 	{"fake", func(*testing.T) backend { return fakeBackend{fake.New()} }},
+	{"stub", newStubBackend},
 }
 
 // each runs fn once per backend, each on a fresh rig.
@@ -333,5 +359,24 @@ func TestIdleWithoutReplied(t *testing.T) {
 	want := []string{"provider.session.status", "command.transitioned:EXECUTING", "command.transitioned:SUCCEEDED"}
 	if got := tail(r.trail(), 3); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tail %v, want %v", got, want)
+	}
+}
+
+// The TUI answers and the run ends, with no command open: the log records both
+// events, nothing executes, and a later approve is refused.
+func TestStubTUIResolvedThenIdle(t *testing.T) {
+	r := newRigWith(t, newStubBackend(t))
+	r.ask()
+	r.b.ResolveExternally("p1")
+	r.b.(stubBackend).stub.Idle("s1")
+	r.drain(2)
+	r.approve()
+	want := []string{"provider.session.status", "provider.permission.asked", "provider.permission.replied",
+		"provider.session.status", "command.transitioned:REQUESTED", "command.transitioned:REJECTED"}
+	if got := r.trail(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+	if p := r.last(); p.Reason != "already_resolved" || r.b.Replies() != 0 {
+		t.Fatalf("last=%+v replies=%d", p, r.b.Replies())
 	}
 }
