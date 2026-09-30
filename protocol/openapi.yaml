@@ -1,0 +1,59 @@
+openapi: 3.1.0
+info:
+  title: Tsukuru Node protocol
+  version: 0.0.1
+paths: {}
+components:
+  schemas:
+    Event:
+      type: object
+      additionalProperties: false
+      required: [seq, ts, type, payload]
+      properties:
+        seq: {type: integer, minimum: 1}
+        ts: {type: string, minLength: 1}
+        type:
+          type: string
+          enum:
+            - command.transitioned
+            - provider.permission.asked
+            - provider.permission.replied
+            - provider.session.status
+            - provider.session.error
+        project_id: {type: string}
+        session_id: {type: string}
+        correlation_id: {type: string}
+        causation_id: {type: integer}
+        payload: {type: object}
+    CommandState:
+      type: string
+      enum: [REQUESTED, ACCEPTED, REJECTED, DISPATCHED, ACKNOWLEDGED, EXECUTING, SUCCEEDED, FAILED, CANCELLED]
+    Reply:
+      type: string
+      enum: [once, reject]
+    CommandTransitionedPayload:
+      type: object
+      additionalProperties: false
+      required: [command_id, kind, state, permission_id]
+      properties:
+        command_id: {type: string, minLength: 1}
+        kind: {const: reply_permission}
+        state: {$ref: '#/components/schemas/CommandState'}
+        permission_id: {type: string, minLength: 1}
+        reply: {$ref: '#/components/schemas/Reply'}
+        reason: {type: string}
+        error_code: {type: string, minLength: 1}
+        error_message: {type: string, minLength: 1}
+      if:
+        properties:
+          state: {const: FAILED}
+      then:
+        required: [error_code, error_message]
+    PermissionAskedPayload:
+      type: object
+      additionalProperties: false
+      required: [permission_id, session_id]
+      properties:
+        permission_id: {type: string, minLength: 1}
+        session_id: {type: string, minLength: 1}
+        raw: {type: object}
