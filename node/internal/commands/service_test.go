@@ -2,6 +2,8 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -69,6 +71,84 @@ func TestApproveHoldsLock(t *testing.T) {
 		t.Fatal("mu still held after Approve")
 	}
 	svc.mu.Unlock()
+}
+
+// Events that reach Ingest while a command is DISPATCHED must wait for Approve
+// and then advance the ACKNOWLEDGED command, not be dropped on the DISPATCHED one.
+func TestEventsDuringDispatchedAdvanceCommand(t *testing.T) {
+	var svc *Service
+	finished := make(chan struct{})
+	ingestDuringReply := func() {
+		go func() {
+			defer close(finished)
+			svc.Ingest(ctx, provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "p1"})
+			svc.Ingest(ctx, provider.Event{Type: provider.SessionStatus, SessionID: "s1", Raw: []byte(`{"status":{"type":"idle"}}`)})
+		}()
+		select { // with the lock held they cannot finish; without it they do, during DISPATCHED
+		case <-finished:
+			t.Error("Ingest ran to completion while Approve held the command DISPATCHED")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	var st *events.Store
+	svc, st = newService(t, probe{Fake: fake.New(), onReply: ingestDuringReply})
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Approve(ctx, "p1", provider.Once); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued Ingest never ran after Approve returned")
+	}
+	want := []string{"provider.permission.asked",
+		"command.transitioned", "command.transitioned", "command.transitioned", "command.transitioned", // REQUESTED..ACKNOWLEDGED
+		"provider.permission.replied", "command.transitioned", // EXECUTING
+		"provider.session.status", "command.transitioned", // SUCCEEDED
+	}
+	if got := types(t, st); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v\nwant %v", got, want)
+	}
+	evs, _ := st.Read(ctx, 0)
+	var last payload
+	if err := json.Unmarshal(evs[len(evs)-1].Payload, &last); err != nil || last.State != Succeeded {
+		t.Fatalf("final state %q (err %v), want SUCCEEDED", last.State, err)
+	}
+}
+
+// step refuses an illegal transition: no event is appended, an error comes
+// back and the command keeps its state.
+func TestStepRefusesIllegalTransition(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	for _, tc := range []struct {
+		name     string
+		from, to State
+	}{
+		{"illegal jump", Requested, Succeeded},
+		{"terminal is final: SUCCEEDED", Succeeded, Executing},
+		{"terminal is final: REJECTED", Rejected, Accepted},
+		{"terminal is final: FAILED", Failed, Acknowledged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &cmd{payload: payload{CommandID: "c1", State: tc.from}, session: "s1"}
+			before := len(types(t, st))
+			if err := svc.step(ctx, nil, c, tc.to, nil); err == nil {
+				t.Fatalf("%s -> %s: no error", tc.from, tc.to)
+			}
+			if got := len(types(t, st)); got != before {
+				t.Fatalf("%d events appended on a refused transition", got-before)
+			}
+			if c.State != tc.from {
+				t.Fatalf("state %s, want unchanged %s", c.State, tc.from)
+			}
+		})
+	}
+	c := &cmd{payload: payload{CommandID: "c1", State: Requested}, session: "s1"} // a legal edge still writes
+	if err := svc.step(ctx, nil, c, Accepted, nil); err != nil || c.State != Accepted || len(types(t, st)) != 1 {
+		t.Fatalf("legal step: err=%v state=%s events=%v", err, c.State, types(t, st))
+	}
 }
 
 func TestRunIngestsInOrder(t *testing.T) {

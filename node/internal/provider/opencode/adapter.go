@@ -37,10 +37,20 @@ type Config struct {
 
 func NewConfig(url, password string) Config { return Config{URL: url, password: password} }
 
-func (c Config) String() string   { return "opencode.Config{URL:" + c.URL + ", password:***}" }
+func (c Config) String() string   { return "opencode.Config{URL:" + c.safeURL() + ", password:***}" }
 func (c Config) GoString() string { return c.String() }
 func (c Config) LogValue() slog.Value {
-	return slog.GroupValue(slog.String("url", c.URL), slog.String("password", "***"))
+	return slog.GroupValue(slog.String("url", c.safeURL()), slog.String("password", "***"))
+}
+
+// safeURL renders scheme://host only, so userinfo, path and query never reach a
+// log even when the URL was not validated by New. Anything unparsable is hidden.
+func (c Config) safeURL() string {
+	u, err := url.Parse(c.URL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "<invalid>"
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // Adapter is the OpenCode provider. Errors never include the password.

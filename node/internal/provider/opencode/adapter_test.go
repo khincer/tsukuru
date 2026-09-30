@@ -71,6 +71,34 @@ func TestConfigRedacted(t *testing.T) {
 	}
 }
 
+// Rendering a Config that never went through New must not echo URL userinfo
+// (scheme and host only), whatever the URL looks like.
+func TestConfigRedactsUserinfo(t *testing.T) {
+	for _, raw := range []string{
+		"http://admin:s3cret@127.0.0.1:4096/path?k=v",
+		"https://s3cret@example.com",
+		"s3cret:x@127.0.0.1:4096",
+		"http://[::1",
+		"http://admin:s3cret@[::1",
+		"http://s3cret@exa mple.com",
+	} {
+		c := NewConfig(raw, "pw")
+		var sb strings.Builder
+		slog.New(slog.NewTextHandler(&sb, nil)).Info("cfg", "config", c)
+		slog.New(slog.NewJSONHandler(&sb, nil)).Info("cfg", "config", &c)
+		for name, out := range map[string]string{
+			"%v": fmt.Sprintf("%v", c), "%+v": fmt.Sprintf("%+v", c), "%#v": fmt.Sprintf("%#v", c), "slog": sb.String(),
+		} {
+			if strings.Contains(out, "s3cret") || strings.Contains(out, "admin") {
+				t.Errorf("%s of %q leaks userinfo: %s", name, raw, out)
+			}
+		}
+	}
+	if got := fmt.Sprintf("%v", NewConfig("http://u:p@localhost:1/x", "")); !strings.Contains(got, "http://localhost:1") {
+		t.Errorf("host dropped: %s", got)
+	}
+}
+
 func TestVersionOK(t *testing.T) {
 	for v, want := range map[string]bool{
 		"1.18.33": true, "1.18.34": true, "1.19.0": true, "2.0.0": true, "1.100.0": true,
@@ -345,12 +373,12 @@ func TestShutdownNoLeak(t *testing.T) {
 		}
 	}
 	stub.Close()
+	leak := time.After(5 * time.Second) // one deadline for the whole wait, not one per poll
 	for n := runtime.NumGoroutine(); n > base; n = runtime.NumGoroutine() {
 		select {
-		case <-time.After(2 * time.Second):
+		case <-leak:
 			t.Fatalf("goroutines %d > baseline %d", n, base)
-		default:
-			time.Sleep(10 * time.Millisecond)
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
 }

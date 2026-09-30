@@ -203,17 +203,18 @@ func run(r *rig) []string {
 	return r.trail()
 }
 
+var happyTrail = []string{
+	"provider.session.status", "provider.permission.asked",
+	"command.transitioned:REQUESTED", "command.transitioned:ACCEPTED",
+	"command.transitioned:DISPATCHED", "command.transitioned:ACKNOWLEDGED",
+	"provider.permission.replied", "command.transitioned:EXECUTING",
+	"provider.session.status", "command.transitioned:SUCCEEDED",
+}
+
 func TestApproveLoopHappyPath(t *testing.T) {
-	want := []string{
-		"provider.session.status", "provider.permission.asked",
-		"command.transitioned:REQUESTED", "command.transitioned:ACCEPTED",
-		"command.transitioned:DISPATCHED", "command.transitioned:ACKNOWLEDGED",
-		"provider.permission.replied", "command.transitioned:EXECUTING",
-		"provider.session.status", "command.transitioned:SUCCEEDED",
-	}
 	each(t, func(t *testing.T, r *rig) {
-		if got := run(r); !reflect.DeepEqual(got, want) {
-			t.Fatalf("got  %v\nwant %v", got, want)
+		if got := run(r); !reflect.DeepEqual(got, happyTrail) {
+			t.Fatalf("got  %v\nwant %v", got, happyTrail)
 		}
 	})
 }
@@ -229,11 +230,23 @@ func TestRepeatableRun(t *testing.T) {
 	}
 }
 
+// Nothing advances until the reply: no command event, no reply call and no
+// further provider event, however long we wait; then the reply releases the trail.
 func TestBlockedUntilReply(t *testing.T) {
 	each(t, func(t *testing.T, r *rig) {
 		r.ask()
-		if n := len(r.all()); n != 2 || r.b.Replies() != 0 {
-			t.Fatalf("events=%d replies=%d, want 2/0", n, r.b.Replies())
+		select {
+		case ev := <-r.ch:
+			t.Fatalf("unexpected provider event before any reply: %s", ev.Type)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if got, want := r.trail(), happyTrail[:2]; !reflect.DeepEqual(got, want) || r.b.Replies() != 0 {
+			t.Fatalf("before reply: trail %v replies %d, want %v / 0", got, r.b.Replies(), want)
+		}
+		r.approve()
+		r.drain(2)
+		if got := r.trail(); !reflect.DeepEqual(got, happyTrail) || r.b.Replies() != 1 {
+			t.Fatalf("after reply: trail %v replies %d, want %v / 1", got, r.b.Replies(), happyTrail)
 		}
 	})
 }
