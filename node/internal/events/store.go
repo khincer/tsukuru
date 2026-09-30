@@ -6,13 +6,19 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
+
+// ErrUnique is returned (wrapped, use errors.Is) when an append violates a UNIQUE index.
+var ErrUnique = errors.New("events: unique constraint")
+
+const sqliteConstraintUnique = 2067 // SQLITE_CONSTRAINT_UNIQUE extended result code
 
 //go:embed migrations/*.sql
 var migrations embed.FS
@@ -102,6 +108,10 @@ VALUES(?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,0),?)`
 		res, err = tx.ExecContext(ctx, q, args...)
 	} else {
 		res, err = s.db.ExecContext(ctx, q, args...)
+	}
+	var se *sqlite.Error
+	if errors.As(err, &se) && se.Code() == sqliteConstraintUnique {
+		return 0, fmt.Errorf("%w: %w", ErrUnique, err)
 	}
 	if err != nil {
 		return 0, err

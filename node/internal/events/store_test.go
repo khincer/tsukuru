@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -100,5 +101,23 @@ func TestStateQueries(t *testing.T) {
 	put("FAILED")
 	if _, ok, _ := s.OpenCommandForSession(ctx, "s1"); ok {
 		t.Fatal("terminal command reported open")
+	}
+}
+
+func TestAppendUniqueSentinel(t *testing.T) {
+	s := open(t, ":memory:")
+	accept := func() error {
+		p := `{"command_id":"c","state":"ACCEPTED","permission_id":"p1"}`
+		_, err := s.Append(ctx, nil, Event{TS: "t", Type: "command.transitioned", SessionID: "s1", CorrelationID: "c", Payload: []byte(p)})
+		return err
+	}
+	if err := accept(); err != nil {
+		t.Fatal(err)
+	}
+	if err := accept(); !errors.Is(err, ErrUnique) {
+		t.Fatalf("duplicate ACCEPTED: got %v, want ErrUnique", err)
+	}
+	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "x", Payload: []byte(`not json`)}); err == nil || errors.Is(err, ErrUnique) {
+		t.Fatalf("CHECK failure must not map to ErrUnique, got %v", err)
 	}
 }

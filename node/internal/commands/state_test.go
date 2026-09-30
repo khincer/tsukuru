@@ -5,7 +5,7 @@ import "testing"
 func TestLegalEdges(t *testing.T) {
 	legal := [][2]State{
 		{Requested, Accepted}, {Requested, Rejected}, {Accepted, Dispatched},
-		{Dispatched, Acknowledged}, {Dispatched, Failed}, {Acknowledged, Executing},
+		{Dispatched, Acknowledged}, {Dispatched, Failed}, {Dispatched, Rejected}, {Acknowledged, Executing},
 		{Acknowledged, Failed}, {Executing, Succeeded}, {Executing, Failed},
 	}
 	for _, e := range legal {
@@ -18,6 +18,14 @@ func TestLegalEdges(t *testing.T) {
 func TestIllegalJump(t *testing.T) {
 	if Can(Requested, Succeeded) {
 		t.Fatal("REQUESTED -> SUCCEEDED must be refused")
+	}
+}
+
+func TestAcknowledgedCannotSkip(t *testing.T) {
+	for _, to := range []State{Rejected, Succeeded} {
+		if Can(Acknowledged, to) {
+			t.Errorf("ACKNOWLEDGED -> %s must stay refused", to)
+		}
 	}
 }
 

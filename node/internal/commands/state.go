@@ -19,7 +19,7 @@ const (
 var edges = map[State][]State{
 	Requested:    {Accepted, Rejected, Cancelled},
 	Accepted:     {Dispatched, Cancelled},
-	Dispatched:   {Acknowledged, Failed, Cancelled},
+	Dispatched:   {Acknowledged, Rejected, Failed, Cancelled},
 	Acknowledged: {Executing, Failed, Cancelled},
 	Executing:    {Succeeded, Failed, Cancelled},
 }

@@ -6,8 +6,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
+	"sync"
 	"time"
 
 	"tsukuru/node/internal/events"
@@ -19,14 +20,37 @@ const (
 	transitioned = "command.transitioned"
 )
 
+// Service is safe for concurrent use: mu makes every Ingest and every Approve
+// (including its provider reply call) mutually exclusive, so events that arrive
+// while a command is DISPATCHED wait and are applied after Approve finishes.
+// Ingest never calls the provider, so this cannot deadlock.
 type Service struct {
+	mu    sync.Mutex
 	store *events.Store
 	prov  provider.Provider
 	clock func() time.Time
 }
 
 func New(s *events.Store, p provider.Provider, clock func() time.Time) *Service {
-	return &Service{s, p, clock}
+	return &Service{store: s, prov: p, clock: clock}
+}
+
+// Run ingests events from ch in order. It returns nil when ch closes, ctx.Err()
+// when ctx is done, or the first Ingest error.
+func (s *Service) Run(ctx context.Context, ch <-chan provider.Event) error {
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if err := s.Ingest(ctx, ev); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // payload is CommandTransitionedPayload in protocol/openapi.yaml.
@@ -83,6 +107,8 @@ func fail(code, msg string) func(*payload) {
 
 // Ingest records a provider event and advances the session's open command.
 func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	p := struct {
 		SessionID    string          `json:"session_id"`
 		PermissionID string          `json:"permission_id,omitempty"`
@@ -91,7 +117,7 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 	if err := s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", p); err != nil {
 		return err
 	}
-	if ev.Type != provider.SessionStatus && ev.Type != provider.SessionError {
+	if ev.Type == provider.PermissionAsked {
 		return nil
 	}
 	id, ok, err := s.store.OpenCommandForSession(ctx, ev.SessionID)
@@ -116,17 +142,27 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 	var st struct{ Status struct{ Type string } }
 	json.Unmarshal(ev.Raw, &st)
 	switch {
-	case st.Status.Type == "busy" && c.State == Acknowledged:
+	case ev.Type == provider.PermissionReplied && ev.PermissionID == c.PermissionID && c.State == Acknowledged,
+		st.Status.Type == "busy" && c.State == Acknowledged:
 		return s.step(ctx, nil, &c, Executing, nil)
-	case st.Status.Type == "idle" && c.State == Executing:
+	case st.Status.Type == "idle" && (c.State == Acknowledged || c.State == Executing):
+		// idle can beat the replied event: step through EXECUTING to keep the edges legal
+		if c.State == Acknowledged {
+			if err := s.step(ctx, nil, &c, Executing, nil); err != nil {
+				return err
+			}
+		}
 		return s.step(ctx, nil, &c, Succeeded, nil)
 	}
-	return nil // e.g. repeated idle, retry
+	return nil // foreign replied, repeated idle, retry
 }
 
 // Approve runs a reply_permission command for permissionID and returns its id.
-// Provider failures end the command FAILED; only infrastructure errors are returned.
+// A provider ErrAlreadyResolved ends it REJECTED already_resolved, any other provider
+// failure ends it FAILED; only infrastructure errors are returned.
 func (s *Service) Approve(ctx context.Context, permissionID string, r provider.Reply) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	asked, ok, err := s.store.FindByPermission(ctx, "provider.permission.asked", permissionID)
 	if err != nil || !ok {
 		return "", fmt.Errorf("unknown permission %q: %v", permissionID, err)
@@ -150,7 +186,7 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 	to := Accepted
 	if !resolved {
 		err = s.step(ctx, tx, c, Accepted, nil) // unique index decides the race
-		if err != nil && !strings.Contains(err.Error(), "UNIQUE") {
+		if err != nil && !errors.Is(err, events.ErrUnique) {
 			return "", err
 		}
 		resolved = err != nil
@@ -170,6 +206,9 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 		return c.CommandID, nil
 	}
 	if err := s.prov.ReplyPermission(ctx, c.session, permissionID, r); err != nil {
+		if errors.Is(err, provider.ErrAlreadyResolved) {
+			return c.CommandID, s.step(ctx, nil, c, Rejected, func(p *payload) { p.Reason = "already_resolved" })
+		}
 		return c.CommandID, s.step(ctx, nil, c, Failed, fail("provider_error", err.Error()))
 	}
 	return c.CommandID, s.step(ctx, nil, c, Acknowledged, nil)

@@ -4,6 +4,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 )
 
 // Event types mirror OpenCode 1.18.33 SSE event names.
@@ -28,7 +29,14 @@ const (
 	Reject Reply = "reject"
 )
 
+// ErrAlreadyResolved is returned (wrapped; use errors.Is) by ReplyPermission
+// when the permission was already resolved elsewhere.
+var ErrAlreadyResolved = errors.New("provider: permission already resolved")
+
 type Provider interface {
+	// Connect is called once. It returns only when the provider is ready to
+	// deliver events, and the returned channel is closed when ctx is done.
+	// Reconnection after a transport loss is the provider's concern, not the caller's.
 	Connect(ctx context.Context) (<-chan Event, error)
 	ReplyPermission(ctx context.Context, sessionID, permissionID string, r Reply) error
 	SendPrompt(ctx context.Context, sessionID, text string) error

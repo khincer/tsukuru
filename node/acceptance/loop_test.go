@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -16,43 +17,95 @@ import (
 
 var ctx = context.Background()
 
+// backend is what the shared scenarios need from an agent backend. Ask yields
+// 2 provider events and ResolveExternally 1, on every backend.
+type backend interface {
+	Provider() provider.Provider
+	Ask(sid, pid string)
+	ResolveExternally(pid string) // the TUI answers: replied only
+	FailReplies(status int)       // every later reply fails with this status
+	Replies() int                 // replies that reached the backend
+}
+
+type fakeBackend struct{ *fake.Fake }
+
+func (b fakeBackend) Provider() provider.Provider { return b.Fake }
+func (b fakeBackend) FailReplies(status int) {
+	b.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, fmt.Errorf("fake: status %d", status) }
+}
+func (b fakeBackend) Replies() (n int) {
+	for _, c := range b.Calls {
+		if c.Method == "ReplyPermission" {
+			n++
+		}
+	}
+	return
+}
+
+// backends lists every backend the shared scenarios run against.
+var backends = []struct {
+	name string
+	make func(t *testing.T) backend
+}{
+	{"fake", func(*testing.T) backend { return fakeBackend{fake.New()} }},
+}
+
+// each runs fn once per backend, each on a fresh rig.
+func each(t *testing.T, fn func(t *testing.T, r *rig)) {
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) { fn(t, newRigWith(t, bk.make(t))) })
+	}
+}
+
 type rig struct {
 	t   *testing.T
 	st  *events.Store
-	fk  *fake.Fake
+	b   backend
+	fk  *fake.Fake // set by newRig only, for fake-specific scripting
 	svc *commands.Service
 	ch  <-chan provider.Event
 }
 
+// newRig is the fake-backed rig.
 func newRig(t *testing.T) *rig {
+	fk := fake.New()
+	r := newRigWith(t, fakeBackend{fk})
+	r.fk = fk
+	return r
+}
+
+func newRigWith(t *testing.T, b backend) *rig {
 	st, err := events.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	fk := fake.New()
-	ch, _ := fk.Connect(ctx)
+	ch, err := b.Provider().Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	clock := func() time.Time { return time.Unix(0, 0) }
-	return &rig{t, st, fk, commands.New(st, fk, clock), ch}
+	return &rig{t: t, st: st, b: b, svc: commands.New(st, b.Provider(), clock), ch: ch}
 }
 
-// drain ingests every queued provider event synchronously (no timers).
-func (r *rig) drain() {
-	for {
+// drain ingests exactly n provider events; the 5s guard only bounds a hang.
+func (r *rig) drain(n int) {
+	r.t.Helper()
+	for i := 0; i < n; i++ {
 		select {
 		case ev := <-r.ch:
 			if err := r.svc.Ingest(ctx, ev); err != nil {
 				r.t.Fatal(err)
 			}
-		default:
-			return
+		case <-time.After(5 * time.Second):
+			r.t.Fatalf("timed out after %d of %d events", i, n)
 		}
 	}
 }
 
 func (r *rig) ask() {
-	r.fk.Emit(provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"})
-	r.drain()
+	r.b.Ask("s1", "p1")
+	r.drain(2)
 }
 
 func (r *rig) approve() string {
@@ -104,82 +157,116 @@ func (r *rig) last() payload {
 	return r.payload(evs[len(evs)-1])
 }
 
-func (r *rig) replies() (n int) {
-	for _, c := range r.fk.Calls {
-		if c.Method == "ReplyPermission" {
-			n++
-		}
-	}
-	return
+func (r *rig) emit(ev provider.Event) { r.fk.Emit(ev) }
+
+func status(typ string) provider.Event {
+	return provider.Event{Type: provider.SessionStatus, SessionID: "s1", Raw: []byte(`{"status":{"type":"` + typ + `"}}`)}
 }
 
-func run(t *testing.T) []string {
-	r := newRig(t)
+func tail(s []string, n int) []string { return s[len(s)-n:] }
+
+func run(r *rig) []string {
 	r.ask()
 	r.approve()
-	r.drain()
+	r.drain(2)
 	return r.trail()
 }
 
 func TestApproveLoopHappyPath(t *testing.T) {
 	want := []string{
-		"provider.permission.asked",
+		"provider.session.status", "provider.permission.asked",
 		"command.transitioned:REQUESTED", "command.transitioned:ACCEPTED",
 		"command.transitioned:DISPATCHED", "command.transitioned:ACKNOWLEDGED",
-		"provider.permission.replied",
-		"provider.session.status", "command.transitioned:EXECUTING",
+		"provider.permission.replied", "command.transitioned:EXECUTING",
 		"provider.session.status", "command.transitioned:SUCCEEDED",
 	}
-	if got := run(t); !reflect.DeepEqual(got, want) {
-		t.Fatalf("got  %v\nwant %v", got, want)
-	}
+	each(t, func(t *testing.T, r *rig) {
+		if got := run(r); !reflect.DeepEqual(got, want) {
+			t.Fatalf("got  %v\nwant %v", got, want)
+		}
+	})
 }
 
 func TestRepeatableRun(t *testing.T) {
-	if a, b := run(t), run(t); !reflect.DeepEqual(a, b) {
-		t.Fatalf("runs differ:\n%v\n%v", a, b)
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			a, b := run(newRigWith(t, bk.make(t))), run(newRigWith(t, bk.make(t)))
+			if !reflect.DeepEqual(a, b) {
+				t.Fatalf("runs differ:\n%v\n%v", a, b)
+			}
+		})
 	}
 }
 
 func TestBlockedUntilReply(t *testing.T) {
-	r := newRig(t)
-	r.ask()
-	r.drain()
-	if n := len(r.all()); n != 1 || len(r.fk.Calls) != 0 {
-		t.Fatalf("events=%d calls=%d, want 1/0", n, len(r.fk.Calls))
-	}
+	each(t, func(t *testing.T, r *rig) {
+		r.ask()
+		if n := len(r.all()); n != 2 || r.b.Replies() != 0 {
+			t.Fatalf("events=%d replies=%d, want 2/0", n, r.b.Replies())
+		}
+	})
 }
 
 func TestDuplicateApproveAfterLoop(t *testing.T) {
-	r := newRig(t)
-	r.ask()
-	r.approve()
-	r.drain()
-	r.approve()
-	if p := r.last(); p.State != "REJECTED" || p.Reason != "already_resolved" || r.replies() != 1 {
-		t.Fatalf("last=%+v replies=%d", p, r.replies())
-	}
+	each(t, func(t *testing.T, r *rig) {
+		r.ask()
+		r.approve()
+		r.drain(2)
+		r.approve()
+		if p := r.last(); p.State != "REJECTED" || p.Reason != "already_resolved" || r.b.Replies() != 1 {
+			t.Fatalf("last=%+v replies=%d", p, r.b.Replies())
+		}
+	})
 }
 
 func TestDuplicateApproveBeforeDrain(t *testing.T) { // hits the unique index
-	r := newRig(t)
-	r.ask()
-	r.approve()
-	r.approve()
-	if p := r.last(); p.State != "REJECTED" || p.Reason != "already_resolved" || r.replies() != 1 {
-		t.Fatalf("last=%+v replies=%d", p, r.replies())
-	}
+	each(t, func(t *testing.T, r *rig) {
+		r.ask()
+		r.approve()
+		r.approve()
+		if p := r.last(); p.State != "REJECTED" || p.Reason != "already_resolved" || r.b.Replies() != 1 {
+			t.Fatalf("last=%+v replies=%d", p, r.b.Replies())
+		}
+	})
 }
 
 func TestTUIResolvedRejects(t *testing.T) {
-	r := newRig(t)
-	r.ask()
-	r.fk.Emit(provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "p1"})
-	r.drain()
-	r.approve()
-	if p := r.last(); p.State != "REJECTED" || p.Reason != "already_resolved" || len(r.fk.Calls) != 0 {
-		t.Fatalf("last=%+v calls=%d", p, len(r.fk.Calls))
-	}
+	each(t, func(t *testing.T, r *rig) {
+		r.ask()
+		r.b.ResolveExternally("p1")
+		r.drain(1)
+		r.approve()
+		if p := r.last(); p.State != "REJECTED" || p.Reason != "already_resolved" || r.b.Replies() != 0 {
+			t.Fatalf("last=%+v replies=%d", p, r.b.Replies())
+		}
+	})
+}
+
+// The reply loses the race: the log does not know yet, the provider does.
+func TestProvider404Rejects(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		r.ask()
+		r.b.ResolveExternally("p1") // not drained
+		r.approve()
+		want := []string{"command.transitioned:DISPATCHED", "command.transitioned:REJECTED"}
+		if got := tail(r.trail(), 2); !reflect.DeepEqual(got, want) {
+			t.Fatalf("tail %v, want %v", got, want)
+		}
+		if p := r.last(); p.Reason != "already_resolved" || r.b.Replies() != 0 {
+			t.Fatalf("last=%+v replies=%d", p, r.b.Replies())
+		}
+	})
+}
+
+func TestProviderErrorFails(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		r.ask()
+		r.b.FailReplies(500)
+		r.approve()
+		if p := r.last(); p.State != "FAILED" || p.ErrorCode != "provider_error" || p.ErrorMessage == "" {
+			t.Fatalf("last=%+v", p)
+		}
+	})
 }
 
 func TestProviderErrorFromDispatched(t *testing.T) {
@@ -199,14 +286,52 @@ func TestProviderErrorFromExecuting(t *testing.T) {
 	}
 	r.ask()
 	r.approve()
-	r.drain()
+	r.drain(1)
 	if p := r.last(); p.State != "EXECUTING" {
 		t.Fatalf("want EXECUTING, got %+v", p)
 	}
 	r.fk.Emit(provider.Event{Type: provider.SessionError, SessionID: "s1",
 		Raw: []byte(`{"error":{"name":"APIError","data":{"message":"402"}}}`)})
-	r.drain()
+	r.drain(1)
 	if p := r.last(); p.State != "FAILED" || p.ErrorCode != "provider_error" || p.ErrorMessage != "402" {
 		t.Fatalf("last=%+v", p)
+	}
+}
+
+// ackRig leaves the command ACKNOWLEDGED: the reply releases no events.
+func ackRig(t *testing.T) *rig {
+	r := newRig(t)
+	r.fk.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, nil }
+	r.ask()
+	r.approve()
+	if p := r.last(); p.State != "ACKNOWLEDGED" {
+		t.Fatalf("setup: want ACKNOWLEDGED, got %+v", p)
+	}
+	return r
+}
+
+func TestForeignRepliedNoop(t *testing.T) {
+	r := ackRig(t)
+	r.emit(provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "p2"})
+	r.drain(1)
+	want := []string{"command.transitioned:ACKNOWLEDGED", "provider.permission.replied"}
+	if got := tail(r.trail(), 2); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tail %v, want %v (foreign replied must not move the command)", got, want)
+	}
+	r.emit(provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "p1"})
+	r.drain(1)
+	want = []string{"provider.permission.replied", "command.transitioned:EXECUTING"}
+	if got := tail(r.trail(), 2); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tail %v, want %v (own replied must advance)", got, want)
+	}
+}
+
+func TestIdleWithoutReplied(t *testing.T) {
+	r := ackRig(t)
+	r.emit(status("idle"))
+	r.drain(1)
+	want := []string{"provider.session.status", "command.transitioned:EXECUTING", "command.transitioned:SUCCEEDED"}
+	if got := tail(r.trail(), 3); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tail %v, want %v", got, want)
 	}
 }
