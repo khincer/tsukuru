@@ -1,0 +1,22 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  go-ubuntu:
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: node}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: node/go.mod, cache-dependency-path: node/go.sum}
+      - run: go vet ./...
+      - run: test -z "$(gofmt -l .)" && go mod tidy -diff
+      - run: go test -race ./... # -race needs cgo, so it runs on Linux only
+  go-windows:
+    runs-on: windows-latest
+    defaults: {run: {working-directory: node}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: node/go.mod, cache-dependency-path: node/go.sum}
+      - run: go vet ./...
+      - run: go test ./...

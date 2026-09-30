@@ -16,6 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+	"go.yaml.in/yaml/v3"
+
+	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
 )
@@ -233,7 +237,8 @@ func TestRunEnvTokenNotPrinted(t *testing.T) {
 
 func TestLoopbackAddr(t *testing.T) {
 	for addr, ok := range map[string]bool{
-		"127.0.0.1:7878": true, "127.0.0.1:0": true, "127.5.5.5:1": true, "[::1]:7878": true,
+		"127.0.0.1:7878": true, "127.0.0.1:0": true, "[::1]:7878": true, // exactly the hosts the API's Host allowlist knows
+		"127.5.5.5:1": false, "127.0.0.2:1": false, "[::ffff:127.0.0.1]:1": false, "[0:0:0:0:0:0:0:1]:1": false, // loopback, but the printed URL would 403
 		"0.0.0.0:7878": false, "192.168.1.5:7878": false, "[::]:0": false, "localhost:7878": false,
 		":0": false, "garbage": false, "127.0.0.1": false, "[fe80::1%eth0]:1": false,
 	} {
@@ -455,6 +460,110 @@ func TestRunShutdownTimeoutExits1(t *testing.T) {
 	}
 	if !strings.Contains(n.out.String(), "shutdown") {
 		t.Errorf("no shutdown line:\n%s", n.out)
+	}
+}
+
+func TestRunShutdownWithOpenWS(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "sub", "tsukuru.db")
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(base, "http")+"/api/v1/ws",
+		&websocket.DialOptions{Subprotocols: []string{"tsukuru.v1", "bearer." + tok}})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.CloseNow()
+
+	n.cancel()
+	// The client is not reading, so it cannot answer the server's close frame: the WS
+	// handler stays inside its close handshake, and run must keep waiting for it (the
+	// store is closed only after the handlers drained).
+	select {
+	case <-n.done:
+		t.Fatalf("run returned %d while a WS handler was still closing; stderr:\n%s", n.code, n.out)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if _, _, err := c.Read(ctx); websocket.CloseStatus(err) != websocket.StatusGoingAway {
+		t.Fatalf("WS read after shutdown: %v, want a 1001 going-away close", err)
+	}
+	began := time.Now()
+	if code := n.exit(); code != 0 {
+		t.Errorf("exit %d, want 0; stderr:\n%s", code, n.out)
+	}
+	if d := time.Since(began); d > 5*time.Second {
+		t.Errorf("run took %v to return once the client answered the close", d)
+	}
+	st, err := events.Open(db) // the store was closed: the file is free again
+	if err != nil {
+		t.Fatalf("reopening the store after shutdown: %v", err)
+	}
+	st.Close()
+}
+
+func TestCIWorkflowPresent(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type step struct {
+		Uses string `yaml:"uses"`
+		Run  string `yaml:"run"`
+	}
+	var wf struct {
+		Jobs map[string]struct {
+			RunsOn   string `yaml:"runs-on"`
+			Defaults struct {
+				Run struct {
+					Dir string `yaml:"working-directory"`
+				}
+			}
+			Steps []step `yaml:"steps"`
+		}
+	}
+	if err := yaml.Unmarshal(b, &wf); err != nil {
+		t.Fatal(err)
+	}
+	if len(wf.Jobs) != 2 {
+		t.Fatalf("%d jobs, want exactly go-ubuntu and go-windows (no web job)", len(wf.Jobs))
+	}
+	for name, want := range map[string]struct {
+		runsOn string
+		race   bool
+		runs   []string
+	}{
+		"go-ubuntu":  {"ubuntu-latest", true, []string{"go vet", "gofmt -l", "go mod tidy -diff", "go test"}}, // -race needs cgo: Linux only
+		"go-windows": {"windows-latest", false, []string{"go vet", "go test"}},
+	} {
+		job, ok := wf.Jobs[name]
+		if !ok {
+			t.Errorf("job %s missing", name)
+			continue
+		}
+		if job.RunsOn != want.runsOn || job.Defaults.Run.Dir != "node" {
+			t.Errorf("%s: runs-on %q in %q, want %q in node", name, job.RunsOn, job.Defaults.Run.Dir, want.runsOn)
+		}
+		var runs string
+		for _, s := range job.Steps {
+			runs += s.Run + "\n"
+			if s.Uses != "" && !strings.HasPrefix(s.Uses, "actions/checkout@") && !strings.HasPrefix(s.Uses, "actions/setup-go@") {
+				t.Errorf("%s: unexpected action %q", name, s.Uses)
+			}
+		}
+		for _, sub := range want.runs {
+			if !strings.Contains(runs, sub) {
+				t.Errorf("%s: no step runs %q", name, sub)
+			}
+		}
+		if got := strings.Contains(runs, "-race"); got != want.race {
+			t.Errorf("%s: -race present = %v, want %v", name, got, want.race)
+		}
+		for _, bad := range []string{"git push", "gh ", "curl ", "docker "} { // a file only: nothing talks to a remote
+			if strings.Contains(runs, bad) {
+				t.Errorf("%s: step runs %q", name, bad)
+			}
+		}
 	}
 }
 

@@ -50,15 +50,16 @@ func main() {
 	os.Exit(code)
 }
 
-// loopbackAddr refuses anything but a loopback IP literal with a port: a name could
-// resolve elsewhere, and P0 has no opt-out.
+// loopbackAddr accepts only 127.0.0.1 and ::1 with a port: those are the hosts the API's
+// Host allowlist knows, so a bind can never answer 403 to its own printed URL. A name
+// could resolve elsewhere, and P0 has no opt-out.
 func loopbackAddr(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Errorf("TSUKURU_ADDR: %w", err)
 	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("TSUKURU_ADDR host %q is not a loopback IP literal", host)
+	if host != "127.0.0.1" && host != "::1" {
+		return fmt.Errorf("TSUKURU_ADDR host %q must be 127.0.0.1 or ::1", host)
 	}
 	return nil
 }

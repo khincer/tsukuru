@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 const (
@@ -166,6 +168,27 @@ func TestSubprotocolToken(t *testing.T) {
 				t.Fatalf("status %d, want %d", rec.Code, tc.status)
 			}
 		})
+	}
+}
+
+// The server echoes tsukuru.v1 and never the bearer entry, whatever the order offered.
+func TestSubprotocolEcho(t *testing.T) {
+	s := newRig(t).wsServe(nil)
+	for _, offer := range [][]string{{"tsukuru.v1", "bearer." + tok}, {"bearer." + tok, "tsukuru.v1"}, {"chat", "bearer." + tok, "tsukuru.v1"}} {
+		c, resp, err := s.dial(t, "", func(o *websocket.DialOptions) { o.Subprotocols = offer })
+		if err != nil {
+			t.Fatalf("offer %v: %v", offer, err)
+		}
+		if got := resp.Header.Get("Sec-WebSocket-Protocol"); got != "tsukuru.v1" || c.Subprotocol() != "tsukuru.v1" {
+			t.Fatalf("offer %v: echoed %q (conn %q), want exactly tsukuru.v1", offer, got, c.Subprotocol())
+		}
+	}
+	// a differently-cased duplicate would make the library echo the wrong spelling: the server refuses to serve it
+	c, _, err := s.dial(t, "", func(o *websocket.DialOptions) { o.Subprotocols = []string{"TSUKURU.V1", "tsukuru.v1", "bearer." + tok} })
+	if err == nil {
+		if got := closeStatus(t, c); got != websocket.StatusProtocolError {
+			t.Fatalf("a miscased echo was served: close status %d, want 1002", got)
+		}
 	}
 }
 

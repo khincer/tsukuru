@@ -1,0 +1,647 @@
+package acceptance
+
+// End-to-end scenarios over the real HTTP+WS stack: an httptest listener serving api.New
+// (the real Host/Origin/token chain and handlers) over the rig's store, service and
+// backend, a real coder/websocket client, and a Run goroutine ingesting provider events.
+// Every WS frame and every REST body is validated against protocol/openapi.yaml.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"tsukuru/node/internal/api"
+	"tsukuru/node/internal/events"
+	"tsukuru/node/internal/provider"
+	"tsukuru/node/internal/provider/fake"
+	"tsukuru/node/internal/schematest"
+)
+
+const e2eTok = "e2e_0123456789abcdefghijklmnopqrstuvwxyzABCD"
+
+// syncBuf is a log sink safe to read while the server goroutines write.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+// node is a rig served through the real API on a real listener.
+type node struct {
+	*rig
+	addr string
+	port int
+	logs *syncBuf
+	srv  *api.Server
+	stop context.CancelFunc
+}
+
+// serve starts the API over r and a Run goroutine; everything is torn down at cleanup.
+func serve(t *testing.T, r *rig, tune func(*api.Config)) *node {
+	t.Helper()
+	ts := httptest.NewUnstartedServer(nil)
+	root, stop := context.WithCancel(ctx)
+	ts.Config.BaseContext = func(net.Listener) context.Context { return root }
+	n := &node{rig: r, addr: ts.Listener.Addr().String(), logs: &syncBuf{}, stop: stop}
+	c := api.Config{Port: ts.Listener.Addr().(*net.TCPAddr).Port, Token: e2eTok, Log: slog.New(slog.NewTextHandler(n.logs, nil))}
+	if tune != nil {
+		tune(&c)
+	}
+	n.port = c.Port
+	n.srv = api.New(c, r.svc, r.st, r.b.Provider())
+	ts.Config.Handler = n.srv
+	ts.Start()
+	done := make(chan error, 1)
+	go func() { done <- r.svc.Run(root, r.ch) }()
+	t.Cleanup(func() { stop(); ts.Close(); n.srv.Wait(); <-done })
+	return n
+}
+
+var httpc = &http.Client{Timeout: 10 * time.Second}
+
+// req sends a request with the token and, for a body, Content-Type JSON; kv pairs override
+// (key "Host" sets r.Host, an empty value removes the header). Safe off the test goroutine.
+func (n *node) req(method, path, body string, kv ...string) (int, []byte, error) {
+	r, err := http.NewRequest(method, "http://"+n.addr+"/api/v1"+path, strings.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	r.Header.Set("Authorization", "Bearer "+e2eTok)
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	for i := 0; i < len(kv); i += 2 {
+		switch {
+		case kv[i] == "Host":
+			r.Host = kv[i+1]
+		case kv[i+1] == "":
+			r.Header.Del(kv[i])
+		default:
+			r.Header.Set(kv[i], kv[i+1])
+		}
+	}
+	resp, err := httpc.Do(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, b, err
+}
+
+func (n *node) do(t *testing.T, method, path, body string, kv ...string) (int, []byte) {
+	t.Helper()
+	code, b, err := n.req(method, path, body, kv...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code, b
+}
+
+// decode validates raw against components/schemas/<schema> and then unmarshals it into out.
+func decode(t *testing.T, schema string, raw []byte, out any) {
+	t.Helper()
+	if err := schematest.Valid(t, schema, raw); err != nil {
+		t.Fatalf("not a valid %s: %v\n%s", schema, err, raw)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (n *node) approvals(t *testing.T) (int64, []events.Approval) {
+	t.Helper()
+	code, b := n.do(t, "GET", "/approvals?state=pending", "")
+	var out struct {
+		AsOf      int64 `json:"as_of_seq"`
+		Approvals []events.Approval
+	}
+	if code != 200 {
+		t.Fatalf("GET /approvals: %d %s", code, b)
+	}
+	decode(t, "ApprovalsResponse", b, &out)
+	return out.AsOf, out.Approvals
+}
+
+type replyResp struct {
+	CommandID string `json:"command_id"`
+	State     string
+	Reason    string
+}
+
+// reply posts once for pid and returns the response; it is safe off the test goroutine.
+func (n *node) reply(pid string) (code int, raw []byte, err error) {
+	return n.req("POST", "/approvals/"+pid+"/reply", `{"reply":"once"}`)
+}
+
+func (n *node) mustReply(t *testing.T, pid string) replyResp {
+	t.Helper()
+	code, b, err := n.reply(pid)
+	if err != nil || code != 200 {
+		t.Fatalf("reply %s: %d %v %s", pid, code, err, b)
+	}
+	var rp replyResp
+	decode(t, "ReplyResponse", b, &rp)
+	return rp
+}
+
+// frame is one WS Event plus the payload fields the scenarios look at.
+type fields struct {
+	State        string `json:"state"`
+	Reason       string `json:"reason"`
+	CommandID    string `json:"command_id"`
+	PermissionID string `json:"permission_id"`
+	Text         string `json:"text"`
+}
+
+type frame struct {
+	events.Event
+	fields
+}
+
+func labels(fs []frame) (out []string) {
+	for _, f := range fs {
+		s := f.Type
+		if f.Type == "command.transitioned" {
+			s += ":" + f.State
+		}
+		out = append(out, s)
+	}
+	return
+}
+
+// stream is a WS client that checks every frame: a text frame, a valid Event, and a seq that
+// is exactly the previous one + 1 (no gap, no duplicate).
+type stream struct {
+	t    *testing.T
+	c    *websocket.Conn
+	last int64
+}
+
+func (n *node) dial(t *testing.T, query string, mod ...func(*websocket.DialOptions)) (*websocket.Conn, *http.Response, error) {
+	t.Helper()
+	o := &websocket.DialOptions{Subprotocols: []string{"tsukuru.v1", "bearer." + e2eTok}}
+	for _, m := range mod {
+		m(o)
+	}
+	c, resp, err := websocket.Dial(ctx, "ws://"+n.addr+"/api/v1/ws"+query, o)
+	if c != nil {
+		c.SetReadLimit(4 << 20)
+		t.Cleanup(func() { c.CloseNow() })
+	}
+	return c, resp, err
+}
+
+// mustDial connects from seq `from`.
+func (n *node) mustDial(t *testing.T, from int64) *stream {
+	t.Helper()
+	c, _, err := n.dial(t, "?from_seq="+strconv.FormatInt(from, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &stream{t, c, from}
+}
+
+func (s *stream) next() frame {
+	s.t.Helper()
+	rc, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	typ, b, err := s.c.Read(rc)
+	if err != nil {
+		s.t.Fatalf("after seq %d: %v", s.last, err)
+	}
+	if typ != websocket.MessageText {
+		s.t.Fatalf("frame type %v, want text", typ)
+	}
+	var f frame
+	decode(s.t, "Event", b, &f)
+	json.Unmarshal(f.Payload, &f.fields)
+	if f.Seq != s.last+1 {
+		s.t.Fatalf("seq %d after %d: not contiguous", f.Seq, s.last)
+	}
+	s.last = f.Seq
+	return f
+}
+
+// until reads frames up to and including the first one stop accepts.
+func (s *stream) until(stop func(frame) bool) (out []frame) {
+	s.t.Helper()
+	for {
+		f := s.next()
+		out = append(out, f)
+		if stop(f) {
+			return
+		}
+	}
+}
+
+func typed(typ string) func(frame) bool { return func(f frame) bool { return f.Type == typ } }
+
+func inState(f frame, id, state string) bool {
+	return f.Type == "command.transitioned" && f.CommandID == id && f.State == state
+}
+
+func TestE2EApproveLoop(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		ws := n.mustDial(t, 0)
+		r.b.Ask("s1", "p1")
+		fs := ws.until(typed("provider.permission.asked"))
+		if got, want := labels(fs), happyTrail[:2]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("before the reply: %v, want %v", got, want)
+		}
+		asOf, apps := n.approvals(t)
+		if len(apps) != 1 || apps[0].PermissionID != "p1" || apps[0].SessionID != "s1" || apps[0].AskedSeq != 2 || apps[0].CommandID != "" || asOf != 2 {
+			t.Fatalf("approvals as_of %d: %+v", asOf, apps)
+		}
+		rp := n.mustReply(t, "p1")
+		if !slices.Contains([]string{"ACKNOWLEDGED", "EXECUTING", "SUCCEEDED"}, rp.State) || rp.CommandID == "" {
+			t.Fatalf("reply answered %+v, want the winner's state at response time", rp)
+		}
+		fs = ws.until(func(f frame) bool { return inState(f, rp.CommandID, "SUCCEEDED") }) // SUCCEEDED is seen here, not in the reply
+		if got, want := labels(fs), happyTrail[2:]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("after the reply: %v, want %v", got, want)
+		}
+		for _, f := range fs {
+			if f.Type == "command.transitioned" && f.CommandID != rp.CommandID {
+				t.Fatalf("a foreign command in the trail: %+v", f.fields)
+			}
+		}
+		if _, apps := n.approvals(t); len(apps) != 0 || r.b.Replies() != 1 {
+			t.Fatalf("after SUCCEEDED: approvals %+v, replies %d", apps, r.b.Replies())
+		}
+	})
+}
+
+// A client that saw seq k reconnects with from_seq=k while appends land before and during
+// the catch-up: it gets exactly k+1..head, each once (stream.next checks every seq).
+func TestE2EResume(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		first := n.mustDial(t, 0)
+		r.b.Ask("s1", "p1")
+		first.until(func(f frame) bool { return f.Seq == 2 })
+		first.c.Close(websocket.StatusNormalClosure, "")
+		const k = 2
+		r.b.Ask("s1", "p2") // appended while disconnected
+		r.until("p2 ingested", func() bool { return r.count("provider.permission.asked") == 2 })
+		var asker sync.WaitGroup
+		asker.Add(1)
+		go func() { // appended during the reconnect and after it
+			defer asker.Done()
+			for i := 3; i <= 6; i++ {
+				r.b.Ask("s1", fmt.Sprintf("p%d", i))
+			}
+		}()
+		again := n.mustDial(t, k)
+		asker.Wait()
+		r.until("every ask ingested", func() bool { return r.count("provider.permission.asked") == 6 })
+		head, err := r.st.Head(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs := again.until(func(f frame) bool { return f.Seq == head })
+		if int64(len(fs)) != head-k || fs[0].Seq != k+1 {
+			t.Fatalf("got %d frames from seq %d, want %d from %d", len(fs), fs[0].Seq, head-k, k+1)
+		}
+		asked := map[string]int{}
+		for _, f := range fs {
+			if f.Type == "provider.permission.asked" {
+				asked[f.PermissionID]++
+			}
+		}
+		if !reflect.DeepEqual(asked, map[string]int{"p2": 1, "p3": 1, "p4": 1, "p5": 1, "p6": 1}) {
+			t.Fatalf("asked events after the resume: %v", asked)
+		}
+	})
+}
+
+// Two replies race: one wins, the other is REJECTED already_resolved (both 200), the WS shows
+// the winner SUCCEEDED, and the provider got exactly one reply.
+func TestE2EConcurrentReplies(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		ws := n.mustDial(t, 0)
+		r.b.Ask("s1", "p1")
+		ws.until(typed("provider.permission.asked"))
+		type res struct {
+			code int
+			raw  []byte
+			err  error
+		}
+		out, start := make(chan res, 2), make(chan struct{})
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				code, raw, err := n.reply("p1")
+				out <- res{code, raw, err}
+			}()
+		}
+		close(start)
+		var winner, loser replyResp
+		for i := 0; i < 2; i++ {
+			got := <-out
+			if got.err != nil || got.code != 200 {
+				t.Fatalf("reply: %d %v %s", got.code, got.err, got.raw)
+			}
+			var rp replyResp
+			decode(t, "ReplyResponse", got.raw, &rp)
+			if rp.State == "REJECTED" {
+				loser = rp
+			} else {
+				winner = rp
+			}
+		}
+		if winner.CommandID == "" || loser.CommandID == "" || loser.Reason != "already_resolved" || winner.CommandID == loser.CommandID {
+			t.Fatalf("want one winner and one already_resolved loser, got winner %+v loser %+v", winner, loser)
+		}
+		var won, lost bool
+		ws.until(func(f frame) bool {
+			won = won || inState(f, winner.CommandID, "SUCCEEDED")
+			lost = lost || inState(f, loser.CommandID, "REJECTED")
+			if f.Type == "command.transitioned" && f.State == "SUCCEEDED" && f.CommandID != winner.CommandID {
+				t.Fatalf("the loser's command succeeded: %+v", f.fields)
+			}
+			return won && lost
+		})
+		if r.b.Replies() != 1 {
+			t.Fatalf("the provider got %d replies, want exactly 1", r.b.Replies())
+		}
+	})
+}
+
+// A session with a pending approval is aborted: the WS shows node.abort, then the provider's
+// error, idle and replied, and the approval is gone. (A stub abort also rejects the pending
+// permission, so Replies() is not asserted here.)
+func TestE2EAbort(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		ws := n.mustDial(t, 0)
+		r.b.Ask("s1", "p1")
+		ws.until(typed("provider.permission.asked"))
+		if code, b := n.do(t, "POST", "/sessions/s1/abort", "{}"); code != 204 || len(b) != 0 {
+			t.Fatalf("abort: %d %q, want 204 with no body", code, b)
+		}
+		fs := ws.until(func(f frame) bool { return f.Type == "provider.permission.replied" && f.PermissionID == "p1" })
+		var want = []string{"node.abort", "provider.session.error", "provider.session.status", "provider.permission.replied"}
+		var got []string
+		for _, l := range labels(fs) {
+			if slices.Contains(want, l) && !slices.Contains(got, l) {
+				got = append(got, l)
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("abort trail %v, want %v in this order", labels(fs), want)
+		}
+		if _, apps := n.approvals(t); len(apps) != 0 {
+			t.Fatalf("approvals after the abort: %+v", apps)
+		}
+	})
+}
+
+// With a command open (the fake's reply releases nothing, so it stays ACKNOWLEDGED) abort
+// cancels it before node.abort; the provider's late session.error changes no command.
+func TestE2EAbortCancelsOpenCommand(t *testing.T) {
+	r := newRig(t)
+	r.fk.OnReply = func(c fake.Call) ([]provider.Event, error) { return nil, nil }
+	n := serve(t, r, nil)
+	ws := n.mustDial(t, 0)
+	r.b.Ask("s1", "p1")
+	ws.until(typed("provider.permission.asked"))
+	if rp := n.mustReply(t, "p1"); rp.State != "ACKNOWLEDGED" {
+		t.Fatalf("setup: reply state %q, want ACKNOWLEDGED", rp.State)
+	}
+	if code, _ := n.do(t, "POST", "/sessions/s1/abort", "{}"); code != 204 {
+		t.Fatalf("abort: %d", code)
+	}
+	fs := ws.until(typed("provider.session.status")) // the abort's idle: the last event of this abort
+	want := []string{"command.transitioned:REQUESTED", "command.transitioned:ACCEPTED", "command.transitioned:DISPATCHED",
+		"command.transitioned:ACKNOWLEDGED", "command.transitioned:CANCELLED", "node.abort", "provider.session.error", "provider.session.status"}
+	if got := labels(fs); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+	if fs[4].Reason != "aborted" {
+		t.Fatalf("CANCELLED reason %q, want aborted", fs[4].Reason)
+	}
+	if _, apps := n.approvals(t); len(apps) != 0 { // hidden: its latest command is terminal
+		t.Fatalf("approvals after the abort: %+v", apps)
+	}
+	if got := r.trail(); !reflect.DeepEqual(got[len(got)-4:], want[4:]) {
+		t.Fatalf("a late event changed the trail: %v", got)
+	}
+}
+
+func TestE2EPrompt(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		ws := n.mustDial(t, 0)
+		const text = "  say \"héllo\"\n\tand stop\n" // edge whitespace must survive verbatim
+		in, _ := json.Marshal(map[string]string{"text": text})
+		if code, b := n.do(t, "POST", "/sessions/s1/prompt", string(in)); code != 202 || len(b) != 0 {
+			t.Fatalf("prompt: %d %q, want 202 with no body", code, b)
+		}
+		fs := ws.until(typed("node.prompt"))
+		if f := fs[len(fs)-1]; f.Text != text || f.SessionID != "s1" {
+			t.Fatalf("node.prompt %+v", f)
+		}
+		if r.b.Prompts() != 1 {
+			t.Fatalf("the provider got %d prompts, want 1", r.b.Prompts())
+		}
+		if _, ok := r.b.(fakeBackend); ok { // the fake's default OnPrompt: a run that asks
+			ws.until(typed("provider.permission.asked"))
+			if _, apps := n.approvals(t); len(apps) != 1 || apps[0].PermissionID != "p-1" {
+				t.Fatalf("approvals after a prompt: %+v", apps)
+			}
+		}
+	})
+}
+
+// rawUpgrade sends a WS upgrade GET by hand (Host, optional Origin, the token in the
+// subprotocol) and returns the status line's code.
+func (n *node) rawUpgrade(t *testing.T, host, origin string) int {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", n.addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	h := "Origin: " + origin + "\r\n"
+	if origin == "" {
+		h = ""
+	}
+	fmt.Fprintf(c, "GET /api/v1/ws HTTP/1.1\r\nHost: %s\r\n%sUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: tsukuru.v1, bearer.%s\r\n\r\n", host, h, e2eTok)
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode
+}
+
+func TestE2ESecurity(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		p := strconv.Itoa(n.port)
+		evil := "evil.com:" + p
+		for _, tc := range []struct {
+			name, path string
+			kv         []string
+			want       int
+			code       string
+		}{
+			{"no token", "/approvals", []string{"Authorization", ""}, 401, "unauthorized"},
+			{"token only in the query", "/approvals?token=" + e2eTok, []string{"Authorization", ""}, 401, "unauthorized"},
+			{"bad origin", "/approvals", []string{"Origin", "http://evil.com"}, 403, "origin_forbidden"},
+			{"rebinding: Host and Origin evil.com with a valid token", "/approvals", []string{"Host", evil, "Origin", "http://evil.com:" + p}, 403, "host_forbidden"},
+			{"rebinding on a POST", "/sessions/s1/abort", []string{"Host", evil}, 403, "host_forbidden"},
+			{"no Origin with the token", "/approvals", nil, 200, ""},
+			{"own Origin with the token", "/approvals", []string{"Origin", "http://127.0.0.1:" + p}, 200, ""},
+		} {
+			t.Run("REST/"+tc.name, func(t *testing.T) {
+				method, body := "GET", ""
+				if strings.HasSuffix(tc.path, "/abort") {
+					method, body = "POST", "{}"
+				}
+				code, b := n.do(t, method, tc.path, body, tc.kv...)
+				if code != tc.want {
+					t.Fatalf("status %d, want %d (%s)", code, tc.want, b)
+				}
+				if tc.want >= 400 {
+					var e struct{ Error struct{ Code string } }
+					decode(t, "Error", b, &e)
+					if e.Error.Code != tc.code || strings.Contains(string(b), e2eTok) {
+						t.Fatalf("body %s, want code %q and no token", b, tc.code)
+					}
+				}
+			})
+		}
+		only := func(sp ...string) func(*websocket.DialOptions) {
+			return func(o *websocket.DialOptions) { o.Subprotocols = sp }
+		}
+		for _, tc := range []struct {
+			name, query string
+			mod         func(*websocket.DialOptions)
+			want        int
+		}{
+			{"no token", "", only("tsukuru.v1"), 401},
+			{"token only in the query", "?token=" + e2eTok, only("tsukuru.v1"), 401},
+			{"bad origin", "", func(o *websocket.DialOptions) { o.HTTPHeader = http.Header{"Origin": {"http://evil.com"}} }, 403},
+			{"rebinding Host", "", func(o *websocket.DialOptions) {
+				o.Host = evil
+				o.HTTPHeader = http.Header{"Origin": {"http://evil.com:" + p}}
+			}, 403},
+			{"rebinding Host alone, no Origin", "", func(o *websocket.DialOptions) { o.Host = evil }, 403},
+			{"no Origin with the token", "", nil, 101},
+		} {
+			t.Run("WS/"+tc.name, func(t *testing.T) {
+				var mod []func(*websocket.DialOptions)
+				if tc.mod != nil {
+					mod = append(mod, tc.mod)
+				}
+				c, resp, err := n.dial(t, tc.query, mod...)
+				if resp == nil || resp.StatusCode != tc.want || (err == nil) != (tc.want == 101) {
+					t.Fatalf("resp %v err %v, want %d", resp, err, tc.want)
+				}
+				if tc.want == 101 { // only tsukuru.v1 is echoed, never the bearer entry
+					if got := resp.Header.Get("Sec-WebSocket-Protocol"); got != "tsukuru.v1" || c.Subprotocol() != "tsukuru.v1" {
+						t.Fatalf("echoed subprotocol %q / %q, want exactly tsukuru.v1", got, c.Subprotocol())
+					}
+				}
+			})
+		}
+		t.Run("WS/raw upgrade", func(t *testing.T) {
+			if got := n.rawUpgrade(t, evil, "http://evil.com:"+p); got != 403 {
+				t.Fatalf("rebinding upgrade: %d, want 403", got)
+			}
+			if got := n.rawUpgrade(t, evil, ""); got != 403 { // the Host check stands on its own, without a bad Origin
+				t.Fatalf("rebinding upgrade without an Origin: %d, want 403", got)
+			}
+			if got := n.rawUpgrade(t, n.addr, ""); got != 101 { // the same request with our own Host is well-formed
+				t.Fatalf("control upgrade: %d, want 101", got)
+			}
+		})
+		// a WS request is logged when its handler ends; the ones above are all closed by now
+		r.until("the WS upgrades logged", func() bool { return strings.Contains(n.logs.String(), "status=101") })
+		log := n.logs.String()
+		if strings.Contains(log, e2eTok) || strings.Contains(log, "bearer.") || !strings.Contains(log, "path=/api/v1/ws") || !strings.Contains(log, "status=403") {
+			t.Fatalf("log must show the requests and never the token or a bearer subprotocol:\n%s", log)
+		}
+	})
+}
+
+// A client that never reads is dropped after the write timeout while a second client keeps
+// receiving every event, in order, including those appended after the drop. The events go
+// straight through the store: the fake would panic past its 64 buffered events. The library
+// drops the socket when a write deadline passes, so the slow client sees a read error, not a
+// close frame.
+func TestE2ESlowConsumer(t *testing.T) {
+	r := newRig(t)
+	n := serve(t, r, func(c *api.Config) { c.WriteTimeout = 200 * time.Millisecond })
+	slow := n.mustDial(t, 0) // never reads
+	fast := n.mustDial(t, 0)
+	const total = 1000
+	text, _ := json.Marshal(map[string]string{"session_id": "s1", "text": strings.Repeat("x", 16<<10)})
+	appendOne := func() error {
+		_, err := r.st.Append(ctx, nil, events.Event{TS: "t", Type: "node.prompt", SessionID: "s1", Payload: text})
+		return err
+	}
+	appended := make(chan error, 1)
+	go func() {
+		for i := 0; i < total; i++ {
+			if err := appendOne(); err != nil {
+				appended <- err
+				return
+			}
+		}
+		appended <- nil
+	}()
+	for i := 0; i < total; i++ {
+		fast.next()
+	}
+	if err := <-appended; err != nil {
+		t.Fatal(err)
+	}
+	r.until("the slow consumer to be dropped", func() bool { return strings.Contains(n.logs.String(), "slow consumer") })
+	read := 0 // what the kernel buffers held, then the connection is dead
+	for {
+		rc, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _, err := slow.c.Read(rc)
+		cancel()
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("the slow client's connection is still open")
+			}
+			break
+		}
+		read++
+	}
+	if read >= total {
+		t.Fatalf("the slow client received all %d events", read)
+	}
+	if err := appendOne(); err != nil { // the healthy client is unaffected by the drop
+		t.Fatal(err)
+	}
+	if f := fast.next(); f.Seq != total+1 {
+		t.Fatalf("after the drop: seq %d, want %d", f.Seq, total+1)
+	}
+}

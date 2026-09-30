@@ -200,6 +200,12 @@ func TestStatusCodes(t *testing.T) {
 		{path: "/events?limit=-5", status: 400, code: "bad_request"},
 		{path: "/sessions", status: 200, resp: "SessionsResponse"},
 		{path: "/sessions", setup: sessionsFail, status: 502, code: "provider_error"},
+		{path: "/ws?from_seq=abc", status: 400, code: "bad_request"},
+		{path: "/ws?from_seq=1", status: 400, code: "bad_request"},  // ahead of an empty log
+		{path: "/ws", status: 400, code: "bad_request"},             // a plain GET offers no tsukuru.v1
+		{path: "/ws", setup: closed, status: 500, code: "internal"}, // the 503 cap needs held connections: TestWSCap503
+		{path: "/ws", hdr: []string{"Authorization", ""}, status: 401, code: "unauthorized"},
+		{path: "/ws", hdr: []string{"Origin", "http://evil.com"}, status: 403, code: "origin_forbidden"},
 
 		{method: post, path: "/approvals/per_1/reply", body: once, setup: asked1, status: 200, resp: "ReplyResponse", req: "ReplyRequest"},
 		{method: post, path: "/approvals/per_1/reply", body: `{"reply":"reject"}`, setup: asked1, status: 200, resp: "ReplyResponse", req: "ReplyRequest"},
@@ -768,12 +774,13 @@ func TestPathsDefined(t *testing.T) {
 	want := map[string]string{
 		"/api/v1/approvals": "get", "/api/v1/approvals/{permission_id}/reply": "post", "/api/v1/sessions": "get",
 		"/api/v1/events": "get", "/api/v1/sessions/{session_id}/prompt": "post", "/api/v1/sessions/{session_id}/abort": "post",
+		"/api/v1/ws": "get",
 	}
 	for p, m := range want {
 		item, _ := paths[p].(map[string]any)
 		op, _ := item[m].(map[string]any)
 		resp, _ := op["responses"].(map[string]any)
-		if len(item) != 1 || op == nil || op["security"] == nil || resp["401"] == nil || resp["403"] == nil || resp["200"] == nil && resp["202"] == nil && resp["204"] == nil {
+		if len(item) != 1 || op == nil || op["security"] == nil || resp["401"] == nil || resp["403"] == nil || resp["200"] == nil && resp["202"] == nil && resp["204"] == nil && resp["101"] == nil || p == "/api/v1/ws" && resp["503"] == nil {
 			t.Errorf("%s: want exactly %s with security, 401, 403 and a success response; got %v", p, m, item)
 		}
 	}

@@ -100,6 +100,23 @@ paths:
         '415': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
+  /api/v1/ws:
+    get:
+      operationId: streamEvents
+      summary: >-
+        WebSocket upgrade. Sends every event with seq > from_seq as one text frame holding one Event,
+        then live events. Offer subprotocols tsukuru.v1 and bearer.<token>; only tsukuru.v1 is echoed.
+        The client sends nothing; any data frame closes the connection. Resume with the last seq seen.
+      security: [{bearer: []}]
+      parameters:
+        - {name: from_seq, in: query, required: false, schema: {type: integer, minimum: 0, default: 0}, description: Must not be ahead of the log head}
+      responses:
+        '101': {description: Switching Protocols}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     bearer: {type: http, scheme: bearer}
@@ -121,7 +138,7 @@ components:
             code:
               type: string
               enum: [bad_request, unauthorized, host_forbidden, origin_forbidden, not_found, method_not_allowed,
-                unsupported_media_type, payload_too_large, unknown_permission, provider_error, internal]
+                unsupported_media_type, payload_too_large, unknown_permission, provider_error, too_many_connections, internal]
             message: {type: string, minLength: 1}
     Approval:
       type: object

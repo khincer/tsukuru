@@ -24,6 +24,10 @@ type Config struct {
 	Token        string   // bearer token; an empty token rejects every request
 	ExtraOrigins []string // TSUKURU_ALLOWED_ORIGINS, matched exactly
 	Log          *slog.Logger
+
+	MaxConns     int           // concurrent WS connections; 0 means 16
+	WriteTimeout time.Duration // per WS message; 0 means 10s
+	PingInterval time.Duration // WS keepalive period and pong wait; 0 means 25s
 }
 
 func (c Config) String() string {
@@ -135,13 +139,19 @@ func hostOK(port int, next http.Handler) http.Handler {
 	})
 }
 
-// originOK allows a request with no Origin; otherwise the single Origin must be
-// one of the node's own origins or a configured extra one. "null" never matches.
-func originOK(c Config, next http.Handler) http.Handler {
+// allowedOrigins are the node's own origins plus the configured extra ones.
+func allowedOrigins(c Config) []string {
 	allowed := slices.Clone(c.ExtraOrigins)
 	for _, h := range loopbackHosts(c.Port) {
 		allowed = append(allowed, "http://"+h)
 	}
+	return allowed
+}
+
+// originOK allows a request with no Origin; otherwise the single Origin must be
+// one of allowedOrigins. "null" never matches.
+func originOK(c Config, next http.Handler) http.Handler {
+	allowed := allowedOrigins(c)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if v, present := r.Header["Origin"]; present && (len(v) != 1 || !slices.Contains(allowed, v[0])) {
 			writeErr(w, 403, "origin_forbidden", "origin not allowed")
@@ -173,12 +183,20 @@ func presented(r *http.Request) string {
 		}
 		return ""
 	}
-	for _, line := range r.Header.Values("Sec-WebSocket-Protocol") {
-		for _, p := range strings.Split(line, ",") {
-			if t, ok := strings.CutPrefix(strings.TrimSpace(p), "bearer."); ok {
-				return t
-			}
+	for _, p := range offered(r) {
+		if t, ok := strings.CutPrefix(p, "bearer."); ok {
+			return t
 		}
 	}
 	return ""
+}
+
+// offered lists the subprotocols the client offered, across header lines, trimmed.
+func offered(r *http.Request) (out []string) {
+	for _, line := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for _, p := range strings.Split(line, ",") {
+			out = append(out, strings.TrimSpace(p))
+		}
+	}
+	return out
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"tsukuru/node/internal/commands"
@@ -36,22 +38,35 @@ type handlers struct {
 	st  *events.Store
 	p   provider.Provider
 	log *slog.Logger
+
+	sem          chan struct{}   // WS connection slots
+	wg           *sync.WaitGroup // the Server's: WS handlers Shutdown does not track
+	origins      []string        // the library's origin patterns
+	writeTimeout time.Duration
+	ping         time.Duration
 }
 
-// New builds the REST API over the service, the store and the provider.
+// New builds the REST and WS API over the service, the store and the provider.
 func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider) *Server {
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
-	h := &handlers{svc, st, p, c.Log}
+	h := &handlers{svc: svc, st: st, p: p, log: c.Log,
+		sem:          make(chan struct{}, cmp.Or(c.MaxConns, 16)),
+		origins:      originPatterns(c),
+		writeTimeout: cmp.Or(c.WriteTimeout, 10*time.Second),
+		ping:         cmp.Or(c.PingInterval, 25*time.Second)}
 	m := newMux()
+	route(m, "GET", prefix+"/ws", h.ws)
 	route(m, "GET", prefix+"/approvals", h.approvals)
 	route(m, "POST", prefix+"/approvals/{permission_id}/reply", h.reply)
 	route(m, "GET", prefix+"/sessions", h.sessions)
 	route(m, "GET", prefix+"/events", h.eventsPage)
 	route(m, "POST", prefix+"/sessions/{session_id}/prompt", h.prompt)
 	route(m, "POST", prefix+"/sessions/{session_id}/abort", h.abort)
-	return newServer(c, m)
+	s := newServer(c, m)
+	h.wg = &s.wg
+	return s
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

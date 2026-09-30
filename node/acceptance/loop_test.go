@@ -27,6 +27,7 @@ type backend interface {
 	ResolveExternally(pid string) // the TUI answers: replied only
 	FailReplies(status int)       // every later reply fails with this status
 	Replies() int                 // replies that reached the backend
+	Prompts() int                 // prompts that reached the backend
 }
 
 type fakeBackend struct{ *fake.Fake }
@@ -35,14 +36,16 @@ func (b fakeBackend) Provider() provider.Provider { return b.Fake }
 func (b fakeBackend) FailReplies(status int) {
 	b.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, fmt.Errorf("fake: status %d", status) }
 }
-func (b fakeBackend) Replies() (n int) {
+func (b fakeBackend) calls(method string) (n int) {
 	for _, c := range b.Calls {
-		if c.Method == "ReplyPermission" {
+		if c.Method == method {
 			n++
 		}
 	}
 	return
 }
+func (b fakeBackend) Replies() int { return b.calls("ReplyPermission") }
+func (b fakeBackend) Prompts() int { return b.calls("SendPrompt") }
 
 // stubBackend is the real OpenCode adapter talking to the in-process ocstub.
 type stubBackend struct {
@@ -55,6 +58,7 @@ func (b stubBackend) Ask(sid, pid string)          { b.stub.Ask(sid, pid) }
 func (b stubBackend) ResolveExternally(pid string) { b.stub.ResolveExternally(pid) }
 func (b stubBackend) FailReplies(status int)       { b.stub.FailReplies(status) }
 func (b stubBackend) Replies() int                 { return b.stub.Replies() }
+func (b stubBackend) Prompts() int                 { return b.stub.Prompts() }
 
 func newStubBackend(t *testing.T) backend { return newStubBackendWith(t, func(*opencode.Config) {}) }
 
