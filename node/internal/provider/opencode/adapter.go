@@ -318,6 +318,8 @@ func (a *Adapter) Abort(ctx context.Context, sid string) error {
 	return errors.Join(errs...)
 }
 
+func (a *Adapter) Sessions(ctx context.Context) ([]provider.Session, error) { return a.c.Sessions(ctx) }
+
 // CreateSession creates a session with the given permission rules and returns its id.
 func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, error) {
 	return a.c.CreateSession(ctx, rules)

@@ -3,64 +3,26 @@ package events_test
 import (
 	"context"
 	"encoding/json"
-	"os"
+	"errors"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/santhosh-tekuri/jsonschema/v6"
-	"go.yaml.in/yaml/v3"
 
 	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
+	"tsukuru/node/internal/schematest"
 )
 
-var doc map[string]any
-
-func schema(t *testing.T, name string) *jsonschema.Schema {
-	t.Helper()
-	if doc == nil {
-		b, err := os.ReadFile("../../../protocol/openapi.yaml")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := yaml.Unmarshal(b, &doc); err != nil {
-			t.Fatal(err)
-		}
-	}
-	j, _ := json.Marshal(doc)
-	inst, err := jsonschema.UnmarshalJSON(strings.NewReader(string(j)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := jsonschema.NewCompiler()
-	if err := c.AddResource("mem://openapi.json", inst); err != nil {
-		t.Fatal(err)
-	}
-	s, err := c.Compile("mem://openapi.json#/components/schemas/" + name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-func valid(t *testing.T, name string, raw []byte) error {
-	t.Helper()
-	v, err := jsonschema.UnmarshalJSON(strings.NewReader(string(raw)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return schema(t, name).Validate(v)
-}
+var valid = schematest.Valid
 
 func TestValidDocument(t *testing.T) {
-	schema(t, "Event")
-	if v, _ := doc["openapi"].(string); !strings.HasPrefix(v, "3.1") {
+	schematest.Schema(t, "Event")
+	if v, _ := schematest.Doc(t)["openapi"].(string); !strings.HasPrefix(v, "3.1") {
 		t.Fatalf("openapi = %q", v)
 	}
-	schema(t, "CommandTransitionedPayload")
+	schematest.Schema(t, "CommandTransitionedPayload")
 }
 
 func TestLoopOutputValidates(t *testing.T) {
@@ -77,29 +39,39 @@ func TestLoopOutputValidates(t *testing.T) {
 	if _, err := svc.Approve(ctx, "p1", provider.Once); err != nil {
 		t.Fatal(err)
 	}
-	for len(ch) > 0 {
-		if err := svc.Ingest(ctx, <-ch); err != nil {
-			t.Fatal(err)
+	drain := func() {
+		for len(ch) > 0 {
+			if err := svc.Ingest(ctx, <-ch); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	evs, _ := st.Read(ctx, 0)
-	if len(evs) < 8 {
-		t.Fatalf("only %d events", len(evs))
+	drain()
+	if err := svc.Prompt(ctx, "s1", "hello"); err != nil { // node.prompt, then busy and asked p-1
+		t.Fatal(err)
 	}
+	drain()
+	fk.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+	if err := svc.Prompt(ctx, "s1", "again"); !errors.Is(err, commands.ErrProvider) { // node.prompt, node.error
+		t.Fatalf("failing Prompt = %v, want ErrProvider", err)
+	}
+	if err := svc.Abort(ctx, "s1"); err != nil { // node.abort, then session.error, idle, replied p-1
+		t.Fatal(err)
+	}
+	drain()
+	evs, _ := st.Read(ctx, 0)
+	seen := map[string]bool{}
 	for _, e := range evs {
+		seen[e.Type] = true
 		b, _ := json.Marshal(e)
 		if err := valid(t, "Event", b); err != nil {
 			t.Fatalf("seq %d: %v", e.Seq, err)
 		}
-		switch e.Type {
-		case "command.transitioned":
-			if err := valid(t, "CommandTransitionedPayload", e.Payload); err != nil {
-				t.Fatalf("seq %d: %v", e.Seq, err)
-			}
-		case "provider.permission.asked":
-			if err := valid(t, "PermissionAskedPayload", e.Payload); err != nil {
-				t.Fatalf("seq %d: %v", e.Seq, err)
-			}
+	}
+	for _, typ := range []string{"command.transitioned", "provider.permission.asked", "provider.permission.replied",
+		"provider.session.status", "provider.session.error", "node.prompt", "node.abort", "node.error"} {
+		if !seen[typ] {
+			t.Errorf("event type %s never produced (seen %v)", typ, seen)
 		}
 	}
 }
@@ -117,5 +89,77 @@ func TestFailedNeedsErrorCode(t *testing.T) {
 	}
 	if err := valid(t, "CommandTransitionedPayload", []byte(base+`,"error_code":"x","error_message":"y"}`)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func event(typ, payload string) []byte {
+	return []byte(`{"seq":1,"ts":"t","type":"` + typ + `","payload":` + payload + `}`)
+}
+
+// branches maps every Event type to a payload its own branch accepts.
+var branches = map[string]string{
+	"command.transitioned":        `{"command_id":"c","kind":"reply_permission","state":"ACCEPTED","permission_id":"p"}`,
+	"provider.permission.asked":   `{"session_id":"s","permission_id":"p","raw":{}}`,
+	"provider.permission.replied": `{"session_id":"s","permission_id":"p","raw":{}}`,
+	"provider.session.status":     `{"session_id":"s","raw":{"status":{"type":"busy"}}}`,
+	"provider.session.error":      `{"session_id":"s","raw":{}}`,
+	"node.prompt":                 `{"session_id":"s","text":"hi"}`,
+	"node.abort":                  `{"session_id":"s"}`,
+	"node.error":                  `{"op":"prompt","session_id":"s","message":"boom"}`,
+}
+
+func TestEventBranchesValid(t *testing.T) {
+	if len(branches) != 8 {
+		t.Fatalf("%d branches, want 8", len(branches))
+	}
+	for typ, payload := range branches {
+		if err := valid(t, "Event", event(typ, payload)); err != nil {
+			t.Errorf("%s: %v", typ, err)
+		}
+	}
+}
+
+func TestEventIsOneOf(t *testing.T) {
+	schemas, _ := schematest.Doc(t)["components"].(map[string]any)["schemas"].(map[string]any)
+	ev, _ := schemas["Event"].(map[string]any)
+	if oneOf, _ := ev["oneOf"].([]any); len(oneOf) != 8 {
+		t.Fatalf("oneOf has %d branches, want 8", len(oneOf))
+	}
+	disc, _ := ev["discriminator"].(map[string]any)
+	mapping, _ := disc["mapping"].(map[string]any)
+	if disc["propertyName"] != "type" || len(mapping) != 8 {
+		t.Fatalf("discriminator = %v", disc)
+	}
+	for typ := range branches {
+		ref, ok := mapping[typ].(string)
+		if !ok {
+			t.Errorf("no discriminator mapping for %s", typ)
+			continue
+		}
+		if _, ok := schemas[strings.TrimPrefix(ref, "#/components/schemas/")]; !ok {
+			t.Errorf("%s maps to missing component %s", typ, ref)
+		}
+	}
+}
+
+func TestUnknownTypeFails(t *testing.T) {
+	if valid(t, "Event", event("node.bogus", `{"session_id":"s"}`)) == nil {
+		t.Fatal("unknown type validated")
+	}
+}
+
+func TestWrongBranchFails(t *testing.T) {
+	for name, raw := range map[string][]byte{
+		"node.prompt with a permission_id-only payload": event("node.prompt", `{"permission_id":"p"}`),
+		"node.prompt without text":                      event("node.prompt", `{"session_id":"s"}`),
+		"session.status without session_id":             event("provider.session.status", `{"raw":{}}`),
+		"node.abort payload with an extra field":        event("node.abort", `{"session_id":"s","text":"x"}`),
+		"node.error with an unknown op":                 event("node.error", `{"op":"reply","session_id":"s","message":"m"}`),
+		"envelope with an extra top-level field":        []byte(`{"seq":1,"ts":"t","type":"node.abort","extra":1,"payload":{"session_id":"s"}}`),
+		"valid node.abort without seq":                  []byte(`{"ts":"t","type":"node.abort","payload":{"session_id":"s"}}`),
+	} {
+		if valid(t, "Event", raw) == nil {
+			t.Errorf("%s: validated", name)
+		}
 	}
 }

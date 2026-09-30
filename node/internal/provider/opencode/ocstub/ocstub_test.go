@@ -2,6 +2,7 @@ package ocstub
 
 import (
 	"bufio"
+	"encoding/json"
 	"io"
 	"net/http"
 	"reflect"
@@ -139,5 +140,65 @@ func TestDropStream(t *testing.T) {
 	s.Idle("s1")        // the new stream receives frames again; p1's ask was never replayed
 	if line, _ := br.ReadString('\n'); !strings.Contains(line, `"session.status"`) {
 		t.Fatalf("got %q", line)
+	}
+}
+
+// GET /session lists seeded sessions plus sids first seen through Ask or POST /session,
+// each once, with every field OpenCode 1.18.33 marks required.
+func TestGetSession(t *testing.T) {
+	s := New("")
+	defer s.Close()
+	if code, body, _ := do(t, s, "GET", "/session", "", ""); code != 200 || body != "[]" {
+		t.Fatalf("empty: %d %s", code, body)
+	}
+	s.AddSession("seed")
+	s.Ask("asked", "p1")
+	s.Ask("asked", "p2") // same session: listed once
+	s.AddSession("seed") // seeding twice: still once
+	code, body, _ := do(t, s, "POST", "/session", `{}`, "")
+	if code != 200 {
+		t.Fatalf("POST /session: %d %s", code, body)
+	}
+	var created struct{ ID string }
+	json.Unmarshal([]byte(body), &created)
+
+	code, body, _ = do(t, s, "GET", "/session", "", "")
+	var list []map[string]any
+	if err := json.Unmarshal([]byte(body), &list); err != nil || code != 200 {
+		t.Fatalf("GET /session: %d %s (%v)", code, body, err)
+	}
+	var ids []string
+	for _, ses := range list {
+		for _, k := range []string{"id", "slug", "projectID", "directory", "title", "version"} {
+			if v, ok := ses[k].(string); !ok || v == "" {
+				t.Errorf("session %v: %q missing or empty", ses["id"], k)
+			}
+		}
+		tm, _ := ses["time"].(map[string]any)
+		for _, k := range []string{"created", "updated"} {
+			if _, ok := tm[k].(float64); !ok {
+				t.Errorf("session %v: time.%s missing", ses["id"], k)
+			}
+		}
+		ids = append(ids, ses["id"].(string))
+	}
+	if want := []string{"seed", "asked", created.ID}; !reflect.DeepEqual(ids, want) {
+		t.Fatalf("ids %v, want %v", ids, want)
+	}
+}
+
+func TestPromptsCounted(t *testing.T) {
+	s := New("")
+	defer s.Close()
+	if s.Prompts() != 0 {
+		t.Fatalf("prompts %d before any", s.Prompts())
+	}
+	for range 2 {
+		if code, _, _ := do(t, s, "POST", "/session/s1/prompt_async", `{}`, ""); code != 204 {
+			t.Fatalf("prompt_async: %d", code)
+		}
+	}
+	if s.Prompts() != 2 {
+		t.Fatalf("prompts %d, want 2", s.Prompts())
 	}
 }

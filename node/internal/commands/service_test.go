@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -189,5 +190,263 @@ func TestRunStopsOnIngestError(t *testing.T) {
 	ch <- provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}
 	if err := svc.Run(ctx, ch); err == nil {
 		t.Fatal("Run = nil, want the Ingest error")
+	}
+}
+
+func TestApproveUnknownPermission(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	_, err := svc.Approve(ctx, "per_x", provider.Once)
+	if !errors.Is(err, ErrUnknownPermission) {
+		t.Fatalf("got %v, want ErrUnknownPermission", err)
+	}
+	if len(f.Calls) != 0 || len(types(t, st)) != 0 {
+		t.Fatalf("provider calls %v, events %v; want none", f.Calls, types(t, st))
+	}
+
+	// a store failure is not "unknown": it comes back as-is
+	st.Close()
+	if _, err := svc.Approve(ctx, "per_x", provider.Once); err == nil || errors.Is(err, ErrUnknownPermission) {
+		t.Fatalf("store failure = %v, want a non-sentinel error", err)
+	}
+}
+
+// Approve commits through Store.Commit, so a reader that took Changed() beforehand wakes.
+func TestApproveWakesChanged(t *testing.T) {
+	var ch <-chan struct{}
+	var firedAtReply bool
+	p := probe{Fake: fake.New(), onReply: func() { // runs right after the transaction committed
+		select {
+		case <-ch:
+			firedAtReply = true
+		default:
+		}
+	}}
+	svc, st := newService(t, p)
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	ch = st.Changed()
+	if _, err := svc.Approve(ctx, "p1", provider.Once); err != nil {
+		t.Fatal(err)
+	}
+	if !firedAtReply {
+		t.Fatal("the REQUESTED..DISPATCHED transaction did not wake Changed before the provider call")
+	}
+}
+
+// payloads returns the payload of every event of typ, in order.
+func payloads(t *testing.T, st *events.Store, typ string) (out []string) {
+	t.Helper()
+	evs, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Type == typ {
+			out = append(out, string(e.Payload))
+		}
+	}
+	return out
+}
+
+func TestPromptRecorded(t *testing.T) {
+	f := fake.New()
+	ch, _ := f.Connect(ctx)
+	svc, st := newService(t, f)
+	const text = "fix \"the\" bug\tnow  and unicode: üï"
+	if err := svc.Prompt(ctx, "s1", text); err != nil {
+		t.Fatal(err)
+	}
+	for len(ch) > 0 { // the default OnPrompt script: busy, asked
+		if err := svc.Ingest(ctx, <-ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"node.prompt", "provider.session.status", "provider.permission.asked"}
+	if got := types(t, st); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	wantPayload, _ := json.Marshal(map[string]string{"session_id": "s1", "text": text})
+	if got := payloads(t, st, "node.prompt"); len(got) != 1 || got[0] != string(wantPayload) {
+		t.Fatalf("payload %v, want %s (text verbatim)", got, wantPayload)
+	}
+	evs, _ := st.Read(ctx, 0)
+	if evs[0].SessionID != "s1" || evs[0].ProjectID != "" {
+		t.Fatalf("session %q project %q; want s1 and no project (NULL in P0)", evs[0].SessionID, evs[0].ProjectID)
+	}
+	if want := []fake.Call{{Method: "SendPrompt", SessionID: "s1", Text: text}}; !reflect.DeepEqual(f.Calls, want) {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+}
+
+func TestPromptProviderError(t *testing.T) {
+	f := fake.New()
+	boom := errors.New("boom")
+	f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, boom }
+	svc, st := newService(t, f)
+	err := svc.Prompt(ctx, "s1", "hi")
+	if !errors.Is(err, ErrProvider) || !errors.Is(err, boom) {
+		t.Fatalf("got %v, want ErrProvider wrapping boom", err)
+	}
+	if got, want := types(t, st), []string{"node.prompt", "node.error"}; !reflect.DeepEqual(got, want) { // no command
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := payloads(t, st, "node.error"); len(got) != 1 || got[0] != `{"message":"boom","op":"prompt","session_id":"s1"}` {
+		t.Fatalf("node.error payload %v", got)
+	}
+}
+
+// Prompt holds mu across SendPrompt, so an Ingest racing it appends nothing until
+// the provider call returns, and node.prompt always precedes the provider events.
+func TestPromptHoldsMu(t *testing.T) {
+	f := fake.New()
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.OnPrompt = func(fake.Call) ([]provider.Event, error) { close(entered); <-release; return nil, nil }
+	svc, st := newService(t, f)
+	promptDone, ingestDone := make(chan error, 1), make(chan error, 1)
+	go func() { promptDone <- svc.Prompt(ctx, "s1", "hi") }()
+	<-entered
+	go func() {
+		ingestDone <- svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"})
+	}()
+	select {
+	case <-ingestDone:
+		t.Fatal("Ingest completed while Prompt held the provider call")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := types(t, st); !reflect.DeepEqual(got, []string{"node.prompt"}) {
+		t.Fatalf("during the call: %v", got)
+	}
+	close(release)
+	for _, done := range []chan error{promptDone, ingestDone} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := types(t, st), []string{"node.prompt", "provider.permission.asked"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// abortProbe runs a hook when the provider Abort is called; a non-nil err fails it.
+type abortProbe struct {
+	*fake.Fake
+	onAbort func()
+	err     error
+}
+
+func (p abortProbe) Abort(c context.Context, sid string) error {
+	if p.onAbort != nil {
+		p.onAbort()
+	}
+	if p.err != nil {
+		return p.err
+	}
+	return p.Fake.Abort(c, sid)
+}
+
+// ackCommand leaves an ACKNOWLEDGED command for s1/p1 and returns its id.
+func ackCommand(t *testing.T, svc *Service, f *fake.Fake) string {
+	t.Helper()
+	f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, nil }
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := svc.Approve(ctx, "p1", provider.Once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestAbortOrder(t *testing.T) {
+	f := fake.New()
+	var st *events.Store
+	var atAbort []string
+	svc, st := newService(t, abortProbe{Fake: f, onAbort: func() { atAbort = types(t, st) }})
+	id := ackCommand(t, svc, f)
+	before := len(types(t, st))
+	if err := svc.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	// when the provider was called, CANCELLED and node.abort were already in the log, in that order
+	if len(atAbort) != before+2 || !reflect.DeepEqual(atAbort[before:], []string{"command.transitioned", "node.abort"}) {
+		t.Fatalf("log at provider Abort: %v (before: %d)", atAbort, before)
+	}
+	last, _, _ := st.Latest(ctx, id)
+	var pl payload
+	json.Unmarshal(last.Payload, &pl)
+	if pl.State != Cancelled || pl.Reason != "aborted" {
+		t.Fatalf("command %+v, want CANCELLED aborted", pl)
+	}
+	if n := len(f.Calls); n == 0 || f.Calls[n-1] != (fake.Call{Method: "Abort", SessionID: "s1"}) {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+
+	// the provider failing: node.error{op:abort} and ErrProvider
+	boom := errors.New("boom")
+	svc2, st2 := newService(t, abortProbe{Fake: fake.New(), err: boom})
+	if err := svc2.Abort(ctx, "s1"); !errors.Is(err, ErrProvider) || !errors.Is(err, boom) {
+		t.Fatalf("got %v, want ErrProvider wrapping boom", err)
+	}
+	if got, want := types(t, st2), []string{"node.abort", "node.error"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := payloads(t, st2, "node.error"); len(got) != 1 || got[0] != `{"message":"boom","op":"abort","session_id":"s1"}` {
+		t.Fatalf("node.error payload %v", got)
+	}
+}
+
+func TestAbortNoOpenCommand(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	if err := svc.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := types(t, st); !reflect.DeepEqual(got, []string{"node.abort"}) {
+		t.Fatalf("got %v, want only node.abort", got)
+	}
+	if want := []fake.Call{{Method: "Abort", SessionID: "s1"}}; !reflect.DeepEqual(f.Calls, want) {
+		t.Fatalf("calls %+v, want the provider abort anyway", f.Calls)
+	}
+
+	// another session's open command is left alone
+	f2 := fake.New()
+	svc2, st2 := newService(t, f2)
+	id := ackCommand(t, svc2, f2)
+	if err := svc2.Abort(ctx, "s2"); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ := st2.LatestState(ctx, id); state != string(Acknowledged) {
+		t.Fatalf("s1's command is %s after aborting s2, want ACKNOWLEDGED", state)
+	}
+}
+
+// After Abort the provider reports MessageAbortedError (and idle): the log records
+// them, and the already-CANCELLED command does not move.
+func TestLateAbortedErrorNoChange(t *testing.T) {
+	f := fake.New()
+	ch, _ := f.Connect(ctx)
+	svc, st := newService(t, f)
+	id := ackCommand(t, svc, f)
+	if err := svc.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	before := len(payloads(t, st, "command.transitioned"))
+	for len(ch) > 0 { // session.error(MessageAbortedError), idle
+		if err := svc.Ingest(ctx, <-ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := types(t, st)
+	if tail := got[len(got)-2:]; !reflect.DeepEqual(tail, []string{"provider.session.error", "provider.session.status"}) {
+		t.Fatalf("tail %v, want the late error and idle recorded", tail)
+	}
+	if n := len(payloads(t, st, "command.transitioned")); n != before {
+		t.Fatalf("%d new command transitions after the late error, want 0", n-before)
+	}
+	if state, _ := st.LatestState(ctx, id); state != string(Cancelled) {
+		t.Fatalf("command %s, want CANCELLED", state)
 	}
 }

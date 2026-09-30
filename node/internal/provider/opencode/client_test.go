@@ -5,10 +5,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
 	"tsukuru/node/internal/provider"
+	"tsukuru/node/internal/provider/opencode/ocstub"
 )
 
 var bg = context.Background()
@@ -118,5 +120,50 @@ func TestHealth401(t *testing.T) {
 	_, err := newClient(srv.URL, "wrong").Health(bg)
 	if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "wrong") {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// A real-shaped GET /session body: extra fields are ignored, the mapped ones kept.
+func TestSessionsDecode(t *testing.T) {
+	var gotReq string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReq = r.Method + " " + r.URL.RequestURI()
+		w.Write([]byte(`[
+{"id":"ses_1","slug":"a-b","projectID":"prj_1","directory":"/work/a","title":"First","version":"1.18.33","time":{"created":10,"updated":20},"summary":{"files":1}},
+{"id":"ses_2","slug":"c-d","projectID":"prj_2","directory":"/work/b","title":"Second","version":"1.18.33","parentID":"ses_1","time":{"created":30,"updated":40}}]`))
+	}))
+	defer srv.Close()
+	got, err := newClient(srv.URL, "").Sessions(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []provider.Session{
+		{ID: "ses_1", ProjectID: "prj_1", Directory: "/work/a", Title: "First", Updated: 20},
+		{ID: "ses_2", ProjectID: "prj_2", Directory: "/work/b", Title: "Second", Updated: 40},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
+	}
+	if gotReq != "GET /session" { // no scoping params
+		t.Fatalf("request %q", gotReq)
+	}
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`[]`)) }))
+	defer srv2.Close()
+	if got, err := newClient(srv2.URL, "").Sessions(bg); err != nil || len(got) != 0 {
+		t.Fatalf("empty list: %+v %v", got, err)
+	}
+}
+
+func TestSessionsAuthFailure(t *testing.T) {
+	stub := ocstub.New("right")
+	defer stub.Close()
+	stub.AddSession("ses_1")
+	_, err := newClient(stub.URL(), "wrong-secret").Sessions(bg)
+	if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "wrong-secret") {
+		t.Fatalf("err %v", err)
+	}
+	if got, err := newClient(stub.URL(), "right").Sessions(bg); err != nil || len(got) != 1 || got[0].ID != "ses_1" {
+		t.Fatalf("right password: %+v %v", got, err)
 	}
 }

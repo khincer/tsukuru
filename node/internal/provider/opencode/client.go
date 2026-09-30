@@ -135,6 +135,28 @@ func (c *client) CreateSession(ctx context.Context, rules []Rule) (string, error
 	return s.ID, err
 }
 
+// Sessions lists the sessions (GET /session, no scoping params: OpenCode picks its
+// default instance, unverified).
+func (c *client) Sessions(ctx context.Context) ([]provider.Session, error) {
+	var raw []struct {
+		ID        string `json:"id"`
+		ProjectID string `json:"projectID"`
+		Directory string `json:"directory"`
+		Title     string `json:"title"`
+		Time      struct {
+			Updated int64 `json:"updated"`
+		} `json:"time"`
+	}
+	if err := c.call(ctx, "GET", "/session", nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]provider.Session, len(raw))
+	for i, s := range raw {
+		out[i] = provider.Session{ID: s.ID, ProjectID: s.ProjectID, Directory: s.Directory, Title: s.Title, Updated: s.Time.Updated}
+	}
+	return out, nil
+}
+
 // subscribe opens GET /event; the caller closes the body. It has no timeout.
 func (c *client) subscribe(ctx context.Context) (io.ReadCloser, error) {
 	resp, err := c.send(ctx, c.stream, "GET", "/event", nil)

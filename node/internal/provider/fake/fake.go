@@ -4,6 +4,8 @@ package fake
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"sync"
 
 	"tsukuru/node/internal/provider"
@@ -18,12 +20,19 @@ type Fake struct {
 	Calls []Call
 	// OnReply scripts what a reply releases; an error forces the reply to fail.
 	OnReply func(Call) ([]provider.Event, error)
+	// OnPrompt scripts what a prompt triggers; an error forces SendPrompt to fail.
+	// Like OnReply it runs with the fake's lock held, so it must not call the fake.
+	OnPrompt func(Call) ([]provider.Event, error)
+	// SessionsErr, when set, makes Sessions fail.
+	SessionsErr error
 
-	mu      sync.Mutex // guards Calls, pending, replied, closed and ch
-	ch      chan provider.Event
-	pending map[string]string // permission id -> session id
-	replied map[string]bool
-	closed  bool
+	mu       sync.Mutex // guards Calls, pending, replied, closed, ch, sessions and prompts
+	ch       chan provider.Event
+	pending  map[string]string // permission id -> session id
+	replied  map[string]bool
+	closed   bool
+	sessions []provider.Session // seeded first, then sessions first seen through Ask
+	prompts  int
 }
 
 func New() *Fake {
@@ -32,6 +41,12 @@ func New() *Fake {
 		return []provider.Event{
 			{Type: provider.PermissionReplied, SessionID: c.SessionID, PermissionID: c.PermissionID},
 			status(c.SessionID, "idle"),
+		}, nil
+	}
+	f.OnPrompt = func(c Call) ([]provider.Event, error) { // a prompt starts a run that asks for a permission
+		return []provider.Event{
+			status(c.SessionID, "busy"),
+			{Type: provider.PermissionAsked, SessionID: c.SessionID, PermissionID: "p-" + strconv.Itoa(f.prompts)},
 		}, nil
 	}
 	return f
@@ -65,6 +80,7 @@ func (f *Fake) Ask(sid, pid string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pending[pid] = sid
+	f.see(sid)
 	f.emit(status(sid, "busy"))
 	f.emit(provider.Event{Type: provider.PermissionAsked, SessionID: sid, PermissionID: pid})
 }
@@ -111,18 +127,72 @@ func (f *Fake) ReplyPermission(_ context.Context, sid, pid string, r provider.Re
 	return nil
 }
 
+// SendPrompt records the call and emits what OnPrompt scripts; a permission it
+// asks for becomes pending.
 func (f *Fake) SendPrompt(_ context.Context, sid, text string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.Calls = append(f.Calls, Call{Method: "SendPrompt", SessionID: sid, Text: text})
+	c := Call{Method: "SendPrompt", SessionID: sid, Text: text}
+	f.Calls = append(f.Calls, c)
+	f.prompts++
+	evs, err := f.OnPrompt(c)
+	if err != nil {
+		return err
+	}
+	for _, ev := range evs {
+		if ev.Type == provider.PermissionAsked {
+			f.pending[ev.PermissionID] = ev.SessionID
+		}
+		f.emit(ev)
+	}
 	return nil
 }
 
+// Abort mirrors the stub and the adapter: session.error (MessageAbortedError), idle,
+// then replied for every permission of sid still pending (2+N events).
 func (f *Fake) Abort(_ context.Context, sid string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Calls = append(f.Calls, Call{Method: "Abort", SessionID: sid})
+	f.emit(provider.Event{Type: provider.SessionError, SessionID: sid,
+		Raw: []byte(`{"error":{"name":"MessageAbortedError","data":{"message":"Aborted"}}}`)})
+	f.emit(status(sid, "idle"))
+	var pids []string
+	for pid, owner := range f.pending {
+		if owner == sid && !f.replied[pid] {
+			pids = append(pids, pid)
+		}
+	}
+	slices.Sort(pids)
+	for _, pid := range pids {
+		f.replied[pid] = true
+		f.emit(provider.Event{Type: provider.PermissionReplied, SessionID: sid, PermissionID: pid})
+	}
 	return nil
+}
+
+// see lists sid as a session unless it already is (mu held).
+func (f *Fake) see(sid string) {
+	if !slices.ContainsFunc(f.sessions, func(s provider.Session) bool { return s.ID == sid }) {
+		f.sessions = append(f.sessions, provider.Session{ID: sid, ProjectID: "fake"})
+	}
+}
+
+// AddSession seeds a listed session.
+func (f *Fake) AddSession(s provider.Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sessions = append(f.sessions, s)
+}
+
+// Sessions lists the seeded sessions, then those first seen through Ask; SessionsErr fails it.
+func (f *Fake) Sessions(context.Context) ([]provider.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.SessionsErr != nil {
+		return nil, f.SessionsErr
+	}
+	return slices.Clone(f.sessions), nil
 }
 
 var _ provider.Provider = (*Fake)(nil)

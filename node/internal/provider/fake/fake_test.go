@@ -3,6 +3,8 @@ package fake
 import (
 	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -145,5 +147,118 @@ func TestConnectClosesOnCtxDone(t *testing.T) {
 	f.ResolveExternally("p1")
 	if _, ok := <-ch; ok {
 		t.Fatal("event delivered after close")
+	}
+}
+
+func TestOnPromptDefault(t *testing.T) {
+	ctx := context.Background()
+	f, ch := connect(t)
+	if err := f.SendPrompt(ctx, "s1", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SendPrompt(ctx, "s2", "yo"); err != nil {
+		t.Fatal(err)
+	}
+	got := next(t, ch, 4)
+	want := []string{"session.status:busy:", "permission.asked:p-1", "session.status:busy:", "permission.asked:p-2"}
+	for i, ev := range got {
+		if shape(ev) != want[i] || ev.SessionID != []string{"s1", "s1", "s2", "s2"}[i] {
+			t.Fatalf("event %d = %s (session %q), want %s", i, shape(ev), ev.SessionID, want[i])
+		}
+	}
+	if len(f.Calls) != 2 || f.Calls[0] != (Call{Method: "SendPrompt", SessionID: "s1", Text: "hi"}) {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+	// the asked permission is registered as pending: aborting s2 replies to p-2 only
+	if err := f.Abort(ctx, "s2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(t, ch, 3); shape(got[2]) != "permission.replied:p-2" {
+		t.Fatalf("abort events end with %s, want permission.replied:p-2", shape(got[2]))
+	}
+	if err := f.ReplyPermission(ctx, "s1", "p-1", provider.Once); err != nil {
+		t.Fatal(err)
+	}
+
+	// a scripted OnPrompt replaces the default; its error fails the call
+	boom := errors.New("boom")
+	f.OnPrompt = func(Call) ([]provider.Event, error) { return nil, boom }
+	if err := f.SendPrompt(ctx, "s1", "x"); !errors.Is(err, boom) {
+		t.Fatalf("got %v, want boom", err)
+	}
+}
+
+func TestAbortEmitsThree(t *testing.T) {
+	ctx := context.Background()
+	f, ch := connect(t)
+	f.Ask("s1", "p1")
+	f.Ask("s1", "p2")
+	f.Ask("s2", "p3")
+	next(t, ch, 6)
+
+	if err := f.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	got := next(t, ch, 4) // error, idle, then replied for each pending pid of s1
+	want := []string{"session.error:", "session.status:idle:", "permission.replied:p1", "permission.replied:p2"}
+	for i, ev := range got {
+		if shape(ev) != want[i] || ev.SessionID != "s1" {
+			t.Fatalf("event %d = %s (session %q), want %s", i, shape(ev), ev.SessionID, want[i])
+		}
+	}
+	if !strings.Contains(string(got[0].Raw), `"MessageAbortedError"`) {
+		t.Fatalf("session.error raw = %s", got[0].Raw)
+	}
+	if err := f.ReplyPermission(ctx, "s1", "p1", provider.Once); !errors.Is(err, provider.ErrAlreadyResolved) {
+		t.Fatalf("reply after abort = %v, want ErrAlreadyResolved", err)
+	}
+
+	// s2's permission is untouched: one pending pid -> exactly three events
+	if err := f.Abort(ctx, "s2"); err != nil {
+		t.Fatal(err)
+	}
+	got = next(t, ch, 3)
+	want = []string{"session.error:", "session.status:idle:", "permission.replied:p3"}
+	for i, ev := range got {
+		if shape(ev) != want[i] || ev.SessionID != "s2" {
+			t.Fatalf("event %d = %s (session %q), want %s", i, shape(ev), ev.SessionID, want[i])
+		}
+	}
+	// nothing pending: error and idle only
+	if err := f.Abort(ctx, "s2"); err != nil {
+		t.Fatal(err)
+	}
+	next(t, ch, 2)
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected extra event %s", shape(ev))
+	default:
+	}
+	if last := f.Calls[len(f.Calls)-1]; last != (Call{Method: "Abort", SessionID: "s2"}) {
+		t.Fatalf("last call %+v", last)
+	}
+}
+
+func TestAddSession(t *testing.T) {
+	ctx := context.Background()
+	f, _ := connect(t)
+	seeded := provider.Session{ID: "s0", ProjectID: "prj", Directory: "/d", Title: "t", Updated: 5}
+	f.AddSession(seeded)
+	f.Ask("s1", "p1")
+	f.Ask("s1", "p2") // same session: listed once
+	f.Ask("s0", "p3") // seeded session: not replaced
+	got, err := f.Sessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []provider.Session{seeded, {ID: "s1", ProjectID: "fake"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+
+	boom := errors.New("boom")
+	f.SessionsErr = boom
+	if got, err := f.Sessions(ctx); !errors.Is(err, boom) || got != nil {
+		t.Fatalf("got %+v, %v, want nil, boom", got, err)
 	}
 }

@@ -20,8 +20,16 @@ const (
 	transitioned = "command.transitioned"
 )
 
-// Service is safe for concurrent use: mu makes every Ingest and every Approve
-// (including its provider reply call) mutually exclusive, so events that arrive
+var (
+	// ErrUnknownPermission is returned (wrapped; use errors.Is) by Approve for a
+	// permission id absent from the log, without touching the provider.
+	ErrUnknownPermission = errors.New("commands: unknown permission")
+	// ErrProvider wraps a failed provider SendPrompt or Abort (a node.error was recorded).
+	ErrProvider = errors.New("commands: provider call failed")
+)
+
+// Service is safe for concurrent use: mu makes every Ingest, Approve, Prompt and
+// Abort (including their provider calls) mutually exclusive, so events that arrive
 // while a command is DISPATCHED wait and are applied after Approve finishes.
 // Ingest never calls the provider, so this cannot deadlock.
 type Service struct {
@@ -120,16 +128,8 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 	if ev.Type == provider.PermissionAsked {
 		return nil
 	}
-	id, ok, err := s.store.OpenCommandForSession(ctx, ev.SessionID)
+	c, ok, err := s.openCmd(ctx, ev.SessionID)
 	if !ok || err != nil {
-		return err
-	}
-	last, _, err := s.store.Latest(ctx, id)
-	if err != nil {
-		return err
-	}
-	c := cmd{session: ev.SessionID}
-	if err := json.Unmarshal(last.Payload, &c.payload); err != nil {
 		return err
 	}
 	if ev.Type == provider.SessionError {
@@ -137,24 +137,96 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 			Error struct{ Data struct{ Message string } }
 		}
 		json.Unmarshal(ev.Raw, &e) // a malformed Raw just yields the fallback message
-		return s.step(ctx, nil, &c, Failed, fail("provider_error", e.Error.Data.Message))
+		return s.step(ctx, nil, c, Failed, fail("provider_error", e.Error.Data.Message))
 	}
 	var st struct{ Status struct{ Type string } }
 	json.Unmarshal(ev.Raw, &st)
 	switch {
 	case ev.Type == provider.PermissionReplied && ev.PermissionID == c.PermissionID && c.State == Acknowledged,
 		st.Status.Type == "busy" && c.State == Acknowledged:
-		return s.step(ctx, nil, &c, Executing, nil)
+		return s.step(ctx, nil, c, Executing, nil)
 	case st.Status.Type == "idle" && (c.State == Acknowledged || c.State == Executing):
 		// idle can beat the replied event: step through EXECUTING to keep the edges legal
 		if c.State == Acknowledged {
-			if err := s.step(ctx, nil, &c, Executing, nil); err != nil {
+			if err := s.step(ctx, nil, c, Executing, nil); err != nil {
 				return err
 			}
 		}
-		return s.step(ctx, nil, &c, Succeeded, nil)
+		return s.step(ctx, nil, c, Succeeded, nil)
 	}
 	return nil // foreign replied, repeated idle, retry
+}
+
+// openCmd loads the session's newest non-terminal command with its latest state (mu held).
+func (s *Service) openCmd(ctx context.Context, session string) (*cmd, bool, error) {
+	id, ok, err := s.store.OpenCommandForSession(ctx, session)
+	if !ok || err != nil {
+		return nil, false, err
+	}
+	last, _, err := s.store.Latest(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	c := &cmd{session: session}
+	if err := json.Unmarshal(last.Payload, &c.payload); err != nil {
+		return nil, false, err
+	}
+	return c, true, nil
+}
+
+// nodeEvent appends a node.* event of the session.
+func (s *Service) nodeEvent(ctx context.Context, typ, session string, p map[string]string) error {
+	p["session_id"] = session
+	return s.append(ctx, nil, typ, session, "", p)
+}
+
+// providerFailed records a failed provider call as node.error and returns it as ErrProvider.
+func (s *Service) providerFailed(ctx context.Context, op, session string, cause error) error {
+	if err := s.nodeEvent(ctx, "node.error", session, map[string]string{"op": op, "message": cause.Error()}); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrProvider, cause)
+}
+
+// Prompt records the prompt text verbatim as node.prompt, then sends it to the
+// provider; provider events that follow therefore come after node.prompt. mu is held
+// across SendPrompt. No command is created. A provider failure is recorded as
+// node.error and returned as ErrProvider.
+func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.nodeEvent(ctx, "node.prompt", sessionID, map[string]string{"text": text}); err != nil {
+		return err
+	}
+	if err := s.prov.SendPrompt(ctx, sessionID, text); err != nil {
+		return s.providerFailed(ctx, "prompt", sessionID, err)
+	}
+	return nil
+}
+
+// Abort cancels the session's open command (reason "aborted") if any, records
+// node.abort, then calls the provider abort, all under mu. The events the provider
+// emits afterwards arrive through Ingest and change no command. A provider failure
+// is recorded as node.error and returned as ErrProvider.
+func (s *Service) Abort(ctx context.Context, sessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok, err := s.openCmd(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if err := s.step(ctx, nil, c, Cancelled, func(p *payload) { p.Reason = "aborted" }); err != nil {
+			return err
+		}
+	}
+	if err := s.nodeEvent(ctx, "node.abort", sessionID, map[string]string{}); err != nil {
+		return err
+	}
+	if err := s.prov.Abort(ctx, sessionID); err != nil {
+		return s.providerFailed(ctx, "abort", sessionID, err)
+	}
+	return nil
 }
 
 // Approve runs a reply_permission command for permissionID and returns its id.
@@ -164,8 +236,11 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	asked, ok, err := s.store.FindByPermission(ctx, "provider.permission.asked", permissionID)
-	if err != nil || !ok {
-		return "", fmt.Errorf("unknown permission %q: %v", permissionID, err)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("%w: %q", ErrUnknownPermission, permissionID)
 	}
 	_, resolved, err := s.store.FindByPermission(ctx, "provider.permission.replied", permissionID)
 	if err != nil {
@@ -199,7 +274,7 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 	} else if err := s.step(ctx, tx, c, Dispatched, nil); err != nil {
 		return "", err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.store.Commit(tx); err != nil {
 		return "", err
 	}
 	if to == Rejected {

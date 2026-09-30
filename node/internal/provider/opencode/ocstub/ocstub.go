@@ -32,6 +32,8 @@ type Stub struct {
 	dropping   bool          // /event answers 503 while DropStream's callback runs
 	drop       chan struct{} // closed (and replaced) by DropStream to end every open stream
 	sessions   []string      // raw POST /session bodies
+	ids        []string      // session ids GET /session lists, in first-seen order
+	prompts    int           // prompt_async calls
 }
 
 // New starts a stub. An empty password disables auth.
@@ -41,8 +43,9 @@ func New(password string) *Stub {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /global/health", s.health)
 	mux.HandleFunc("GET /event", s.event)
+	mux.HandleFunc("GET /session", s.listSessions)
 	mux.HandleFunc("POST /session", s.createSession)
-	mux.HandleFunc("POST /session/{id}/prompt_async", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	mux.HandleFunc("POST /session/{id}/prompt_async", s.prompt)
 	mux.HandleFunc("POST /session/{id}/abort", s.abort)
 	mux.HandleFunc("POST /permission/{id}/reply", s.reply)
 	mux.HandleFunc("GET /permission", s.listPermissions)
@@ -72,6 +75,20 @@ func (s *Stub) Pending() []string {
 // Sessions returns the raw body of every POST /session.
 func (s *Stub) Sessions() []string { s.mu.Lock(); defer s.mu.Unlock(); return slices.Clone(s.sessions) }
 
+// Prompts counts the prompt_async calls so far.
+func (s *Stub) Prompts() int { s.mu.Lock(); defer s.mu.Unlock(); return s.prompts }
+
+// AddSession seeds a session that GET /session lists. Sessions first seen through
+// Ask or POST /session are listed too; each id once.
+func (s *Stub) AddSession(sid string) { s.mu.Lock(); defer s.mu.Unlock(); s.know(sid) }
+
+// know lists sid unless it already is (mu held).
+func (s *Stub) know(sid string) {
+	if !slices.Contains(s.ids, sid) {
+		s.ids = append(s.ids, sid)
+	}
+}
+
 // Subscriptions counts the /event subscriptions accepted so far, dropped ones included.
 func (s *Stub) Subscriptions() int { s.mu.Lock(); defer s.mu.Unlock(); return s.subCount }
 
@@ -100,6 +117,7 @@ func (s *Stub) SetHealthy(b bool)      { s.mu.Lock(); s.healthy = b; s.mu.Unlock
 func (s *Stub) Ask(sid, pid string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.know(sid)
 	s.setBusy(sid)
 	s.pending[pid] = sid
 	s.emit("permission.asked", map[string]any{"id": pid, "sessionID": sid, "permission": "bash", "patterns": []string{"echo hi"}})
@@ -238,8 +256,28 @@ func (s *Stub) createSession(w http.ResponseWriter, r *http.Request) {
 	s.seq++
 	s.sessions = append(s.sessions, string(body))
 	id := fmt.Sprintf("ses_%d", s.seq)
+	s.know(id)
 	s.mu.Unlock()
 	writeJSON(w, 200, map[string]string{"id": id})
+}
+
+// listSessions answers a bare Session[] carrying every field OpenCode 1.18.33 requires.
+func (s *Stub) listSessions(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	out := []map[string]any{}
+	for _, id := range s.ids {
+		out = append(out, map[string]any{"id": id, "slug": id, "projectID": "prj_stub", "directory": "/stub",
+			"title": "Session " + id, "version": s.version, "time": map[string]int{"created": 1, "updated": 2}})
+	}
+	s.mu.Unlock()
+	writeJSON(w, 200, out)
+}
+
+func (s *Stub) prompt(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.prompts++
+	s.mu.Unlock()
+	w.WriteHeader(204)
 }
 
 // abort ends the run: session.error (MessageAbortedError), then idle.

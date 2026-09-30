@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"modernc.org/sqlite"
 )
@@ -35,7 +36,11 @@ type Event struct {
 	Payload       json.RawMessage `json:"payload"`
 }
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db      *sql.DB
+	mu      sync.Mutex    // guards changed
+	changed chan struct{} // closed and replaced after every commit
+}
 
 // Open opens (and migrates) the database at path.
 func Open(path string) (*Store, error) {
@@ -44,7 +49,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // serializes writers; the approval race relies on it
-	s := &Store{db}
+	s := &Store{db: db, changed: make(chan struct{})}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -53,6 +58,31 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Changed returns a channel closed after the next commit. Take it BEFORE reading
+// the log so a commit in between cannot be missed. There is no unsubscribe: a
+// waiter that leaves just drops the channel.
+func (s *Store) Changed() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.changed
+}
+
+func (s *Store) fire() {
+	s.mu.Lock()
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.mu.Unlock()
+}
+
+// Commit commits tx and, only on success, wakes Changed waiters.
+func (s *Store) Commit(tx *sql.Tx) error {
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.fire()
+	return nil
+}
 
 // Begin starts a transaction to pass to Append. With one connection, do not
 // call other Store methods until it is committed or rolled back.
@@ -116,13 +146,23 @@ VALUES(?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,0),?)`
 	if err != nil {
 		return 0, err
 	}
+	if tx == nil {
+		s.fire() // autocommitted; a tx waits for Commit
+	}
 	return res.LastInsertId()
 }
 
 // Read returns events with seq > fromSeq, ascending; never a nil slice.
 func (s *Store) Read(ctx context.Context, fromSeq int64) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT seq,ts,type,COALESCE(project_id,''),COALESCE(session_id,''),
-COALESCE(correlation_id,''),COALESCE(causation_id,0),payload FROM events WHERE seq>? ORDER BY seq`, fromSeq)
+	return s.ReadN(ctx, fromSeq, 0)
+}
+
+// ReadN is Read capped at limit rows; limit <= 0 is unbounded (SQLite LIMIT -1).
+func (s *Store) ReadN(ctx context.Context, fromSeq int64, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = -1
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+cols+` FROM events WHERE seq>? ORDER BY seq LIMIT ?`, fromSeq, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +178,13 @@ COALESCE(correlation_id,''),COALESCE(causation_id,0),payload FROM events WHERE s
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// Head returns the newest seq (0 for an empty log).
+func (s *Store) Head(ctx context.Context) (int64, error) {
+	var h int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(max(seq),0) FROM events`).Scan(&h)
+	return h, err
 }
 
 const cols = `seq,ts,type,COALESCE(project_id,''),COALESCE(session_id,''),COALESCE(correlation_id,''),COALESCE(causation_id,0),payload`
@@ -186,4 +233,76 @@ ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&id)
 		return "", false, nil
 	}
 	return id, err == nil, err
+}
+
+// Approval is a permission request still awaiting a reply.
+type Approval struct {
+	PermissionID string          `json:"permission_id"`
+	SessionID    string          `json:"session_id"`
+	AskedSeq     int64           `json:"asked_seq"`
+	Raw          json.RawMessage `json:"raw,omitempty"`
+	CommandID    string          `json:"command_id,omitempty"`
+	CommandState string          `json:"command_state,omitempty"`
+}
+
+// Pending returns the permissions asked but not replied, one per id (newest
+// asked), whose latest command is not terminal (P0 cannot retry terminal ones),
+// plus the log position asOf it was computed at. The log is append-only, so
+// bounding every query by seq<=asOf makes the snapshot exact without a tx.
+func (s *Store) Pending(ctx context.Context) (asOf int64, out []Approval, err error) {
+	if asOf, err = s.Head(ctx); err != nil {
+		return 0, nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `WITH a AS (
+  SELECT seq, COALESCE(session_id,'') sid, json_extract(payload,'$.permission_id') pid, json_extract(payload,'$.raw') raw
+  FROM events WHERE type='provider.permission.asked' AND seq<=?1)
+SELECT a.pid, a.sid, a.seq, COALESCE(a.raw,''), COALESCE(c.correlation_id,''), COALESCE(json_extract(c.payload,'$.state'),'')
+FROM a LEFT JOIN events c ON c.seq=(SELECT max(seq) FROM events
+  WHERE type='command.transitioned' AND seq<=?1 AND json_extract(payload,'$.permission_id')=a.pid)
+WHERE a.seq=(SELECT max(seq) FROM a x WHERE x.pid=a.pid)
+AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='provider.permission.replied' AND r.seq<=?1
+  AND json_extract(r.payload,'$.permission_id')=a.pid)
+AND COALESCE(json_extract(c.payload,'$.state'),'') NOT IN ('SUCCEEDED','REJECTED','FAILED','CANCELLED')
+ORDER BY a.seq`, asOf)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	out = []Approval{}
+	for rows.Next() {
+		var a Approval
+		var raw string
+		if err := rows.Scan(&a.PermissionID, &a.SessionID, &a.AskedSeq, &raw, &a.CommandID, &a.CommandState); err != nil {
+			return 0, nil, err
+		}
+		if raw != "" {
+			a.Raw = json.RawMessage(raw)
+		}
+		out = append(out, a)
+	}
+	return asOf, out, rows.Err()
+}
+
+// SessionStatus returns the latest provider.session.status type per session id
+// (raw.status.type) and the log position it was computed at.
+func (s *Store) SessionStatus(ctx context.Context) (asOf int64, st map[string]string, err error) {
+	if asOf, err = s.Head(ctx); err != nil {
+		return 0, nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT session_id, COALESCE(json_extract(payload,'$.raw.status.type'),'') FROM events e
+WHERE type='provider.session.status' AND session_id IS NOT NULL AND seq<=?1
+AND seq=(SELECT max(seq) FROM events WHERE type='provider.session.status' AND session_id=e.session_id AND seq<=?1)`, asOf)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	st = map[string]string{}
+	for rows.Next() {
+		var sid, typ string
+		if err := rows.Scan(&sid, &typ); err != nil {
+			return 0, nil, err
+		}
+		st[sid] = typ
+	}
+	return asOf, st, rows.Err()
 }

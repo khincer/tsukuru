@@ -33,6 +33,16 @@ const (
 // when the permission was already resolved elsewhere.
 var ErrAlreadyResolved = errors.New("provider: permission already resolved")
 
+// Session is a provider session as listed to the API. Updated is the provider's
+// last-update timestamp (OpenCode: time.updated, unit unverified).
+type Session struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	Directory string `json:"directory"`
+	Title     string `json:"title"`
+	Updated   int64  `json:"updated"`
+}
+
 type Provider interface {
 	// Connect is called once. It returns only when the provider is ready to
 	// deliver events, and the returned channel is closed when ctx is done.
@@ -41,4 +51,6 @@ type Provider interface {
 	ReplyPermission(ctx context.Context, sessionID, permissionID string, r Reply) error
 	SendPrompt(ctx context.Context, sessionID, text string) error
 	Abort(ctx context.Context, sessionID string) error
+	// Sessions lists the provider's sessions (P0: one project, no scoping).
+	Sessions(ctx context.Context) ([]Session, error)
 }
