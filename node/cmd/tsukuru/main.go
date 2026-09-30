@@ -28,7 +28,9 @@ import (
 	"tsukuru/node/internal/provider/opencode"
 )
 
-// shutdownTimeout covers the slowest detached POST (30s) plus slack. It is a
+// shutdownTimeout covers the provider call of one in-flight detached POST (30s) plus
+// slack; POSTs queued behind it on Service.mu each get their own 30s once they hold the
+// lock, so a deep queue can outlast it (the timeout path exits 1, see run). It is a
 // variable so a test can shorten it.
 var shutdownTimeout = 35 * time.Second
 

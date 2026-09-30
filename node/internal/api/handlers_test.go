@@ -750,21 +750,161 @@ func TestClientVanishes(t *testing.T) {
 	}
 }
 
-// The detached context is still bounded: a provider call that never returns is cut at postTimeout.
-func TestPostTimeout(t *testing.T) {
-	old := postTimeout
-	postTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { postTimeout = old })
-	g, _ := newGated(t)
+// A path that is not already clean would be redirected by ServeMux (307, text/html): it
+// answers the 404 envelope instead, after auth like every other route.
+func TestNonCanonicalPath(t *testing.T) {
+	g := newRig(t)
+	send := func(method, path, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, base+"/api/v1/approvals", strings.NewReader("{}"))
+		r.URL.Path = path
+		r.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		g.srv.ServeHTTP(rec, r)
+		return rec
+	}
+	for _, p := range []string{"//api/v1/approvals", "/api/v1//approvals", "/api/v1/./approvals", "/x/../api/v1/approvals", "/api/v1/../api/v1/approvals"} {
+		for _, m := range []string{"GET", "POST"} {
+			if rec := send(m, p, tok); rec.Code != 404 || !strings.Contains(rec.Body.String(), `"not_found"`) {
+				t.Errorf("%s %s: %d %q, want the 404 not_found envelope", m, p, rec.Code, rec.Body)
+			}
+		}
+		if rec := send("GET", p, ""); rec.Code != 401 { // nothing is answered before auth
+			t.Errorf("%s without a token: %d, want 401", p, rec.Code)
+		}
+	}
+	if rec := send("GET", "/api/v1/approvals", tok); rec.Code != 200 { // the canonical form still routes
+		t.Fatalf("canonical path: %d", rec.Code)
+	}
+}
+
+// A malformed body answers a fixed message: the JSON decoder's text names Go types and
+// fields ("cannot unmarshal string into Go struct field ...") and must not reach the client.
+func TestBadBodyMessageIsFixed(t *testing.T) {
+	g := newRig(t)
+	for _, tc := range []struct{ path, body string }{
+		{"/approvals/per_1/reply", `{"reply":5}`},
+		{"/approvals/per_1/reply", `{"reply":"once","extra":1}`},
+		{"/approvals/per_1/reply", `{"reply":"once"} {}`},
+		{"/approvals/per_1/reply", `{`},
+		{"/approvals/per_1/reply", `[]`},
+		{"/approvals/per_1/reply", ``},
+		{"/sessions/s1/prompt", `{"text":["x"]}`},
+		{"/sessions/s1/abort", `{"force":true}`},
+	} {
+		rec := g.call("POST", tc.path, tc.body)
+		g.wantErr(rec, 400, "bad_request")
+		var e struct{ Error struct{ Message string } }
+		decode(t, rec, &e)
+		if e.Error.Message != "invalid request body" {
+			t.Errorf("%s %q: message %q, want the fixed \"invalid request body\"", tc.path, tc.body, e.Error.Message)
+		}
+	}
+}
+
+// post runs a POST in the background and fails if it does not answer within 5s.
+func (g *rig) post(path, body string) *httptest.ResponseRecorder {
+	g.t.Helper()
 	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- g.call("POST", "/sessions/s1/prompt", `{"text":"hi"}`) }()
+	go func() { done <- g.call("POST", path, body) }()
 	select {
 	case rec := <-done:
-		if rec.Code < 500 {
-			t.Fatalf("status %d after the deadline, want a 5xx", rec.Code)
-		}
+		return rec
 	case <-time.After(5 * time.Second):
-		t.Fatal("the handler outlived postTimeout")
+		g.t.Fatal("the handler outlived its timeout")
+		return nil
+	}
+}
+
+// The provider budget expiring is a provider failure, not an internal error: prompt and
+// abort answer 502 with a node.error in the log, and a reply ends FAILED instead of
+// staying DISPATCHED. The failure bookkeeping must not run on the expired context.
+func TestPostTimeout(t *testing.T) {
+	for _, tc := range []struct{ op, path, body string }{
+		{"prompt", "/sessions/s1/prompt", `{"text":"hi"}`},
+		{"abort", "/sessions/s1/abort", `{}`},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			g, _ := newGated(t)
+			g.svc.ProviderTimeout = 50 * time.Millisecond
+			g.wantErr(g.post(tc.path, tc.body), 502, "provider_error")
+			if !slices.ContainsFunc(g.log(), func(e events.Event) bool {
+				return e.Type == "node.error" && strings.Contains(string(e.Payload), `"op":"`+tc.op+`"`)
+			}) {
+				t.Fatalf("no node.error for the expired %s; log: %+v", tc.op, g.log())
+			}
+		})
+	}
+	t.Run("reply", func(t *testing.T) {
+		g, _ := newGated(t)
+		g.svc.ProviderTimeout = 50 * time.Millisecond
+		g.ingest(asked("per_1", "s1"))
+		rec := g.post("/approvals/per_1/reply", `{"reply":"once"}`)
+		g.want(rec, 200, "ReplyResponse")
+		var b replyBody
+		decode(t, rec, &b)
+		if b.State != "FAILED" {
+			t.Fatalf("response state %q, want FAILED", b.State)
+		}
+		last, _, _ := g.st.Latest(ctx, b.CommandID)
+		if !strings.Contains(string(last.Payload), `"state":"FAILED"`) || !strings.Contains(string(last.Payload), `"error_code":"provider_error"`) {
+			t.Fatalf("latest transition %s, want FAILED provider_error (not stranded in DISPATCHED)", last.Payload)
+		}
+		if a := g.approvals(); len(a.Approvals) != 0 {
+			t.Fatalf("a FAILED command must hide its approval: %+v", a)
+		}
+	})
+}
+
+// queued lets Abort hold Service.mu until its context ends, and a prompt succeed after 150ms
+// unless its context ends first.
+type queued struct {
+	*fake.Fake
+	entered chan struct{}
+}
+
+func (q *queued) Abort(c context.Context, _ string) error {
+	q.entered <- struct{}{}
+	<-c.Done()
+	return c.Err()
+}
+
+func (q *queued) SendPrompt(c context.Context, _, _ string) error {
+	select {
+	case <-time.After(150 * time.Millisecond):
+		return nil
+	case <-c.Done():
+		return c.Err()
+	}
+}
+
+// Time spent waiting for Service.mu must not eat the provider budget: a prompt queued
+// behind a slow abort still gets its full timeout once it holds the lock.
+func TestPostTimeoutStartsAfterLock(t *testing.T) {
+	var q *queued
+	g := newRig(t, func(f *fake.Fake) provider.Provider {
+		q = &queued{f, make(chan struct{}, 1)}
+		return q
+	})
+	g.svc.ProviderTimeout = 400 * time.Millisecond
+	abort := make(chan *httptest.ResponseRecorder, 1)
+	go func() { abort <- g.call("POST", "/sessions/s1/abort", `{}`) }()
+	<-q.entered // the abort holds Service.mu for the whole timeout
+	prompt := make(chan *httptest.ResponseRecorder, 1)
+	go func() { prompt <- g.call("POST", "/sessions/s2/prompt", `{"text":"hi"}`) }()
+	for _, c := range []chan *httptest.ResponseRecorder{prompt, abort} {
+		select {
+		case rec := <-c:
+			if c == abort {
+				g.wantErr(rec, 502, "provider_error")
+			} else {
+				g.want(rec, 202, "")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a handler never answered")
+		}
 	}
 }
 

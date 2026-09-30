@@ -28,6 +28,7 @@ type backend interface {
 	FailReplies(status int)       // every later reply fails with this status
 	Replies() int                 // replies that reached the backend
 	Prompts() int                 // prompts that reached the backend
+	Seed(sid string)              // a session that Provider.Sessions lists
 }
 
 type fakeBackend struct{ *fake.Fake }
@@ -46,6 +47,9 @@ func (b fakeBackend) calls(method string) (n int) {
 }
 func (b fakeBackend) Replies() int { return b.calls("ReplyPermission") }
 func (b fakeBackend) Prompts() int { return b.calls("SendPrompt") }
+func (b fakeBackend) Seed(sid string) {
+	b.AddSession(provider.Session{ID: sid, ProjectID: "prj_fake", Directory: "/work", Title: "Session " + sid, Updated: 7})
+}
 
 // stubBackend is the real OpenCode adapter talking to the in-process ocstub.
 type stubBackend struct {
@@ -59,6 +63,7 @@ func (b stubBackend) ResolveExternally(pid string) { b.stub.ResolveExternally(pi
 func (b stubBackend) FailReplies(status int)       { b.stub.FailReplies(status) }
 func (b stubBackend) Replies() int                 { return b.stub.Replies() }
 func (b stubBackend) Prompts() int                 { return b.stub.Prompts() }
+func (b stubBackend) Seed(sid string)              { b.stub.AddSession(sid) }
 
 func newStubBackend(t *testing.T) backend { return newStubBackendWith(t, func(*opencode.Config) {}) }
 

@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -33,6 +34,12 @@ var (
 // while a command is DISPATCHED wait and are applied after Approve finishes.
 // Ingest never calls the provider, so this cannot deadlock.
 type Service struct {
+	// ProviderTimeout bounds each provider call made under mu; zero means 30s. Its clock
+	// starts once mu is held, so waiting for the lock never eats it, and it covers only
+	// the call: the bookkeeping after a failure runs on the caller's ctx, not on the
+	// expired budget.
+	ProviderTimeout time.Duration
+
 	mu    sync.Mutex
 	store *events.Store
 	prov  provider.Provider
@@ -180,6 +187,13 @@ func (s *Service) nodeEvent(ctx context.Context, typ, session string, p map[stri
 	return s.append(ctx, nil, typ, session, "", p)
 }
 
+// callProvider runs f on ctx bounded by ProviderTimeout (mu held).
+func (s *Service) callProvider(ctx context.Context, f func(context.Context) error) error {
+	c, cancel := context.WithTimeout(ctx, cmp.Or(s.ProviderTimeout, 30*time.Second))
+	defer cancel()
+	return f(c)
+}
+
 // providerFailed records a failed provider call as node.error and returns it as ErrProvider.
 func (s *Service) providerFailed(ctx context.Context, op, session string, cause error) error {
 	if err := s.nodeEvent(ctx, "node.error", session, map[string]string{"op": op, "message": cause.Error()}); err != nil {
@@ -198,7 +212,7 @@ func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
 	if err := s.nodeEvent(ctx, "node.prompt", sessionID, map[string]string{"text": text}); err != nil {
 		return err
 	}
-	if err := s.prov.SendPrompt(ctx, sessionID, text); err != nil {
+	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.SendPrompt(c, sessionID, text) }); err != nil {
 		return s.providerFailed(ctx, "prompt", sessionID, err)
 	}
 	return nil
@@ -223,7 +237,7 @@ func (s *Service) Abort(ctx context.Context, sessionID string) error {
 	if err := s.nodeEvent(ctx, "node.abort", sessionID, map[string]string{}); err != nil {
 		return err
 	}
-	if err := s.prov.Abort(ctx, sessionID); err != nil {
+	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.Abort(c, sessionID) }); err != nil {
 		return s.providerFailed(ctx, "abort", sessionID, err)
 	}
 	return nil
@@ -280,7 +294,7 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 	if to == Rejected {
 		return c.CommandID, nil
 	}
-	if err := s.prov.ReplyPermission(ctx, c.session, permissionID, r); err != nil {
+	if err := s.callProvider(ctx, func(cc context.Context) error { return s.prov.ReplyPermission(cc, c.session, permissionID, r) }); err != nil {
 		if errors.Is(err, provider.ErrAlreadyResolved) {
 			return c.CommandID, s.step(ctx, nil, c, Rejected, func(p *payload) { p.Reason = "already_resolved" })
 		}

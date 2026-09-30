@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,7 +49,7 @@ func newServer(c Config, mux http.Handler) *Server {
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Server{h: logReq(c.Log, hostOK(c.Port, originOK(c, auth(c.Token, mux))))}
+	return &Server{h: logReq(c.Log, hostOK(c.Port, originOK(c, auth(c.Token, canonical(mux)))))}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.h.ServeHTTP(w, r) }
@@ -68,6 +69,18 @@ func newMux() *http.ServeMux {
 	m := http.NewServeMux()
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { writeErr(w, 404, "not_found", "no such route") })
 	return m
+}
+
+// canonical answers the 404 envelope for a path that is not already clean: ServeMux would
+// redirect it (307, text/html), which is neither JSON nor a route of this API.
+func canonical(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path.Clean(r.URL.Path) {
+			writeErr(w, 404, "not_found", "no such route")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // route registers "METHOD path" plus a method-less fallback for the same path that

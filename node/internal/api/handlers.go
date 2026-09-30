@@ -27,12 +27,6 @@ const (
 	maxLimit     = 1000
 )
 
-// postTimeout bounds a mutating handler, which runs on a context detached from the
-// client: a closed tab must not strand a command in DISPATCHED, but a hung provider
-// must not hold the handler (and Service.mu) forever. It exceeds the adapter's 10s
-// REST timeout so the FAILED / node.error step still gets written.
-var postTimeout = 30 * time.Second
-
 type handlers struct {
 	svc *commands.Service
 	st  *events.Store
@@ -111,7 +105,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	if errors.As(err, &tooBig) {
 		writeErr(w, 413, "payload_too_large", "request body over 64 KiB")
 	} else {
-		writeErr(w, 400, "bad_request", "invalid request body: "+err.Error())
+		writeErr(w, 400, "bad_request", "invalid request body") // never the decoder text: it names Go types
 	}
 	return false
 }
@@ -128,10 +122,10 @@ func intParam(q url.Values, name string, def, lo int64) (int64, error) {
 	return n, nil
 }
 
-// detached returns a context that outlives the client but not postTimeout.
-func detached(r *http.Request) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(r.Context()), postTimeout)
-}
+// detached returns a context that outlives the client: a closed tab must not strand a
+// command in DISPATCHED. It has no deadline of its own; the service bounds each provider
+// call (commands.Service.ProviderTimeout) once it holds its lock.
+func detached(r *http.Request) context.Context { return context.WithoutCancel(r.Context()) }
 
 func (h *handlers) approvals(w http.ResponseWriter, r *http.Request) {
 	if q := r.URL.Query(); q.Has("state") && q.Get("state") != "pending" {
@@ -160,8 +154,7 @@ func (h *handlers) reply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "reply must be once or reject")
 		return
 	}
-	ctx, cancel := detached(r)
-	defer cancel()
+	ctx := detached(r)
 	id, err := h.svc.Approve(ctx, r.PathValue("permission_id"), b.Reply)
 	if err != nil {
 		h.fail(w, r, err)
@@ -251,9 +244,7 @@ func (h *handlers) prompt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "text must not be empty")
 		return
 	}
-	ctx, cancel := detached(r)
-	defer cancel()
-	if err := h.svc.Prompt(ctx, r.PathValue("session_id"), b.Text); err != nil {
+	if err := h.svc.Prompt(detached(r), r.PathValue("session_id"), b.Text); err != nil {
 		h.fail(w, r, err)
 		return
 	}
@@ -264,9 +255,7 @@ func (h *handlers) abort(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &struct{}{}) {
 		return
 	}
-	ctx, cancel := detached(r)
-	defer cancel()
-	if err := h.svc.Abort(ctx, r.PathValue("session_id")); err != nil {
+	if err := h.svc.Abort(detached(r), r.PathValue("session_id")); err != nil {
 		h.fail(w, r, err)
 		return
 	}

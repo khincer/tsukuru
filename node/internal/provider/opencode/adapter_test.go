@@ -418,6 +418,24 @@ func TestCreateSession(t *testing.T) {
 	}
 }
 
+// Adapter.Sessions is the client call behind Provider.Sessions, with the adapter's password.
+func TestAdapterSessions(t *testing.T) {
+	stub, a, _ := connected(t, "s3cret")
+	if got, err := a.Sessions(bg); err != nil || len(got) != 0 {
+		t.Fatalf("empty stub: %v, %v", got, err)
+	}
+	stub.AddSession("ses_a")
+	stub.AddSession("ses_b")
+	got, err := a.Sessions(bg)
+	want := []provider.Session{
+		{ID: "ses_a", ProjectID: "prj_stub", Directory: "/stub", Title: "Session ses_a", Updated: 2},
+		{ID: "ses_b", ProjectID: "prj_stub", Directory: "/stub", Title: "Session ses_b", Updated: 2},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("got %+v, %v; want %+v", got, err, want)
+	}
+}
+
 // fast reconnects almost at once.
 func fast(c *Config) { c.Backoff = func(int) time.Duration { return time.Millisecond } }
 

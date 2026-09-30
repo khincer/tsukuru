@@ -475,6 +475,44 @@ func TestE2EPrompt(t *testing.T) {
 	})
 }
 
+// GET /sessions lists what the backend reports (through the real adapter on the stub), each
+// with the status the log knows: unknown until the session shows up in an event.
+func TestE2ESessions(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		r.b.Seed("s1")
+		r.b.Seed("s2")
+		list := func() (asOf int64, got [][2]string) {
+			t.Helper()
+			code, b := n.do(t, "GET", "/sessions", "")
+			var out struct {
+				AsOf     int64 `json:"as_of_seq"`
+				Sessions []struct{ ID, Title, Status string }
+			}
+			if code != 200 {
+				t.Fatalf("GET /sessions: %d %s", code, b)
+			}
+			decode(t, "SessionsResponse", b, &out)
+			for _, s := range out.Sessions {
+				if s.Title == "" {
+					t.Fatalf("session %+v has no title", s)
+				}
+				got = append(got, [2]string{s.ID, s.Status})
+			}
+			return out.AsOf, got
+		}
+		if asOf, got := list(); asOf != 0 || !reflect.DeepEqual(got, [][2]string{{"s1", "unknown"}, {"s2", "unknown"}}) {
+			t.Fatalf("before any event: as_of %d, %v", asOf, got)
+		}
+		ws := n.mustDial(t, 0)
+		r.b.Ask("s1", "p1")
+		fs := ws.until(typed("provider.permission.asked"))
+		if asOf, got := list(); asOf != fs[len(fs)-1].Seq || !reflect.DeepEqual(got, [][2]string{{"s1", "busy"}, {"s2", "unknown"}}) {
+			t.Fatalf("after the ask: as_of %d, %v", asOf, got)
+		}
+	})
+}
+
 // rawUpgrade sends a WS upgrade GET by hand (Host, optional Origin, the token in the
 // subprotocol) and returns the status line's code.
 func (n *node) rawUpgrade(t *testing.T, host, origin string) int {

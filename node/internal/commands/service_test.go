@@ -450,3 +450,96 @@ func TestLateAbortedErrorNoChange(t *testing.T) {
 		t.Fatalf("command %s, want CANCELLED", state)
 	}
 }
+
+// slow is a provider whose calls take d unless their context ends first (like the adapter).
+type slow struct {
+	*fake.Fake
+	d time.Duration
+}
+
+func (s slow) wait(c context.Context) error {
+	select {
+	case <-time.After(s.d):
+		return nil
+	case <-c.Done():
+		return c.Err()
+	}
+}
+
+func (s slow) SendPrompt(c context.Context, _, _ string) error { return s.wait(c) }
+func (s slow) Abort(c context.Context, _ string) error         { return s.wait(c) }
+func (s slow) ReplyPermission(c context.Context, _, _ string, _ provider.Reply) error {
+	return s.wait(c)
+}
+
+// The provider budget (ProviderTimeout) ending is a provider failure that is still
+// recorded: the bookkeeping after it must not run on the expired budget.
+func TestProviderTimeoutIsRecorded(t *testing.T) {
+	newSlow := func(t *testing.T) (*Service, *events.Store) {
+		svc, st := newService(t, slow{fake.New(), time.Hour})
+		svc.ProviderTimeout = 30 * time.Millisecond
+		return svc, st
+	}
+	t.Run("prompt", func(t *testing.T) {
+		svc, st := newSlow(t)
+		if err := svc.Prompt(ctx, "s1", "hi"); !errors.Is(err, ErrProvider) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want ErrProvider wrapping the deadline", err)
+		}
+		if got, want := types(t, st), []string{"node.prompt", "node.error"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+	t.Run("abort", func(t *testing.T) {
+		svc, st := newSlow(t)
+		if err := svc.Abort(ctx, "s1"); !errors.Is(err, ErrProvider) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want ErrProvider wrapping the deadline", err)
+		}
+		if got, want := types(t, st), []string{"node.abort", "node.error"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+	t.Run("approve", func(t *testing.T) {
+		svc, st := newSlow(t)
+		if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+			t.Fatal(err)
+		}
+		id, err := svc.Approve(ctx, "p1", provider.Once)
+		if err != nil {
+			t.Fatalf("Approve = %v, want nil with the command FAILED", err)
+		}
+		if state, _ := st.LatestState(ctx, id); state != string(Failed) {
+			t.Fatalf("command %s, want FAILED (not stranded in DISPATCHED)", state)
+		}
+	})
+}
+
+// Waiting for mu must not consume the provider budget.
+func TestProviderTimeoutStartsAfterLock(t *testing.T) {
+	for name, op := range map[string]func(*Service, *events.Store) error{
+		"prompt": func(svc *Service, _ *events.Store) error { return svc.Prompt(ctx, "s1", "hi") },
+		"abort":  func(svc *Service, _ *events.Store) error { return svc.Abort(ctx, "s1") },
+		"approve": func(svc *Service, st *events.Store) error {
+			id, err := svc.Approve(ctx, "p1", provider.Once)
+			if state, _ := st.LatestState(ctx, id); err == nil && state != string(Acknowledged) {
+				err = errors.New("command " + state + ", want ACKNOWLEDGED")
+			}
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, st := newService(t, slow{fake.New(), 20 * time.Millisecond})
+			svc.ProviderTimeout = 200 * time.Millisecond
+			if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+				t.Fatal(err)
+			}
+			svc.mu.Lock()
+			done := make(chan error, 1)
+			go func() { done <- op(svc, st) }()
+			time.Sleep(300 * time.Millisecond) // longer than the whole budget
+			svc.mu.Unlock()
+			if err := <-done; err != nil {
+				t.Fatalf("%v: the lock wait was charged to the provider budget", err)
+			}
+		})
+	}
+}
