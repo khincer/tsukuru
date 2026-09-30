@@ -143,3 +143,13 @@ func (c *client) subscribe(ctx context.Context) (io.ReadCloser, error) {
 	}
 	return resp.Body, nil
 }
+
+// Permissions lists the unresolved permission requests (GET /permission).
+func (c *client) Permissions(ctx context.Context) (perms []perm, err error) {
+	return perms, c.call(ctx, "GET", "/permission", nil, &perms)
+}
+
+// SessionStatus returns the status of every non-idle session (GET /session/status).
+func (c *client) SessionStatus(ctx context.Context) (st map[string]struct{ Type string }, err error) {
+	return st, c.call(ctx, "GET", "/session/status", nil, &st)
+}

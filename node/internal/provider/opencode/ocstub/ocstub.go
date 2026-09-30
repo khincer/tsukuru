@@ -28,13 +28,16 @@ type Stub struct {
 	pending    map[string]string // permission id -> session id
 	busy       map[string]bool
 	subs       map[chan string]bool
-	sessions   []string // raw POST /session bodies
+	subCount   int           // /event subscriptions accepted so far
+	dropping   bool          // /event answers 503 while DropStream's callback runs
+	drop       chan struct{} // closed (and replaced) by DropStream to end every open stream
+	sessions   []string      // raw POST /session bodies
 }
 
 // New starts a stub. An empty password disables auth.
 func New(password string) *Stub {
 	s := &Stub{pw: password, done: make(chan struct{}), version: "1.18.33", healthy: true,
-		pending: map[string]string{}, busy: map[string]bool{}, subs: map[chan string]bool{}}
+		pending: map[string]string{}, busy: map[string]bool{}, subs: map[chan string]bool{}, drop: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /global/health", s.health)
 	mux.HandleFunc("GET /event", s.event)
@@ -68,6 +71,25 @@ func (s *Stub) Pending() []string {
 
 // Sessions returns the raw body of every POST /session.
 func (s *Stub) Sessions() []string { s.mu.Lock(); defer s.mu.Unlock(); return slices.Clone(s.sessions) }
+
+// Subscriptions counts the /event subscriptions accepted so far, dropped ones included.
+func (s *Stub) Subscriptions() int { s.mu.Lock(); defer s.mu.Unlock(); return s.subCount }
+
+// DropStream ends every open /event stream and answers 503 on /event while during
+// runs; state changes made by during are never streamed, only visible to REST and
+// to later subscribers. Afterwards /event accepts subscriptions again.
+func (s *Stub) DropStream(during func()) {
+	s.mu.Lock()
+	close(s.drop)
+	s.drop = make(chan struct{})
+	clear(s.subs) // dropped streams must not see emits made from now on
+	s.dropping = true
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.dropping = false; s.mu.Unlock() }()
+	if during != nil {
+		during()
+	}
+}
 
 // FailReplies makes every later reply return status with body {"_tag":"StubFailure"}; 0 restores it.
 func (s *Stub) FailReplies(status int) { s.mu.Lock(); s.failStatus = status; s.mu.Unlock() }
@@ -179,7 +201,14 @@ func (s *Stub) event(w http.ResponseWriter, r *http.Request) {
 	}
 	ch := make(chan string, 256)
 	s.mu.Lock()
+	if s.dropping {
+		s.mu.Unlock()
+		w.WriteHeader(503)
+		return
+	}
 	s.subs[ch] = true // registered before server.connected, so nothing after it is missed
+	s.subCount++
+	drop := s.drop
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.subs, ch); s.mu.Unlock() }()
 
@@ -193,6 +222,8 @@ func (s *Stub) event(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "data: %s\n\n", f)
 			fl.Flush()
 		case <-r.Context().Done():
+			return
+		case <-drop:
 			return
 		case <-s.done:
 			return

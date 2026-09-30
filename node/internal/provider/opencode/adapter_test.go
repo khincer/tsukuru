@@ -5,9 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -227,9 +231,17 @@ func TestTrackerResync(t *testing.T) {
 // connected starts a stub and a connected adapter; both shut down with the test.
 func connected(t *testing.T, pw string) (*ocstub.Stub, *Adapter, <-chan provider.Event) {
 	t.Helper()
+	return connectedWith(t, pw, func(*Config) {})
+}
+
+// connectedWith is connected with a hook to tune the Config (backoff, idle timeout).
+func connectedWith(t *testing.T, pw string, tune func(*Config)) (*ocstub.Stub, *Adapter, <-chan provider.Event) {
+	t.Helper()
 	stub := ocstub.New(pw)
 	t.Cleanup(stub.Close)
-	a, err := New(NewConfig(stub.URL(), pw))
+	cfg := NewConfig(stub.URL(), pw)
+	tune(&cfg)
+	a, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,5 +387,202 @@ func TestCreateSession(t *testing.T) {
 	want := `{"permission":[{"permission":"bash","pattern":"*","action":"ask"}]}`
 	if got := stub.Sessions(); len(got) != 1 || strings.ReplaceAll(got[0], "\n", "") != want {
 		t.Fatalf("stub saw %q, want %q", got, want)
+	}
+}
+
+// fast reconnects almost at once.
+func fast(c *Config) { c.Backoff = func(int) time.Duration { return time.Millisecond } }
+
+// waitFor polls cond; the 5s guard only bounds a hang.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func synthetic(ev provider.Event) bool { return strings.Contains(string(ev.Raw), `"synthetic":true`) }
+
+func TestConnectResyncsExisting(t *testing.T) {
+	stub := ocstub.New("")
+	t.Cleanup(stub.Close)
+	stub.Ask("s1", "p1") // already pending before the adapter exists
+	a, err := New(NewConfig(stub.URL(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	t.Cleanup(cancel)
+	ch, err := a.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked, status := recv(t, ch), recv(t, ch)
+	if asked.Type != provider.PermissionAsked || asked.PermissionID != "p1" || !synthetic(asked) ||
+		status.Type != provider.SessionStatus || status.SessionID != "s1" || !synthetic(status) {
+		t.Fatalf("got %+v then %+v", asked, status)
+	}
+}
+
+func TestReconnectMissedReply(t *testing.T) {
+	stub, _, ch := connectedWith(t, "s3cret", fast)
+	stub.Ask("s1", "p1")
+	recv(t, ch)
+	recv(t, ch)
+	stub.DropStream(func() { stub.ResolveExternally("p1") })
+	ev := recv(t, ch)
+	if ev.Type != provider.PermissionReplied || ev.SessionID != "s1" || ev.PermissionID != "p1" || !synthetic(ev) {
+		t.Fatalf("got %+v", ev)
+	}
+	stub.Ask("s1", "p2") // the next event is p2's ask: the reply was synthesized exactly once
+	if ev := recv(t, ch); ev.Type != provider.PermissionAsked || ev.PermissionID != "p2" {
+		t.Fatalf("got %+v", ev)
+	}
+}
+
+func TestReconnectMissedIdle(t *testing.T) {
+	stub, _, ch := connectedWith(t, "s3cret", fast)
+	stub.Ask("s1", "p1")
+	recv(t, ch)
+	recv(t, ch)
+	stub.DropStream(func() { stub.Idle("s1") })
+	ev := recv(t, ch)
+	if ev.Type != provider.SessionStatus || ev.SessionID != "s1" || !synthetic(ev) || !strings.Contains(string(ev.Raw), `"idle"`) {
+		t.Fatalf("got %+v", ev)
+	}
+	stub.Ask("s1", "p2") // busy again, then p2: neither p1 nor the idle is repeated
+	if ev := recv(t, ch); ev.Type != provider.SessionStatus || !strings.Contains(string(ev.Raw), `"busy"`) {
+		t.Fatalf("got %+v", ev)
+	}
+	if ev := recv(t, ch); ev.Type != provider.PermissionAsked || ev.PermissionID != "p2" {
+		t.Fatalf("got %+v", ev)
+	}
+}
+
+func TestDefaultBackoff(t *testing.T) {
+	for n := 0; n < 40; n++ {
+		lo := 10 * time.Second
+		if n < 6 {
+			lo = 250 * time.Millisecond << n
+		}
+		hi := min(lo+lo/4, 10*time.Second)
+		if d := defaultBackoff(n); d < lo || d > hi {
+			t.Errorf("defaultBackoff(%d)=%v, want within [%v, %v]", n, d, lo, hi)
+		}
+	}
+	seen := map[time.Duration]bool{}
+	for i := 0; i < 200; i++ {
+		seen[defaultBackoff(2)] = true
+	}
+	if len(seen) < 2 {
+		t.Error("no jitter: 200 samples of one attempt are all equal")
+	}
+}
+
+func TestBackoffResetsAfterConnected(t *testing.T) {
+	var mu sync.Mutex
+	var attempts []int
+	calls := func() []int { mu.Lock(); defer mu.Unlock(); return slices.Clone(attempts) }
+	stub, _, _ := connectedWith(t, "", func(c *Config) {
+		c.Backoff = func(n int) time.Duration {
+			mu.Lock()
+			attempts = append(attempts, n)
+			mu.Unlock()
+			return time.Millisecond
+		}
+	})
+	// the server refuses /event for the first attempts: the counter climbs
+	stub.DropStream(func() { waitFor(t, "two failed attempts", func() bool { return len(calls()) >= 2 }) })
+	waitFor(t, "reconnect", func() bool { return stub.Subscriptions() >= 2 })
+	if got := calls(); got[0] != 0 || got[1] != 1 {
+		t.Fatalf("attempts %v, want 0 then 1", got)
+	}
+	k := len(calls())
+	stub.DropStream(nil)
+	waitFor(t, "backoff after the second drop", func() bool { return len(calls()) > k })
+	if got := calls()[k]; got != 0 {
+		t.Fatalf("first attempt after a successful connect was %d, want 0 (reset)", got)
+	}
+}
+
+func TestWatchdogReconnects(t *testing.T) {
+	stub, _, ch := connectedWith(t, "", func(c *Config) { fast(c); c.IdleTimeout = 50 * time.Millisecond })
+	waitFor(t, "a second subscription", func() bool { return stub.Subscriptions() >= 2 }) // the stub sends no frames: silence
+	stub.Ask("s1", "p1")                                                                  // and the new stream works
+	for ev := recv(t, ch); ev.Type != provider.PermissionAsked || ev.PermissionID != "p1"; ev = recv(t, ch) {
+	}
+}
+
+// Any frame resets the watchdog: frames every 50ms for 500ms never hit the 300ms timeout.
+func TestWatchdogResetsPerFrame(t *testing.T) {
+	stub, _, _ := connectedWith(t, "", func(c *Config) { fast(c); c.IdleTimeout = 300 * time.Millisecond })
+	for i := 0; i < 10; i++ {
+		stub.Idle("s1")
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := stub.Subscriptions(); n != 1 {
+		t.Fatalf("subscriptions %d, want 1: the watchdog fired despite traffic", n)
+	}
+}
+
+func TestAbortRejectsPending(t *testing.T) {
+	stub, a, _ := connected(t, "s3cret")
+	stub.Ask("sA", "p1")
+	stub.Ask("sA", "p2")
+	stub.Ask("sB", "p3")
+	if err := a.Abort(bg, "sA"); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.Pending(); !reflect.DeepEqual(got, []string{"p3"}) || stub.Replies() != 2 {
+		t.Fatalf("pending %v replies %d, want [p3] and 2", got, stub.Replies())
+	}
+	if err := a.Abort(bg, "sZ"); err != nil || !reflect.DeepEqual(stub.Pending(), []string{"p3"}) {
+		t.Fatalf("a session with nothing pending: err %v pending %v", err, stub.Pending())
+	}
+}
+
+func TestAbortReplyErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		wantErr bool
+	}{
+		{"already resolved is tolerated", 404, `{"_tag":"PermissionNotFoundError"}`, false},
+		{"any other failure is reported", 500, `{"_tag":"Boom"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var replies []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /session/s1/abort":
+					w.Write([]byte("true"))
+				case "GET /permission":
+					w.Write([]byte(`[{"id":"p1","sessionID":"s1"},{"id":"p2","sessionID":"s2"}]`))
+				default:
+					mu.Lock()
+					replies = append(replies, r.Method+" "+r.URL.Path)
+					mu.Unlock()
+					w.WriteHeader(tc.status)
+					w.Write([]byte(tc.body))
+				}
+			}))
+			defer srv.Close()
+			a, err := New(NewConfig(srv.URL, ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Abort(bg, "s1"); (err != nil) != tc.wantErr {
+				t.Fatalf("err %v, wantErr %v", err, tc.wantErr)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if want := []string{"POST /permission/p1/reply"}; !reflect.DeepEqual(replies, want) {
+				t.Fatalf("replies %v, want %v (only the aborted session's permissions)", replies, want)
+			}
+		})
 	}
 }

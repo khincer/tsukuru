@@ -1,6 +1,7 @@
 package ocstub
 
 import (
+	"bufio"
 	"io"
 	"net/http"
 	"reflect"
@@ -94,5 +95,49 @@ func TestFailRepliesAndAbort(t *testing.T) {
 	}
 	if code, _, _ := do(t, s, "POST", "/session/s1/prompt_async", `{}`, ""); code != 204 {
 		t.Fatalf("prompt_async: %d", code)
+	}
+}
+
+// open subscribes to /event and returns the status code and the body reader.
+func open(t *testing.T, s *Stub) (int, *bufio.Reader, io.Closer) {
+	t.Helper()
+	resp, err := http.Get(s.URL() + "/event")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, bufio.NewReader(resp.Body), resp.Body
+}
+
+func TestDropStream(t *testing.T) {
+	s := New("")
+	defer s.Close()
+	code, br, body := open(t, s)
+	defer body.Close()
+	if line, _ := br.ReadString('\n'); code != 200 || !strings.Contains(line, "server.connected") || s.Subscriptions() != 1 {
+		t.Fatalf("first subscribe: %d %q subs=%d", code, line, s.Subscriptions())
+	}
+	s.DropStream(func() {
+		if _, err := io.ReadAll(br); err != nil { // the stream ends cleanly: EOF, not a hang
+			t.Errorf("stream did not end: %v", err)
+		}
+		if code, _, b := open(t, s); code != 503 {
+			t.Errorf("/event while dropping: %d", code)
+		} else {
+			b.Close()
+		}
+		s.Ask("s1", "p1") // emitted while nobody listens
+	})
+	code, br, body2 := open(t, s)
+	defer body2.Close()
+	if code != 200 || s.Subscriptions() != 2 {
+		t.Fatalf("after drop: %d subs=%d", code, s.Subscriptions())
+	}
+	if line, _ := br.ReadString('\n'); !strings.Contains(line, "server.connected") {
+		t.Fatalf("got %q", line)
+	}
+	br.ReadString('\n') // blank line ending the frame
+	s.Idle("s1")        // the new stream receives frames again; p1's ask was never replayed
+	if line, _ := br.ReadString('\n'); !strings.Contains(line, `"session.status"`) {
+		t.Fatalf("got %q", line)
 	}
 }

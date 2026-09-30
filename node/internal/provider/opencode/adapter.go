@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"slices"
@@ -27,8 +29,10 @@ const chanCap = 256
 // Config holds the connection settings. The password is unexported and redacted
 // from every formatted rendering.
 type Config struct {
-	URL      string
-	password string
+	URL         string
+	password    string
+	IdleTimeout time.Duration                   // no frame for this long forces a reconnect; 0 means 30s
+	Backoff     func(attempt int) time.Duration // wait before reconnect attempt n (from 0); nil means 250ms..10s with jitter
 }
 
 func NewConfig(url, password string) Config { return Config{URL: url, password: password} }
@@ -41,7 +45,9 @@ func (c Config) LogValue() slog.Value {
 
 // Adapter is the OpenCode provider. Errors never include the password.
 type Adapter struct {
-	c *client
+	c       *client
+	idle    time.Duration
+	backoff func(int) time.Duration
 
 	mu      sync.Mutex
 	started bool
@@ -61,7 +67,14 @@ func New(cfg Config) (*Adapter, error) {
 	case u.Scheme == "http" && !loopback(u.Hostname()):
 		return nil, fmt.Errorf("opencode: http is only allowed for loopback hosts, use https for %q", u.Hostname())
 	}
-	return &Adapter{c: newClient(strings.TrimRight(cfg.URL, "/"), cfg.password)}, nil
+	a := &Adapter{c: newClient(strings.TrimRight(cfg.URL, "/"), cfg.password), idle: cfg.IdleTimeout, backoff: cfg.Backoff}
+	if a.idle <= 0 {
+		a.idle = idleDefault
+	}
+	if a.backoff == nil {
+		a.backoff = defaultBackoff
+	}
+	return a, nil
 }
 
 func loopback(host string) bool {
@@ -94,7 +107,8 @@ func versionOK(v string) bool {
 
 // Connect runs the health and version gate, subscribes to /event, waits for
 // server.connected and only then returns the channel. It is callable once.
-// The stream goroutine closes the channel when ctx is done or the stream ends.
+// A lost or silent stream is reconnected internally (backoff, then a resync that
+// synthesizes whatever was missed); the channel closes only when ctx is done.
 func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 	a.mu.Lock()
 	again := a.started
@@ -113,50 +127,155 @@ func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 		return nil, fmt.Errorf("opencode: server version %q is not supported, minimum is %s", h.Version, MinVersion)
 	}
 
-	sctx, cancel := context.WithCancel(ctx)
-	body, err := a.c.subscribe(sctx)
+	tr := newTracker()
+	s, evs, err := a.attach(ctx, tr)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan provider.Event, chanCap+len(evs))
+	for _, ev := range evs {
+		ch <- ev
+	}
+	go a.pump(ctx, ch, tr, s)
+	return ch, nil
+}
+
+// stream is one live /event connection; cancel ends it.
+type stream struct {
+	br     *bufio.Reader
+	body   io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (s *stream) close() { s.cancel(); s.body.Close() }
+
+// open subscribes to /event and waits for server.connected, bounded by restTimeout.
+func (a *Adapter) open(ctx context.Context) (*stream, error) {
+	cctx, cancel := context.WithCancel(ctx)
+	guard := time.AfterFunc(restTimeout, cancel)
+	defer guard.Stop()
+	body, err := a.c.subscribe(cctx)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	br := bufio.NewReader(body)
-	guard := time.AfterFunc(restTimeout, cancel) // bounds the wait for server.connected
-	tr := newTracker()
+	s := &stream{bufio.NewReader(body), body, cancel}
 	for {
-		data, err := readFrame(br)
+		data, err := readFrame(s.br)
 		if err != nil {
-			guard.Stop()
-			cancel()
-			body.Close()
+			s.close()
 			return nil, fmt.Errorf("opencode: waiting for server.connected: %w", err)
 		}
 		if typ, _ := decode(data); typ == "server.connected" {
-			break
+			return s, nil
 		}
 	}
-	guard.Stop()
+}
 
-	ch := make(chan provider.Event, chanCap)
-	go func() {
-		defer a.c.tr.CloseIdleConnections()
-		defer close(ch)
-		defer body.Close()
-		defer cancel()
-		for { // ponytail: no reconnect yet, a lost stream closes the channel
-			data, err := readFrame(br)
-			if err != nil {
+// attach opens a stream and then diffs the server state against tr: subscribe
+// first, so nothing is lost in between, and frames buffered on the stream are
+// deduped by the tracker. The tracker is untouched when the diff fails.
+func (a *Adapter) attach(ctx context.Context, tr *tracker) (*stream, []provider.Event, error) {
+	s, err := a.open(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	evs, err := a.resync(ctx, tr)
+	if err != nil {
+		s.close()
+		return nil, nil, err
+	}
+	return s, evs, nil
+}
+
+// pump forwards events until ctx is done, reconnecting after a lost or silent stream.
+// The backoff attempt counter resets after every successful connect.
+func (a *Adapter) pump(ctx context.Context, ch chan<- provider.Event, tr *tracker, s *stream) {
+	defer a.c.tr.CloseIdleConnections()
+	defer close(ch)
+	for attempt := 0; ; {
+		if s == nil {
+			select {
+			case <-time.After(a.backoff(attempt)):
+			case <-ctx.Done():
 				return
 			}
-			if ev := tr.data(data); ev != nil {
-				select {
-				case ch <- *ev:
-				case <-sctx.Done():
+			attempt++
+			var evs []provider.Event
+			var err error
+			if s, evs, err = a.attach(ctx, tr); err != nil {
+				continue // ctx done is caught by the select above
+			}
+			for _, ev := range evs {
+				if !send(ctx, ch, ev) {
+					s.close()
 					return
 				}
 			}
 		}
-	}()
-	return ch, nil
+		attempt = 0
+		if !a.serve(ctx, tr, ch, s) {
+			return
+		}
+		s = nil
+	}
+}
+
+// send delivers ev, or reports false when ctx is done first.
+func send(ctx context.Context, ch chan<- provider.Event, ev provider.Event) bool {
+	select {
+	case ch <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// serve forwards frames until the stream ends or goes silent for IdleTimeout.
+// It returns false when ctx is done.
+func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Event, s *stream) bool {
+	defer s.close()
+	watchdog := time.AfterFunc(a.idle, s.cancel)
+	defer watchdog.Stop()
+	for {
+		data, err := readFrame(s.br)
+		if err != nil {
+			return ctx.Err() == nil
+		}
+		watchdog.Reset(a.idle)
+		if ev := tr.data(data); ev != nil && !send(ctx, ch, *ev) {
+			return false
+		}
+	}
+}
+
+// resync reads the server's permissions and session statuses and diffs them
+// against tr. The tracker is untouched when either read fails.
+func (a *Adapter) resync(ctx context.Context, tr *tracker) ([]provider.Event, error) {
+	perms, err := a.c.Permissions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	status, err := a.c.SessionStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return tr.resync(perms, status), nil
+}
+
+const (
+	minBackoff  = 250 * time.Millisecond
+	maxBackoff  = 10 * time.Second
+	idleDefault = 30 * time.Second // OpenCode heartbeats every 10s
+)
+
+// defaultBackoff doubles from 250ms up to 10s, plus up to 25% jitter (never above 10s).
+func defaultBackoff(attempt int) time.Duration {
+	d := maxBackoff
+	if attempt < 6 {
+		d = min(minBackoff<<attempt, maxBackoff)
+	}
+	return min(d+rand.N(d/4+1), maxBackoff)
 }
 
 func (a *Adapter) ReplyPermission(ctx context.Context, sid, pid string, r provider.Reply) error {
@@ -167,7 +286,27 @@ func (a *Adapter) SendPrompt(ctx context.Context, sid, text string) error {
 	return a.c.SendPrompt(ctx, sid, text)
 }
 
-func (a *Adapter) Abort(ctx context.Context, sid string) error { return a.c.Abort(ctx, sid) }
+// Abort aborts the session, then rejects every permission still pending for it so
+// nothing stays blocked; a permission someone else resolved meanwhile is fine.
+func (a *Adapter) Abort(ctx context.Context, sid string) error {
+	if err := a.c.Abort(ctx, sid); err != nil {
+		return err
+	}
+	perms, err := a.c.Permissions(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, p := range perms {
+		if p.SessionID != sid {
+			continue
+		}
+		if err := a.c.ReplyPermission(ctx, sid, p.ID, provider.Reject); err != nil && !errors.Is(err, provider.ErrAlreadyResolved) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
 
 // CreateSession creates a session with the given permission rules and returns its id.
 func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, error) {

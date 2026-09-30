@@ -56,11 +56,16 @@ func (b stubBackend) ResolveExternally(pid string) { b.stub.ResolveExternally(pi
 func (b stubBackend) FailReplies(status int)       { b.stub.FailReplies(status) }
 func (b stubBackend) Replies() int                 { return b.stub.Replies() }
 
-func newStubBackend(t *testing.T) backend {
+func newStubBackend(t *testing.T) backend { return newStubBackendWith(t, func(*opencode.Config) {}) }
+
+// newStubBackendWith lets a test tune the adapter Config, e.g. a fast reconnect backoff.
+func newStubBackendWith(t *testing.T, tune func(*opencode.Config)) stubBackend {
 	const pw = "s3cret"
 	stub := ocstub.New(pw)
 	t.Cleanup(stub.Close)
-	a, err := opencode.New(opencode.NewConfig(stub.URL(), pw))
+	cfg := opencode.NewConfig(stub.URL(), pw)
+	tune(&cfg)
+	a, err := opencode.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,6 +374,72 @@ func TestStubTUIResolvedThenIdle(t *testing.T) {
 	r.ask()
 	r.b.ResolveExternally("p1")
 	r.b.(stubBackend).stub.Idle("s1")
+	r.drain(2)
+	r.approve()
+	want := []string{"provider.session.status", "provider.permission.asked", "provider.permission.replied",
+		"provider.session.status", "command.transitioned:REQUESTED", "command.transitioned:REJECTED"}
+	if got := r.trail(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+	if p := r.last(); p.Reason != "already_resolved" || r.b.Replies() != 0 {
+		t.Fatalf("last=%+v replies=%d", p, r.b.Replies())
+	}
+}
+
+// until polls cond; the 5s guard only bounds a hang.
+func (r *rig) until(what string, cond func() bool) {
+	r.t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// count is how many trail entries equal s.
+func (r *rig) count(s string) (n int) {
+	for _, e := range r.trail() {
+		if e == s {
+			n++
+		}
+	}
+	return
+}
+
+// Run ingests in its own goroutine while Approve holds the provider call: the fast
+// tool's replied and idle arrive during DISPATCHED, wait on the lock, and are
+// applied after Approve, so the command ends SUCCEEDED and is never stranded.
+func TestStubRunConcurrentApprove(t *testing.T) {
+	r := newRigWith(t, newStubBackend(t))
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- r.svc.Run(rctx, r.ch) }()
+	defer func() { cancel(); <-done }()
+	const n = 5
+	for i := 1; i <= n; i++ {
+		pid := fmt.Sprintf("p%d", i)
+		r.b.Ask("s1", pid)
+		r.until("asked "+pid+" ingested", func() bool { return r.count("provider.permission.asked") == i })
+		if _, err := r.svc.Approve(ctx, pid, provider.Once); err != nil {
+			t.Fatal(err)
+		}
+		r.until("command "+pid+" succeeded", func() bool { return r.count("command.transitioned:SUCCEEDED") == i })
+	}
+	if a, e := r.count("command.transitioned:ACKNOWLEDGED"), r.count("command.transitioned:EXECUTING"); a != n || e != n {
+		t.Fatalf("acknowledged=%d executing=%d, want %d each", a, e, n)
+	}
+}
+
+// The stream drops while the TUI answers and the run ends: the adapter reconnects
+// and synthesizes the replied and idle it missed, so a later approve is refused.
+func TestStubReconnectResync(t *testing.T) {
+	b := newStubBackendWith(t, func(c *opencode.Config) { c.Backoff = func(int) time.Duration { return time.Millisecond } })
+	r := newRigWith(t, b)
+	r.ask()
+	b.stub.DropStream(func() {
+		b.ResolveExternally("p1")
+		b.stub.Idle("s1")
+	})
 	r.drain(2)
 	r.approve()
 	want := []string{"provider.session.status", "provider.permission.asked", "provider.permission.replied",
