@@ -4,6 +4,8 @@ package fake
 
 import (
 	"context"
+	"encoding/json"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -25,18 +27,24 @@ type Fake struct {
 	OnPrompt func(Call) ([]provider.Event, error)
 	// SessionsErr, when set, makes Sessions fail.
 	SessionsErr error
+	// UnresolvedPermissionsErr and SessionStatusMapErr, when set, make the matching
+	// truth query fail; recovery degradation tests drive them through these.
+	UnresolvedPermissionsErr error
+	SessionStatusMapErr      error
 
-	mu       sync.Mutex // guards Calls, pending, replied, closed, ch, sessions and prompts
+	mu       sync.Mutex // guards Calls, pending, replied, closed, ch, sessions, status and prompts
 	ch       chan provider.Event
 	pending  map[string]string // permission id -> session id
 	replied  map[string]bool
 	closed   bool
 	sessions []provider.Session // seeded first, then sessions first seen through Ask
+	status   map[string]string  // session id -> busy|idle, from the status events emitted
 	prompts  int
 }
 
 func New() *Fake {
-	f := &Fake{ch: make(chan provider.Event, 64), pending: map[string]string{}, replied: map[string]bool{}}
+	f := &Fake{ch: make(chan provider.Event, 64), pending: map[string]string{}, replied: map[string]bool{},
+		status: map[string]string{}}
 	f.OnReply = func(c Call) ([]provider.Event, error) {
 		return []provider.Event{
 			{Type: provider.PermissionReplied, SessionID: c.SessionID, PermissionID: c.PermissionID},
@@ -56,10 +64,20 @@ func status(sid, t string) provider.Event {
 	return provider.Event{Type: provider.SessionStatus, SessionID: sid, Raw: []byte(`{"status":{"type":"` + t + `"}}`)}
 }
 
-// emit queues an event (mu held). It panics if the buffer is full and drops events after close.
+// emit queues an event (mu held) and remembers the session status it carries, so
+// SessionStatusMap answers from the same script the consumer sees. It panics if the
+// buffer is full and drops events after close.
 func (f *Fake) emit(ev provider.Event) {
 	if f.closed {
 		return
+	}
+	if ev.Type == provider.SessionStatus && ev.SessionID != "" {
+		var s struct {
+			Status struct{ Type string }
+		}
+		if json.Unmarshal(ev.Raw, &s) == nil && s.Status.Type != "" {
+			f.status[ev.SessionID] = s.Status.Type
+		}
 	}
 	select {
 	case f.ch <- ev:
@@ -193,6 +211,37 @@ func (f *Fake) Sessions(context.Context) ([]provider.Session, error) {
 		return nil, f.SessionsErr
 	}
 	return slices.Clone(f.sessions), nil
+}
+
+// UnresolvedPermissions lists the permissions asked and not yet resolved, sorted.
+// It reads the same pending/replied state ReplyPermission maintains, so there is no
+// second source of truth; UnresolvedPermissionsErr, when set, fails it instead.
+func (f *Fake) UnresolvedPermissions(context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.UnresolvedPermissionsErr != nil {
+		return nil, f.UnresolvedPermissionsErr
+	}
+	var pids []string
+	for pid := range f.pending {
+		if !f.replied[pid] {
+			pids = append(pids, pid)
+		}
+	}
+	slices.Sort(pids)
+	return pids, nil
+}
+
+// SessionStatusMap reports the session statuses seen so far. A session with no status
+// event is left out rather than reported idle: absence is what tells the caller it may
+// treat the session as idle, so filling it in here would destroy that signal.
+func (f *Fake) SessionStatusMap(context.Context) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.SessionStatusMapErr != nil {
+		return nil, f.SessionStatusMapErr
+	}
+	return maps.Clone(f.status), nil
 }
 
 var _ provider.Provider = (*Fake)(nil)

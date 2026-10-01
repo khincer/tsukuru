@@ -44,6 +44,11 @@ type Service struct {
 	store *events.Store
 	prov  provider.Provider
 	clock func() time.Time
+
+	// injectFault runs inside Ingest between the provider-event append and the
+	// transition appends, so the atomicity tests can fail an ingest there. It is nil
+	// in production, so its cost is one nil check per event.
+	injectFault func() error
 }
 
 func New(s *events.Store, p provider.Provider, clock func() time.Time) *Service {
@@ -120,7 +125,10 @@ func fail(code, msg string) func(*payload) {
 	return func(p *payload) { p.ErrorCode, p.ErrorMessage = code, msg }
 }
 
-// Ingest records a provider event and advances the session's open command.
+// Ingest records a provider event and advances the session's open command. The
+// provider event and every command.transitioned row it causes are written in one
+// transaction, so the log gains either all of them or none and exactly one Changed
+// waiter wakes per event.
 func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -129,37 +137,61 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		PermissionID string          `json:"permission_id,omitempty"`
 		Raw          json.RawMessage `json:"raw,omitempty"`
 	}{ev.SessionID, ev.PermissionID, ev.Raw}
-	if err := s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", p); err != nil {
-		return err
+	if ev.Type == provider.PermissionAsked { // a request moves no command
+		return s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", p)
 	}
-	if ev.Type == provider.PermissionAsked {
-		return nil
-	}
+	// The open command is resolved before the transaction opens: the store holds one
+	// connection, so a Store read inside it would deadlock.
 	c, ok, err := s.openCmd(ctx, ev.SessionID)
-	if !ok || err != nil {
+	if err != nil {
 		return err
 	}
+	if !ok { // no command to keep atomic with
+		return s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", p)
+	}
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.append(ctx, tx, "provider."+ev.Type, ev.SessionID, "", p); err != nil {
+		return err
+	}
+	if s.injectFault != nil {
+		if err := s.injectFault(); err != nil {
+			return err
+		}
+	}
+	if err := s.advance(ctx, tx, c, ev); err != nil {
+		return err
+	}
+	return s.store.Commit(tx)
+}
+
+// advance writes the transitions ev causes for c; it writes nothing when ev moves no
+// command. It runs inside Ingest's transaction, so its rows are never visible alone.
+func (s *Service) advance(ctx context.Context, tx *sql.Tx, c *cmd, ev provider.Event) error {
 	if ev.Type == provider.SessionError {
 		var e struct {
 			Error struct{ Data struct{ Message string } }
 		}
 		json.Unmarshal(ev.Raw, &e) // a malformed Raw just yields the fallback message
-		return s.step(ctx, nil, c, Failed, fail("provider_error", e.Error.Data.Message))
+		return s.step(ctx, tx, c, Failed, fail("provider_error", e.Error.Data.Message))
 	}
 	var st struct{ Status struct{ Type string } }
 	json.Unmarshal(ev.Raw, &st)
 	switch {
 	case ev.Type == provider.PermissionReplied && ev.PermissionID == c.PermissionID && c.State == Acknowledged,
 		st.Status.Type == "busy" && c.State == Acknowledged:
-		return s.step(ctx, nil, c, Executing, nil)
+		return s.step(ctx, tx, c, Executing, nil)
 	case st.Status.Type == "idle" && (c.State == Acknowledged || c.State == Executing):
 		// idle can beat the replied event: step through EXECUTING to keep the edges legal
 		if c.State == Acknowledged {
-			if err := s.step(ctx, nil, c, Executing, nil); err != nil {
+			if err := s.step(ctx, tx, c, Executing, nil); err != nil {
 				return err
 			}
 		}
-		return s.step(ctx, nil, c, Succeeded, nil)
+		return s.step(ctx, tx, c, Succeeded, nil)
 	}
 	return nil // foreign replied, repeated idle, retry
 }

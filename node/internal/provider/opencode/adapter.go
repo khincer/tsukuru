@@ -320,6 +320,37 @@ func (a *Adapter) Abort(ctx context.Context, sid string) error {
 
 func (a *Adapter) Sessions(ctx context.Context) ([]provider.Session, error) { return a.c.Sessions(ctx) }
 
+// UnresolvedPermissions reports the ids still pending on the server (GET /permission).
+// A read that fails returns the error: an empty list would read as "everything is
+// resolved", which is the one answer recovery must never guess.
+func (a *Adapter) UnresolvedPermissions(ctx context.Context) ([]string, error) {
+	perms, err := a.c.Permissions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(perms))
+	for i, p := range perms {
+		ids[i] = p.ID
+	}
+	return ids, nil
+}
+
+// SessionStatusMap reports the sessions the server lists a status for
+// (GET /session/status, which lists the non-idle ones). Sessions the server omits are
+// left out rather than mapped to "idle": the caller's absent-means-idle rule needs the
+// absence to survive this hop.
+func (a *Adapter) SessionStatusMap(ctx context.Context) (map[string]string, error) {
+	st, err := a.c.SessionStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(st))
+	for sid, s := range st {
+		out[sid] = s.Type
+	}
+	return out, nil
+}
+
 // CreateSession creates a session with the given permission rules and returns its id.
 func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, error) {
 	return a.c.CreateSession(ctx, rules)

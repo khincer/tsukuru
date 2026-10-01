@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -511,6 +512,217 @@ func TestProviderTimeoutIsRecorded(t *testing.T) {
 			t.Fatalf("command %s, want FAILED (not stranded in DISPATCHED)", state)
 		}
 	})
+}
+
+// --- Ingest atomicity (batch 1B) -------------------------------------------
+
+func statusEvent(sessionID, kind string) provider.Event {
+	return provider.Event{Type: provider.SessionStatus, SessionID: sessionID,
+		Raw: []byte(`{"status":{"type":"` + kind + `"}}`)}
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// A fault between the provider-event append and the transition appends must leave
+// the log exactly as it was: no orphan provider event, no transition, an unchanged
+// newest state, and a Changed waiter that never wakes.
+func TestIngestFaultLeavesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		exec bool // take the command to EXECUTING first (one step instead of two)
+	}{
+		{"from ACKNOWLEDGED, two steps", false},
+		{"from EXECUTING, one step", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New()
+			svc, st := newService(t, f)
+			id := ackCommand(t, svc, f)
+			want := Acknowledged
+			if tc.exec {
+				want = Executing
+				if err := svc.Ingest(ctx, statusEvent("s1", "busy")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := types(t, st)
+			woken := st.Changed()
+			boom := errors.New("fault between the appends")
+			svc.injectFault = func() error { return boom }
+			err := svc.Ingest(ctx, statusEvent("s1", "idle"))
+			if !errors.Is(err, boom) {
+				t.Fatalf("Ingest = %v, want the injected fault", err)
+			}
+			if got := types(t, st); !reflect.DeepEqual(got, before) {
+				t.Fatalf("rows from the failed Ingest are visible:\n got %v\nwant %v", got, before)
+			}
+			if state, _ := st.LatestState(ctx, id); state != string(want) {
+				t.Fatalf("newest state is %s, want the unchanged %s", state, want)
+			}
+			if isClosed(woken) {
+				t.Fatal("the rolled-back Ingest woke a Changed waiter")
+			}
+		})
+	}
+}
+
+// The idle branch writes the provider event, EXECUTING and SUCCEEDED in ONE commit:
+// nothing is visible and no waiter wakes before it, and exactly one Changed waiter
+// wakes at it.
+func TestIngestIdleCommitsOnce(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	id := ackCommand(t, svc, f)
+	woken := st.Changed()
+	var ran, firedEarly bool
+	svc.injectFault = func() error { // runs inside the transaction, after the provider event
+		ran, firedEarly = true, isClosed(woken)
+		return nil
+	}
+	if err := svc.Ingest(ctx, statusEvent("s1", "idle")); err != nil {
+		t.Fatal(err)
+	}
+	if !ran {
+		t.Fatal("the fault seam never ran")
+	}
+	if firedEarly {
+		t.Fatal("the provider event was committed before the transitions were written")
+	}
+	if !isClosed(woken) {
+		t.Fatal("the commit did not wake Changed")
+	}
+	if isClosed(st.Changed()) {
+		t.Fatal("the idle branch woke Changed more than once")
+	}
+	if state, _ := st.LatestState(ctx, id); state != string(Succeeded) {
+		t.Fatalf("newest state is %s, want SUCCEEDED", state)
+	}
+	if tail := types(t, st); !reflect.DeepEqual(tail[len(tail)-3:],
+		[]string{"provider.session.status", "command.transitioned", "command.transitioned"}) {
+		t.Fatalf("the last three rows are %v, want the provider event then two transitions", tail)
+	}
+}
+
+// A command.transitioned row never becomes visible without the provider event that
+// caused it: one Ingest appends either its provider event alone (the event moves no
+// command) or that event and all of its transitions in one commit, and nothing at
+// all when it fails.
+func TestIngestAppendsProviderEventBeforeItsTransitions(t *testing.T) {
+	boom := errors.New("fault")
+	for _, tc := range []struct {
+		name     string
+		exec     bool // take the command to EXECUTING first
+		fault    bool
+		ev       provider.Event
+		wantRows []string
+	}{
+		{"asked moves no command", false, false,
+			provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p2"},
+			[]string{"provider.permission.asked"}},
+		{"replied advances to EXECUTING", false, false,
+			provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "p1"},
+			[]string{"provider.permission.replied", "command.transitioned"}},
+		{"a foreign replied moves nothing", false, false,
+			provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "other"},
+			[]string{"provider.permission.replied"}},
+		{"busy advances to EXECUTING", false, false, statusEvent("s1", "busy"),
+			[]string{"provider.session.status", "command.transitioned"}},
+		{"session error fails the command", false, false,
+			provider.Event{Type: provider.SessionError, SessionID: "s1", Raw: []byte(`{"error":{"data":{"message":"boom"}}}`)},
+			[]string{"provider.session.error", "command.transitioned"}},
+		{"idle from ACKNOWLEDGED steps twice", false, false, statusEvent("s1", "idle"),
+			[]string{"provider.session.status", "command.transitioned", "command.transitioned"}},
+		{"idle from EXECUTING steps once", true, false, statusEvent("s1", "idle"),
+			[]string{"provider.session.status", "command.transitioned"}},
+		{"a faulted idle leaves nothing", false, true, statusEvent("s1", "idle"),
+			[]string{}},
+		{"a faulted session error leaves nothing", false, true,
+			provider.Event{Type: provider.SessionError, SessionID: "s1"},
+			[]string{}},
+		{"a faulted replied leaves nothing", false, true,
+			provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "p1"},
+			[]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New()
+			svc, st := newService(t, f)
+			ackCommand(t, svc, f)
+			if tc.exec {
+				if err := svc.Ingest(ctx, statusEvent("s1", "busy")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.fault {
+				svc.injectFault = func() error { return boom }
+			}
+			head, err := st.Head(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantErr := error(nil)
+			if tc.fault {
+				wantErr = boom
+			}
+			if err := svc.Ingest(ctx, tc.ev); !errors.Is(err, wantErr) {
+				t.Fatalf("Ingest = %v, want %v", err, wantErr)
+			}
+			evs, err := st.ReadN(ctx, head, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := []string{}
+			for _, e := range evs {
+				got = append(got, e.Type)
+			}
+			if !reflect.DeepEqual(got, tc.wantRows) {
+				t.Fatalf("rows this Ingest appended: %v, want %v", got, tc.wantRows)
+			}
+			if len(got) > 0 && got[0] != "provider."+tc.ev.Type {
+				t.Fatalf("the first row this Ingest made visible is %q, want its %q provider event", got[0], "provider."+tc.ev.Type)
+			}
+		})
+	}
+}
+
+// An Ingest that never commits must leave the pre-Ingest log on disk, so the next
+// process reads it unchanged: no partial provider event, no partial transition.
+func TestIngestUncommittedLeavesNothingOnReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.db")
+	f := fake.New()
+	open := func() (*Service, *events.Store) {
+		t.Helper()
+		st, err := events.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return New(st, f, func() time.Time { return time.Unix(0, 0) }), st
+	}
+	svc, st := open()
+	id := ackCommand(t, svc, f)
+	before := types(t, st)
+	boom := errors.New("fault between the appends")
+	svc.injectFault = func() error { return boom }
+	if err := svc.Ingest(ctx, statusEvent("s1", "idle")); !errors.Is(err, boom) {
+		t.Fatalf("Ingest = %v, want the injected fault", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, st2 := open()
+	t.Cleanup(func() { st2.Close() })
+	if got := types(t, st2); !reflect.DeepEqual(got, before) {
+		t.Fatalf("the reopened log is %v, want the pre-Ingest %v", got, before)
+	}
+	if state, _ := st2.LatestState(ctx, id); state != string(Acknowledged) {
+		t.Fatalf("newest state after reopen is %s, want ACKNOWLEDGED", state)
+	}
 }
 
 // Waiting for mu must not consume the provider budget.
