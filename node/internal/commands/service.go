@@ -367,6 +367,12 @@ func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
 // node.abort, then calls the provider abort, all under mu. The events the provider
 // emits afterwards arrive through Ingest and change no command. A provider failure
 // is recorded as node.error and returned as ErrProvider.
+//
+// Known limit, deliberate: those two rows are autocommitted separately, so a crash
+// between them leaves the CANCELLED transition with no node.abort beside it. Abort is
+// the last non-atomic multi-row write in Service — Ingest and RunRecovery each commit
+// once. No spec scenario in p1-atomic-recovery covers it, so it is recorded rather than
+// changed here; making it one transaction is the next slice's job.
 func (s *Service) Abort(ctx context.Context, sessionID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

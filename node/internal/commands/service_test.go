@@ -575,13 +575,41 @@ func TestIngestFaultLeavesNothing(t *testing.T) {
 	}
 }
 
+// delta is everything this call made visible from seq head, one row as "type" or
+// "type:state". A WHOLE-delta comparison is what proves "one commit": every Commit in this
+// package follows an append inside its transaction, so a second commit appends again. A tail
+// slice proves nothing of the kind — it cannot see a row added in front of the slice.
+func delta(t *testing.T, st *events.Store, head int64) (out []string) {
+	t.Helper()
+	evs, err := st.Read(ctx, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		row := e.Type
+		if e.Type == transitioned {
+			var p struct{ State State }
+			if err := json.Unmarshal(e.Payload, &p); err != nil {
+				t.Fatalf("row %d is not a transition payload: %v", e.Seq, err)
+			}
+			row += ":" + string(p.State)
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
 // The idle branch writes the provider event, EXECUTING and SUCCEEDED in ONE commit:
-// nothing is visible and no waiter wakes before it, and exactly one Changed waiter
-// wakes at it.
+// nothing is visible and no waiter wakes before it, and the log gains exactly those three
+// rows and nothing else.
 func TestIngestIdleCommitsOnce(t *testing.T) {
 	f := fake.New()
 	svc, st := newService(t, f)
 	id := ackCommand(t, svc, f)
+	head, err := st.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	woken := st.Changed()
 	var ran, firedEarly bool
 	svc.injectFault = func() error { // runs inside the transaction, after the provider event
@@ -600,15 +628,21 @@ func TestIngestIdleCommitsOnce(t *testing.T) {
 	if !isClosed(woken) {
 		t.Fatal("the commit did not wake Changed")
 	}
-	if isClosed(st.Changed()) {
-		t.Fatal("the idle branch woke Changed more than once")
-	}
+	// Deliberately no "and only once" check on Changed: fire() closes the channel and swaps
+	// in a fresh one, so a post-run Changed() is open whether this Ingest committed once or
+	// twice. A mutant that commits an empty second transaction after the real one survives
+	// every Changed-based check in this package. The log is the only honest witness, so the
+	// count is asserted there instead.
 	if state, _ := st.LatestState(ctx, id); state != string(Succeeded) {
 		t.Fatalf("newest state is %s, want SUCCEEDED", state)
 	}
-	if tail := types(t, st); !reflect.DeepEqual(tail[len(tail)-3:],
-		[]string{"provider.session.status", "command.transitioned", "command.transitioned"}) {
-		t.Fatalf("the last three rows are %v, want the provider event then two transitions", tail)
+	want := []string{
+		"provider.session.status",
+		"command.transitioned:EXECUTING",
+		"command.transitioned:SUCCEEDED",
+	}
+	if got := delta(t, st, head); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the rows this Ingest made visible:\n got %v\nwant %v", got, want)
 	}
 }
 

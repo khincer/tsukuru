@@ -287,9 +287,12 @@ type Approval struct {
 }
 
 // Pending returns the permissions asked but not replied, one per id (newest
-// asked), whose latest command is not terminal (P0 cannot retry terminal ones),
-// plus the log position asOf it was computed at. The log is append-only, so
-// bounding every query by seq<=asOf makes the snapshot exact without a tx.
+// asked), whose latest command is not terminal, plus the log position asOf it
+// was computed at. Excluding terminal ones is a visibility rule for this list
+// only: such a permission is still retryable through the reply endpoint
+// (POST /approvals/{pid}/reply), and surfacing it here is deferred. The log is
+// append-only, so bounding every query by seq<=asOf makes the snapshot exact
+// without a tx.
 func (s *Store) Pending(ctx context.Context) (asOf int64, out []Approval, err error) {
 	if asOf, err = s.Head(ctx); err != nil {
 		return 0, nil, err
