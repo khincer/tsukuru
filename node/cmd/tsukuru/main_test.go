@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,10 @@ import (
 )
 
 var urlRe = regexp.MustCompile(`tsukuru: open (\S+)`)
+
+// webServingRe picks the absolute path out of the "web: serving" line run prints
+// once TSUKURU_WEB_DIR is validated.
+var webServingRe = regexp.MustCompile(`(?m)^tsukuru: web: serving (\S+)$`)
 
 // syncBuf is the stderr of a run: written by the node's goroutines, read by the test.
 type syncBuf struct {
@@ -60,6 +65,7 @@ func start(t *testing.T, env map[string]string) *node {
 	all := map[string]string{
 		"TSUKURU_PROVIDER": "fake", "TSUKURU_ADDR": "127.0.0.1:0", "TSUKURU_TOKEN": "",
 		"TSUKURU_ALLOWED_ORIGINS": "", "TSUKURU_DB_PATH": filepath.Join(t.TempDir(), "sub", "tsukuru.db"),
+		"TSUKURU_WEB_DIR": "",
 	}
 	maps.Copy(all, env)
 	for k, v := range all {
@@ -106,7 +112,8 @@ func (n *node) url() string {
 	return m[1]
 }
 
-func call(t *testing.T, method, url, token, body string) (int, string) {
+// callRes is call with the response headers kept, for the ones a test has to read.
+func callRes(t *testing.T, method, url, token, body string) (int, http.Header, string) {
 	t.Helper()
 	req, err := http.NewRequest(method, url, strings.NewReader(body))
 	if err != nil {
@@ -124,7 +131,13 @@ func call(t *testing.T, method, url, token, body string) (int, string) {
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(res.Body)
-	return res.StatusCode, string(b)
+	return res.StatusCode, res.Header.Clone(), string(b)
+}
+
+func call(t *testing.T, method, url, token, body string) (int, string) {
+	t.Helper()
+	code, _, b := callRes(t, method, url, token, body)
+	return code, b
 }
 
 func freeAddr(t *testing.T) string {
@@ -233,6 +246,221 @@ func TestRunEnvTokenNotPrinted(t *testing.T) {
 	if strings.Contains(n.out.String(), tok) {
 		t.Errorf("supplied token leaked to stderr:\n%s", n.out)
 	}
+}
+
+// webFixture is a built client: an index plus one nested asset, the smallest thing
+// that proves both the root and a subdirectory are served through the real os.Root.
+func webFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "assets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"index.html":    "<!doctype html><title>tsukuru</title><div id=root></div>",
+		"assets/app.js": "export const x = 1",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// boundPort reads the port off the printed startup URL, so no test assumes which one
+// the listener took (TSUKURU_ADDR is 127.0.0.1:0 in every run here).
+func boundPort(t *testing.T, u string) string {
+	t.Helper()
+	host, ok := strings.CutPrefix(u, "http://")
+	if !ok {
+		t.Fatalf("startup URL %q is not an http:// URL", u)
+	}
+	_, port, ok := strings.Cut(host, ":")
+	if !ok {
+		t.Fatalf("startup URL %q carries no port", u)
+	}
+	if i := strings.IndexByte(port, '/'); i >= 0 {
+		port = port[:i]
+	}
+	return port
+}
+
+// webRefused runs a node whose TSUKURU_WEB_DIR must be refused and asserts the whole
+// refusal contract at once: every invalid row is the same contract, so it lives here.
+// The token is a known value, so "the token never reached stderr" is not vacuous.
+func webRefused(t *testing.T, dir string) {
+	t.Helper()
+	const tok = "aB_-aB_-aB_-aB_-aB_-aB_-aB_-aB_-" // exactly 32 chars: valid, so it would be used
+	addr, db := freeAddr(t), filepath.Join(t.TempDir(), "sub", "tsukuru.db")
+	n := start(t, map[string]string{
+		"TSUKURU_WEB_DIR": dir, "TSUKURU_ADDR": addr, "TSUKURU_DB_PATH": db, "TSUKURU_TOKEN": tok,
+	})
+	if code := n.exit(); code != 2 {
+		t.Fatalf("exit %d for TSUKURU_WEB_DIR=%q, want 2; stderr:\n%s", code, dir, n.out)
+	}
+	out := n.out.String()
+	if !strings.Contains(out, "TSUKURU_WEB_DIR") {
+		t.Errorf("the refusal does not name TSUKURU_WEB_DIR:\n%s", out)
+	}
+	if strings.Contains(out, tok) || strings.Contains(out, "#token=") {
+		t.Errorf("the token reached stderr on the refusal path:\n%s", out)
+	}
+	if !refused(addr) {
+		t.Errorf("something listens on %s after the refusal, so a listener was started", addr)
+	}
+	if _, err := os.Stat(filepath.Dir(db)); err == nil {
+		t.Errorf("the DB dir was created before TSUKURU_WEB_DIR was refused")
+	}
+	if _, err := os.Stat(db); err == nil {
+		t.Errorf("the DB file %s was created before TSUKURU_WEB_DIR was refused", db)
+	}
+}
+
+func TestRunWebDirMissingExit2(t *testing.T) {
+	webRefused(t, filepath.Join(t.TempDir(), "no-such-dist"))
+}
+
+func TestRunWebDirIsFileExit2(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "dist.txt")
+	if err := os.WriteFile(f, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	webRefused(t, f)
+}
+
+func TestRunWebDirNoIndexExit2(t *testing.T) {
+	t.Run("no index.html", func(t *testing.T) { webRefused(t, t.TempDir()) })
+	t.Run("index.html is a directory", func(t *testing.T) { // Stat succeeds; only IsRegular refuses it
+		d := t.TempDir()
+		if err := os.Mkdir(filepath.Join(d, "index.html"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		webRefused(t, d)
+	})
+}
+
+// TestRunWebDirEmptyIsUnset: an empty value is not a path, it is the absence of one.
+// The chain must be byte for byte the slice 3a one, down to the envelope.
+func TestRunWebDirEmptyIsUnset(t *testing.T) {
+	n := start(t, map[string]string{"TSUKURU_WEB_DIR": ""})
+	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	code, body := call(t, "GET", base+"/", tok, "")
+	if code != 404 || strings.TrimSpace(body) != `{"error":{"code":"not_found","message":"no such route"}}` {
+		t.Errorf("GET / with an empty TSUKURU_WEB_DIR: %d %q, want the slice 3a 404 envelope", code, body)
+	}
+	if strings.Contains(n.out.String(), "web: serving") {
+		t.Errorf("a serving line was printed for an unset web dir:\n%s", n.out)
+	}
+}
+
+// TestRunWebDirRelative: the printed path must be genuinely absolute, so a reader of
+// stderr is never left guessing what the served tree is.
+func TestRunWebDirRelative(t *testing.T) {
+	const tok = "cD_9cD_9cD_9cD_9cD_9cD_9cD_9cD_9"
+	dir := webFixture(t)
+	t.Chdir(dir)
+	n := start(t, map[string]string{"TSUKURU_WEB_DIR": ".", "TSUKURU_TOKEN": tok})
+
+	if code, body := call(t, "GET", n.url(), "", ""); code != 200 {
+		t.Fatalf("GET / for a relative web dir: %d %q, want 200", code, body)
+	}
+	m := webServingRe.FindStringSubmatch(n.out.String())
+	if m == nil {
+		t.Fatalf("no %q line; stderr:\n%s", "web: serving", n.out)
+	}
+	if !filepath.IsAbs(m[1]) {
+		t.Errorf("the served path %q is not absolute", m[1])
+	}
+	if _, err := os.Stat(filepath.Join(m[1], "index.html")); err != nil {
+		t.Errorf("the served path %q is not the fixture: %v", m[1], err)
+	}
+	if strings.Contains(n.out.String(), tok) {
+		t.Errorf("the token reached stderr:\n%s", n.out)
+	}
+}
+
+// TestRunServesWeb: the whole wiring through the real listener — a public client whose
+// CSP names the port actually bound, and an API that still needs the token.
+func TestRunServesWeb(t *testing.T) {
+	dir := webFixture(t)
+	n := start(t, map[string]string{"TSUKURU_WEB_DIR": dir})
+	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	p := boundPort(t, base)
+
+	t.Run("the client is public without a token", func(t *testing.T) {
+		// This is also what pins Config.Port to the BOUND port: hostOK checks the Host
+		// against that same number, so a configured port 403s every request before the
+		// static handler is ever reached.
+		code, _, body := callRes(t, "GET", base+"/", "", "")
+		if code != 200 || !strings.Contains(body, "id=root") {
+			t.Fatalf("GET / without a token: %d %q, want 200 with the index", code, body)
+		}
+	})
+	t.Run("the CSP names the bound port", func(t *testing.T) {
+		// P is parsed from the printed URL, never assumed. This pins the CSP's input, not
+		// the wiring above (a wrong Port never gets this far, it 403s).
+		_, h, _ := callRes(t, "GET", base+"/", "", "")
+		want := "default-src 'self'; connect-src 'self' ws://127.0.0.1:" + p + " ws://localhost:" + p + " ws://[::1]:" + p +
+			"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+		if got := h.Get("Content-Security-Policy"); got != want {
+			t.Errorf("bound port %s:\n got %q\nwant %q", p, got, want)
+		}
+	})
+	t.Run("a nested asset is served", func(t *testing.T) {
+		code, h, _ := callRes(t, "GET", base+"/assets/app.js", "", "")
+		if code != 200 || h.Get("Content-Type") != "text/javascript; charset=utf-8" {
+			t.Errorf("GET /assets/app.js: %d %q, want 200 text/javascript", code, h.Get("Content-Type"))
+		}
+	})
+	t.Run("the API still needs the token", func(t *testing.T) {
+		if code, _ := call(t, "GET", base+"/api/v1/sessions", "", ""); code != 401 {
+			t.Errorf("without a token: %d, want 401", code)
+		}
+		if code, body := call(t, "GET", base+"/api/v1/sessions", tok, ""); code != 200 {
+			t.Errorf("with the token: %d %q, want 200", code, body)
+		}
+	})
+
+	n.cancel()
+	if code := n.exit(); code != 0 {
+		t.Errorf("exit %d after cancel, want 0; stderr:\n%s", code, n.out)
+	}
+	if !refused(strings.TrimPrefix(base, "http://")) {
+		t.Error("still listening after exit")
+	}
+}
+
+// TestRunSeedsDemoSession: the fake starts with one session so the client has something
+// to open. It is seeded once, at provider construction: an Ask for the very same id must
+// not grow the list, or every request would carry a new duplicate.
+func TestRunSeedsDemoSession(t *testing.T) {
+	want := provider.Session{ID: "ses_demo", ProjectID: "fake", Directory: ".", Title: "demo"}
+	n := start(t, nil)
+	base, tok, _ := strings.Cut(n.url(), "/#token=")
+
+	if got := sessions(t, base, tok); len(got) != 1 || got[0] != want {
+		t.Fatalf("GET /sessions = %+v, want exactly [%+v]", got, want)
+	}
+	if code, _ := call(t, "POST", base+"/api/v1/sessions/ses_demo/prompt", tok, `{"text":"hi"}`); code != 202 {
+		t.Fatalf("prompt on the demo session: %d, want 202", code)
+	}
+	eventually(t, func() bool { return len(approvals(t, base, tok)) == 1 }) // the Ask really ran
+	if got := sessions(t, base, tok); len(got) != 1 || got[0] != want {
+		t.Errorf("after an Ask on ses_demo: %+v, want still exactly [%+v]", got, want)
+	}
+}
+
+// sessions decodes GET /sessions, so a test reads exactly what the client sees.
+func sessions(t *testing.T, base, token string) []provider.Session {
+	t.Helper()
+	_, body := call(t, "GET", base+"/api/v1/sessions", token, "")
+	var r struct {
+		Sessions []provider.Session `json:"sessions"`
+	}
+	if err := json.Unmarshal([]byte(body), &r); err != nil {
+		t.Fatalf("decoding %q: %v", body, err)
+	}
+	return r.Sessions
 }
 
 func TestLoopbackAddr(t *testing.T) {
@@ -509,7 +737,12 @@ func TestCIWorkflowPresent(t *testing.T) {
 	}
 	type step struct {
 		Uses string `yaml:"uses"`
-		Run  string `yaml:"run"`
+		With struct {
+			NodeVersion  string `yaml:"node-version"`
+			Cache        string `yaml:"cache"`
+			CacheDepPath string `yaml:"cache-dependency-path"`
+		} `yaml:"with"`
+		Run string `yaml:"run"`
 	}
 	var wf struct {
 		Jobs map[string]struct {
@@ -517,47 +750,73 @@ func TestCIWorkflowPresent(t *testing.T) {
 			Defaults struct {
 				Run struct {
 					Dir string `yaml:"working-directory"`
-				}
-			}
+				} `yaml:"run"`
+			} `yaml:"defaults"`
 			Steps []step `yaml:"steps"`
-		}
+		} `yaml:"jobs"`
 	}
 	if err := yaml.Unmarshal(b, &wf); err != nil {
 		t.Fatal(err)
 	}
-	if len(wf.Jobs) != 2 {
-		t.Fatalf("%d jobs, want exactly go-ubuntu and go-windows (no web job)", len(wf.Jobs))
-	}
-	for name, want := range map[string]struct {
-		runsOn string
-		race   bool
-		runs   []string
+	want := map[string]struct {
+		runsOn, dir string
+		uses        []string // the only actions a job may use, in order
+		runs        []string // a substring of the run steps; order-free
+		ordered     []string // nil: unconstrained. Set: exactly these run steps, in this order
+		race        bool
 	}{
-		"go-ubuntu":  {"ubuntu-latest", true, []string{"go vet", "gofmt -l", "go mod tidy -diff", "go test"}}, // -race needs cgo: Linux only
-		"go-windows": {"windows-latest", false, []string{"go vet", "go test"}},
-	} {
+		"go-ubuntu":  {"ubuntu-latest", "node", []string{"actions/checkout", "actions/setup-go"}, []string{"go vet", "gofmt -l", "go mod tidy -diff", "go test"}, nil, true}, // -race needs cgo: Linux only
+		"go-windows": {"windows-latest", "node", []string{"actions/checkout", "actions/setup-go"}, []string{"go vet", "go test"}, nil, false},
+		"web": {"ubuntu-latest", "web", []string{"actions/checkout", "actions/setup-node"}, nil, []string{
+			"npm ci",
+			"npm run gen:types && git diff --exit-code -- src/api/schema.d.ts", // the drift gate: the generated types are committed
+			"npm run typecheck",
+			"npm test",
+			"npm run build",
+			"npm run test:dist",
+		}, false},
+	}
+	if len(wf.Jobs) != len(want) {
+		t.Fatalf("%d jobs, want exactly go-ubuntu, go-windows and web", len(wf.Jobs))
+	}
+	for name, w := range want {
 		job, ok := wf.Jobs[name]
 		if !ok {
 			t.Errorf("job %s missing", name)
 			continue
 		}
-		if job.RunsOn != want.runsOn || job.Defaults.Run.Dir != "node" {
-			t.Errorf("%s: runs-on %q in %q, want %q in node", name, job.RunsOn, job.Defaults.Run.Dir, want.runsOn)
+		if job.RunsOn != w.runsOn || job.Defaults.Run.Dir != w.dir {
+			t.Errorf("%s: runs-on %q in %q, want %q in %s", name, job.RunsOn, job.Defaults.Run.Dir, w.runsOn, w.dir)
 		}
+		var uses, ran []string
 		var runs string
 		for _, s := range job.Steps {
-			runs += s.Run + "\n"
-			if s.Uses != "" && !strings.HasPrefix(s.Uses, "actions/checkout@") && !strings.HasPrefix(s.Uses, "actions/setup-go@") {
-				t.Errorf("%s: unexpected action %q", name, s.Uses)
+			if action, _, ok := strings.Cut(s.Uses, "@"); ok {
+				uses = append(uses, action) // the table is the allowlist: no other action may appear
+				if action == "actions/setup-node" {
+					if s.With.NodeVersion != "24" || s.With.Cache != "npm" || s.With.CacheDepPath != "web/package-lock.json" {
+						t.Errorf("%s: setup-node node-version %q cache %q cache-dependency-path %q, want 24, npm and web/package-lock.json",
+							name, s.With.NodeVersion, s.With.Cache, s.With.CacheDepPath)
+					}
+				}
+			} else {
+				ran = append(ran, strings.TrimSpace(s.Run))
 			}
+			runs += s.Run + "\n"
 		}
-		for _, sub := range want.runs {
+		if !slices.Equal(uses, w.uses) {
+			t.Errorf("%s: uses %v, want %v", name, uses, w.uses)
+		}
+		for _, sub := range w.runs {
 			if !strings.Contains(runs, sub) {
 				t.Errorf("%s: no step runs %q", name, sub)
 			}
 		}
-		if got := strings.Contains(runs, "-race"); got != want.race {
-			t.Errorf("%s: -race present = %v, want %v", name, got, want.race)
+		if w.ordered != nil && !slices.Equal(ran, w.ordered) {
+			t.Errorf("%s: run steps %v, want %v in that order", name, ran, w.ordered)
+		}
+		if got := strings.Contains(runs, "-race"); got != w.race {
+			t.Errorf("%s: -race present = %v, want %v", name, got, w.race)
 		}
 		for _, bad := range []string{"git push", "gh ", "curl ", "docker "} { // a file only: nothing talks to a remote
 			if strings.Contains(runs, bad) {

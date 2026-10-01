@@ -1,5 +1,5 @@
 // Package api is the loopback REST/WS surface of the Node. Every request passes
-// logReq -> hostOK -> originOK -> auth before it reaches a handler.
+// logReq -> hostOK -> originOK -> web -> auth before it reaches a handler.
 package api
 
 import (
@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -21,10 +22,14 @@ import (
 
 // Config holds the server settings. Token is masked in every formatted rendering.
 type Config struct {
-	Port         int      // the port the listener actually bound; Host and Origin are checked against it
+	Port         int      // the port the listener actually bound; Host, Origin and the CSP are checked against it
 	Token        string   // bearer token; an empty token rejects every request
 	ExtraOrigins []string // TSUKURU_ALLOWED_ORIGINS, matched exactly
 	Log          *slog.Logger
+
+	// Web is the built client, an os.Root.FS. A nil Web serves no static files: every
+	// request then goes straight to auth.
+	Web fs.FS
 
 	MaxConns     int           // concurrent WS connections; 0 means 16
 	WriteTimeout time.Duration // per WS message; 0 means 10s
@@ -45,11 +50,14 @@ type Server struct {
 	wg sync.WaitGroup // hijacked WS handlers, which http.Server.Shutdown does not track
 }
 
+// newServer builds the chain. The order is the security property: web sits after
+// hostOK and originOK, so a rebinding Host or a foreign Origin on a static request is
+// still a 403, and before auth, so the client is public while the API is not.
 func newServer(c Config, mux http.Handler) *Server {
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Server{h: logReq(c.Log, hostOK(c.Port, originOK(c, auth(c.Token, canonical(mux)))))}
+	return &Server{h: logReq(c.Log, hostOK(c.Port, originOK(c, web(c, auth(c.Token, canonical(mux))))))}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.h.ServeHTTP(w, r) }

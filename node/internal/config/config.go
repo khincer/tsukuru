@@ -46,6 +46,10 @@ func AllowedOrigins() (out []string) {
 	return out
 }
 
+// WebDir returns TSUKURU_WEB_DIR, verbatim and untrimmed; empty means unset and the
+// Node serves no static files.
+func WebDir() string { return os.Getenv("TSUKURU_WEB_DIR") }
+
 // OpenCodeURL returns TSUKURU_OPENCODE_URL, defaulting to http://127.0.0.1:4096.
 func OpenCodeURL() string { return env("TSUKURU_OPENCODE_URL", "http://127.0.0.1:4096") }
 

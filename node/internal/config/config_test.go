@@ -70,6 +70,23 @@ func TestNodeEnv(t *testing.T) {
 	})
 }
 
+func TestWebDir(t *testing.T) {
+	t.Run("unset is empty", func(t *testing.T) {
+		t.Setenv("TSUKURU_WEB_DIR", "")
+		if got := WebDir(); got != "" {
+			t.Fatalf("web dir %q, want empty (unset)", got)
+		}
+	})
+	t.Run("set verbatim", func(t *testing.T) {
+		for _, want := range []string{`C:\srv\dist`, "../web/dist", "dist", `/tmp/x/`, "sp ace/di r"} {
+			t.Setenv("TSUKURU_WEB_DIR", want)
+			if got := WebDir(); got != want {
+				t.Fatalf("web dir %q, want %q (verbatim, untrimmed)", got, want)
+			}
+		}
+	})
+}
+
 func TestDBPath(t *testing.T) {
 	t.Run("override", func(t *testing.T) {
 		t.Setenv("TSUKURU_DB_PATH", "/x/y.db")

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -38,9 +39,55 @@ var shutdownTimeout = 35 * time.Second
 // test can substitute one that observes the startup order.
 var newProvider = func() (provider.Provider, error) {
 	if config.Provider() == "fake" {
-		return fake.New(), nil
+		f := fake.New()
+		// One session, so a fresh client opens onto something instead of an empty list.
+		// Seeded once, here: an Ask for the same id is deduped by the fake, not appended.
+		f.AddSession(provider.Session{ID: "ses_demo", ProjectID: "fake", Directory: ".", Title: "demo"})
+		return f, nil
 	}
 	return opencode.New(opencode.NewConfig(config.OpenCodeURL(), config.OpenCodePassword()))
+}
+
+// openWeb validates TSUKURU_WEB_DIR and opens it as an os.Root, so the static handler can
+// never name a file outside the tree. It is called before the store is opened, so a value
+// that cannot be served leaves no DB file and no listener behind. An empty value is the
+// absence of one and yields a nil root: the API serves no static files at all.
+func openWeb(dir string) (*os.Root, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	bad := func(err error) error { return fmt.Errorf("TSUKURU_WEB_DIR %q: %w", dir, err) }
+	abs, err := filepath.Abs(dir) // the refusal and the log must both name one real tree
+	if err != nil {
+		return nil, bad(err)
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return nil, bad(err)
+	}
+	if !st.IsDir() {
+		return nil, fmt.Errorf("TSUKURU_WEB_DIR %q is not a directory", dir)
+	}
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return nil, bad(err)
+	}
+	// A regular index.html is the whole contract: without one there is no client to serve,
+	// and a directory by that name would reach the handler as an empty 200.
+	fi, err := root.Stat("index.html")
+	if err != nil || !fi.Mode().IsRegular() {
+		root.Close()
+		return nil, fmt.Errorf("TSUKURU_WEB_DIR %q has no index.html", dir)
+	}
+	return root, nil
+}
+
+// webFS is the built client, or nil when TSUKURU_WEB_DIR is unset.
+func webFS(r *os.Root) fs.FS {
+	if r == nil {
+		return nil
+	}
+	return r.FS()
 }
 
 var tokenRe = regexp.MustCompile(`^[A-Za-z0-9_-]{32,}$`)
@@ -101,6 +148,15 @@ func run(ctx context.Context, stderr io.Writer) int {
 	if err != nil {
 		return refuse(err)
 	}
+	// The web dir is refused here, before the store exists and before anything binds.
+	web, err := openWeb(config.WebDir())
+	if err != nil {
+		return refuse(err)
+	}
+	if web != nil {
+		defer web.Close()
+		fmt.Fprintln(stderr, "tsukuru: web: serving", web.Name())
+	}
 	p, err := newProvider()
 	if err != nil {
 		return refuse(err)
@@ -137,7 +193,7 @@ func run(ctx context.Context, stderr io.Writer) int {
 	svc := commands.New(st, p, time.Now)
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
-	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: config.AllowedOrigins(), Log: log}, svc, st, p)
+	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: config.AllowedOrigins(), Web: webFS(web), Log: log}, svc, st, p)
 	srv := &http.Server{
 		Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, // no Read/WriteTimeout: WS is hijacked
 		BaseContext: func(net.Listener) context.Context { return root },

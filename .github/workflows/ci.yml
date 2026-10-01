@@ -20,3 +20,16 @@ jobs:
         with: {go-version-file: node/go.mod, cache-dependency-path: node/go.sum}
       - run: go vet ./...
       - run: go test ./...
+  web:
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: web}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with: {node-version: 24, cache: npm, cache-dependency-path: web/package-lock.json} # working-directory does not apply to `with`
+      - run: npm ci
+      - run: npm run gen:types && git diff --exit-code -- src/api/schema.d.ts # the generated types are committed: no drift
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:dist
