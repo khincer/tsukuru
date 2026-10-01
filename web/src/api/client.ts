@@ -1,0 +1,82 @@
+import { clearToken, getToken } from '../token/token'
+import type { components } from './schema'
+
+type Schemas = components['schemas']
+export type SessionsResponse = Schemas['SessionsResponse']
+export type ApprovalsResponse = Schemas['ApprovalsResponse']
+export type ReplyResponse = Schemas['ReplyResponse']
+export type Reply = Schemas['Reply']
+
+// status 0 / code 'network' when fetch rejects; a body that is not the error envelope is `http_<status>`.
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+const enc = encodeURIComponent
+
+// Never put the token anywhere but the Authorization header: not the URL, not an error message.
+async function request(path: string, o: { method?: string; body?: unknown; token?: string } = {}): Promise<Response> {
+  const token = o.token ?? getToken()
+  const headers: Record<string, string> = {}
+  if (token) headers.Authorization = `Bearer ${token}`
+  if (o.body !== undefined) headers['Content-Type'] = 'application/json'
+  let res: Response
+  try {
+    res = await fetch(`/api/v1${path}`, {
+      method: o.method ?? 'GET',
+      headers,
+      body: o.body === undefined ? undefined : JSON.stringify(o.body),
+    })
+  } catch {
+    throw new ApiError(0, 'network', 'cannot reach the Node') // the raw failure text is dropped on purpose
+  }
+  if (res.ok) return res
+  // only the stored token is cleared: sessions(t) verifies a pasted token that was never stored
+  if (res.status === 401 && o.token === undefined) clearToken()
+  throw await toError(res)
+}
+
+async function toError(res: Response): Promise<ApiError> {
+  try {
+    const { error } = (await res.json()) as Partial<Schemas['Error']>
+    if (typeof error?.code === 'string' && typeof error.message === 'string') {
+      return new ApiError(res.status, error.code, error.message)
+    }
+  } catch {
+    // not JSON (a proxy or HTML page): fall through to the generic error
+  }
+  return new ApiError(res.status, `http_${res.status}`, `request failed with status ${res.status}`)
+}
+
+async function read<T>(res: Response): Promise<T> {
+  try {
+    return (await res.json()) as T
+  } catch {
+    throw new ApiError(res.status, 'bad_body', 'unexpected response body')
+  }
+}
+
+export const api = {
+  sessions: async (token?: string) => read<SessionsResponse>(await request('/sessions', { token })),
+  approvals: async () => read<ApprovalsResponse>(await request('/approvals?state=pending')),
+  reply: async (pid: string, reply: Reply) =>
+    read<ReplyResponse>(await request(`/approvals/${enc(pid)}/reply`, { method: 'POST', body: { reply } })),
+  // 202 and 204 carry no body: it is not read
+  prompt: async (sid: string, text: string) => {
+    await request(`/sessions/${enc(sid)}/prompt`, { method: 'POST', body: { text } })
+  },
+  // the Node decodes a JSON body on abort as well, so send `{}`
+  abort: async (sid: string) => {
+    await request(`/sessions/${enc(sid)}/abort`, { method: 'POST', body: {} })
+  },
+  // the head of the log as_of_seq, used to detect a reset
+  probe: async (from: number) =>
+    (await read<Schemas['EventsResponse']>(await request(`/events?from_seq=${from}&limit=1`))).as_of_seq,
+}

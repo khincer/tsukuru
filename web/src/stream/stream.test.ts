@@ -1,0 +1,325 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { api, ApiError } from '../api/client'
+import type { components } from '../api/schema'
+import { json, stubFetch } from '../test/fetch'
+import { lastSocket, stubTimer, stubWebSocket } from '../test/mockws'
+import { getToken, setToken } from '../token/token'
+import { backoff, openStream, wsUrl, type StreamOptions, type StreamStatus } from './stream'
+
+type Event = components['schemas']['Event']
+type H = ReturnType<typeof harness>
+
+const T = 'tok-SECRET_123'
+const frame = (seq: number) => JSON.stringify({ seq, ts: 't', type: 'node.prompt', payload: {} })
+const allSeqs = (n: number) => Array.from({ length: n }, (_, i) => i + 1)
+
+// Everything the stream is handed is injected: the socket, the timer and the jitter. No wall clock.
+function harness(o: Partial<StreamOptions> = {}) {
+  const sockets = stubWebSocket()
+  const timer = stubTimer()
+  const events: Event[] = []
+  const statuses: StreamStatus[] = []
+  const calls = { onReset: 0, onUnauthorized: 0 }
+  const stream = openStream({
+    token: T,
+    from: 0,
+    rnd: () => 1,
+    timer,
+    onEvent: (e) => events.push(e),
+    onStatus: (s) => statuses.push(s),
+    onReset: () => calls.onReset++,
+    onUnauthorized: () => calls.onUnauthorized++,
+    ...o,
+  })
+  return {
+    sockets,
+    timer,
+    events,
+    statuses,
+    calls,
+    stream,
+    ws: () => lastSocket(sockets),
+    url: (i: number) => sockets[i]?.url ?? '',
+    seqs: () => events.map((e) => e.seq),
+  }
+}
+
+// Drops the current socket and runs the reconnect delay that follows it.
+const drop = (h: H) => {
+  h.ws().remoteClose(1006)
+  h.timer.fire(h.timer.delays.length - 1)
+}
+
+// The failure that trips the probe: a backoff delay is not scheduled for it.
+const fail = (h: H) => h.ws().remoteClose(1006)
+
+// A probe the test settles by hand, so the async branch needs no polling.
+function deferredProbe() {
+  const calls: number[] = []
+  let ok!: (v: number) => void
+  let bad!: (e: unknown) => void
+  const promise = new Promise<number>((res, rej) => {
+    ok = res
+    bad = rej
+  })
+  return { calls, ok, bad, probe: (from: number) => (calls.push(from), promise) }
+}
+
+// One turn of the macrotask queue drains the probe continuation.
+const settled = () => new Promise((r) => setTimeout(r, 0))
+
+beforeEach(() => sessionStorage.clear())
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('handshake', () => {
+  it('offers tsukuru.v1 and bearer.<token> as subprotocols, with the token in neither the URL nor a header', () => {
+    const h = harness({ from: 7 })
+
+    expect(h.url(0)).toBe(`ws://${location.host}/api/v1/ws?from_seq=7`)
+    expect(h.ws().protocols).toEqual(['tsukuru.v1', `bearer.${T}`])
+    expect(h.url(0)).not.toContain('token=')
+    expect(h.url(0)).not.toContain(T)
+  })
+
+  it('wsUrl follows the page scheme, so an https page is wss and http is ws', () => {
+    expect(wsUrl({ protocol: 'https:', host: 'h:1' })).toBe('wss://h:1')
+    expect(wsUrl({ protocol: 'http:', host: 'h:1' })).toBe('ws://h:1')
+    expect(wsUrl()).toBe(`ws://${location.host}`)
+  })
+
+  it('connects from seq 0 on the first try, with no snapshot to start from', () => {
+    const h = harness({ from: 0 })
+
+    expect(h.url(0)).toBe(`ws://${location.host}/api/v1/ws?from_seq=0`)
+  })
+})
+
+describe('frames', () => {
+  it('drops duplicates and older events on resume, so 1..5 then 4..7 is 1..7 exactly once', () => {
+    const h = harness()
+    h.ws().open()
+    for (const seq of [1, 2, 3, 4, 5]) h.ws().message(frame(seq))
+    drop(h)
+    h.ws().open()
+    for (const seq of [4, 5, 6, 7]) h.ws().message(frame(seq))
+
+    expect(h.seqs()).toEqual([1, 2, 3, 4, 5, 6, 7])
+    expect(h.url(1)).toBe(`ws://${location.host}/api/v1/ws?from_seq=5`)
+  })
+
+  it('drops a malformed frame and keeps the socket open for the next valid one', () => {
+    const h = harness()
+    h.ws().open()
+    for (const bad of [
+      'not json',
+      '{"type":"node.prompt"}',
+      '{"seq":"3","type":"node.prompt"}',
+      '{"seq":4}',
+      '[1,2]',
+      '7',
+      'null',
+    ]) {
+      h.ws().message(bad)
+    }
+    h.ws().message(frame(1))
+
+    expect(h.seqs()).toEqual([1])
+    expect(h.ws().closeCodes).toEqual([])
+    expect(h.sockets).toHaveLength(1)
+  })
+})
+
+describe('backoff', () => {
+  it('doubles from the base with full jitter, capped', () => {
+    expect([1, 2, 3, 4].map((n) => backoff(n, { rnd: () => 1 }))).toEqual([1000, 2000, 4000, 8000])
+    expect(backoff(5, { rnd: () => 1 })).toBe(16000)
+    expect(backoff(10, { rnd: () => 1 })).toBe(30000)
+    expect(backoff(10, { rnd: () => 0 })).toBe(0)
+    expect(backoff(3, { rnd: () => 0.5 })).toBe(2000)
+    expect(backoff(3, { base: 100, cap: 250, rnd: () => 1 })).toBe(250)
+  })
+
+  it('schedules the delay the failure count asks for, and a live socket resets it to the base', () => {
+    const h = harness()
+    drop(h)
+    expect(h.timer.delays).toEqual([1000])
+    drop(h)
+    expect(h.timer.delays).toEqual([1000, 2000])
+    h.ws().open()
+    drop(h)
+    expect(h.timer.delays).toEqual([1000, 2000, 1000])
+  })
+})
+
+describe('a slow consumer', () => {
+  it('goes connecting -> live -> reconnecting, resumes at the last seq and stays in order', () => {
+    const h = harness()
+    expect(h.statuses).toEqual(['connecting'])
+    h.ws().open()
+    for (const seq of allSeqs(20)) h.ws().message(frame(seq))
+    h.ws().remoteClose(1006)
+    expect(h.statuses).toEqual(['connecting', 'live', 'reconnecting'])
+
+    drop(h)
+    expect(h.sockets).toHaveLength(2)
+    expect(h.url(1)).toBe(`ws://${location.host}/api/v1/ws?from_seq=20`)
+    h.ws().open()
+    for (const seq of allSeqs(25).slice(20)) h.ws().message(frame(seq))
+
+    expect(h.seqs()).toEqual(allSeqs(25))
+    expect(h.statuses.at(-1)).toBe('live')
+  })
+})
+
+describe('stop', () => {
+  it('cancels the pending reconnect, closes an open socket with 1000 and ignores late callbacks', () => {
+    const h = harness()
+    h.ws().open()
+    h.ws().remoteClose(1006)
+    expect(h.timer.pending()).toBe(1)
+
+    h.stream.stop()
+    expect(h.timer.pending()).toBe(0)
+    h.timer.fire(0)
+    h.ws().message(frame(99))
+    h.ws().remoteClose(1006)
+    expect(h.sockets).toHaveLength(1)
+    expect(h.events).toEqual([])
+    expect(h.statuses).toEqual(['connecting', 'live', 'reconnecting'])
+
+    const open = harness()
+    open.ws().open()
+    open.stream.stop()
+    expect(open.ws().closeCodes).toEqual([1000])
+  })
+})
+
+describe('the handshake probe', () => {
+  it('asks the REST log for its head after three failures that never opened, from the last seq', async () => {
+    const p = deferredProbe()
+    const h = harness({ probe: p.probe })
+    drop(h)
+    drop(h)
+    fail(h)
+
+    expect(p.calls).toEqual([0])
+    expect(h.timer.pending()).toBe(0)
+    p.ok(500)
+    await settled()
+    // the streak is unbroken, so the delay keeps doubling instead of resetting to the base
+    expect(h.statuses.at(-1)).toBe('reconnecting')
+    expect(h.timer.delays).toEqual([1000, 2000, 4000])
+  })
+
+  it('401 is terminal: unauthorized, no new socket, no timer left, token cleared', async () => {
+    setToken(T)
+    const h = harness({ probe: api.probe })
+    stubFetch(json(401, { error: { code: 'unauthorized', message: 'bad token' } }))
+    drop(h)
+    drop(h)
+    fail(h)
+    const built = h.sockets.length
+    await settled()
+
+    expect(h.statuses.at(-1)).toBe('unauthorized')
+    expect(h.calls.onUnauthorized).toBe(1)
+    expect(h.sockets).toHaveLength(built)
+    expect(h.timer.pending()).toBe(0)
+    expect(getToken()).toBeNull()
+  })
+
+  it('403 is terminal too but keeps the token, and does not prompt for a new one', async () => {
+    setToken(T)
+    const h = harness({ probe: api.probe })
+    stubFetch(json(403, { error: { code: 'host_forbidden', message: 'denied' } }))
+    drop(h)
+    drop(h)
+    fail(h)
+    const built = h.sockets.length
+    await settled()
+
+    expect(h.statuses.at(-1)).toBe('denied')
+    expect(h.calls.onUnauthorized).toBe(0)
+    expect(h.sockets).toHaveLength(built)
+    expect(h.timer.pending()).toBe(0)
+    expect(getToken()).toBe(T)
+  })
+
+  it('a rejected probe keeps backing off and probes again at the sixth failure', async () => {
+    const p = deferredProbe()
+    const h = harness({ probe: p.probe })
+    drop(h)
+    drop(h)
+    fail(h)
+    p.bad(new ApiError(0, 'network', 'cannot reach the Node'))
+    await settled()
+    expect(h.statuses.at(-1)).toBe('reconnecting')
+    expect(h.calls.onUnauthorized).toBe(0)
+
+    drop(h)
+    drop(h)
+    fail(h)
+    expect(p.calls).toEqual([0, 0])
+  })
+
+  it('a head behind the last seq means the log was reset: rewind, report and reconnect from 0 now', async () => {
+    const p = deferredProbe()
+    const h = harness({ probe: p.probe })
+    h.ws().open()
+    for (const seq of allSeqs(20)) h.ws().message(frame(seq))
+    h.ws().remoteClose(1006)
+    h.timer.fire(0)
+    h.ws().remoteClose(1006)
+    h.timer.fire(1)
+    fail(h)
+    expect(p.calls).toEqual([20])
+    expect(h.timer.pending()).toBe(0)
+
+    p.ok(3)
+    await settled()
+    expect(h.calls.onReset).toBe(1)
+    expect(h.sockets).toHaveLength(4)
+    expect(h.url(3)).toBe(`ws://${location.host}/api/v1/ws?from_seq=0`)
+    expect(h.timer.pending()).toBe(0)
+
+    h.ws().open()
+    h.ws().message(frame(1))
+    expect(h.seqs()).toEqual(allSeqs(20).concat(1))
+  })
+
+  it('does not read a reset into a log that simply advanced while the probe was in flight', async () => {
+    const p = deferredProbe()
+    const h = harness({ probe: p.probe })
+    h.ws().open()
+    for (const seq of allSeqs(20)) h.ws().message(frame(seq))
+    h.ws().remoteClose(1006)
+    h.timer.fire(0)
+    h.ws().remoteClose(1006)
+    h.timer.fire(1)
+    fail(h)
+    expect(p.calls).toEqual([20])
+
+    h.ws().message(frame(21)) // the live socket delivered before the probe answered
+    p.ok(20) // the head the request actually read, now behind what the client holds
+    await settled()
+
+    expect(h.calls.onReset).toBe(0)
+    expect(h.statuses.at(-1)).toBe('reconnecting')
+    expect(h.timer.pending()).toBe(1)
+  })
+
+  it('never probes while the socket keeps opening, however often it drops', () => {
+    const p = deferredProbe()
+    const h = harness({ probe: p.probe })
+    for (let i = 0; i < 4; i++) {
+      h.ws().open()
+      drop(h)
+    }
+
+    expect(p.calls).toEqual([])
+    expect(h.timer.delays).toEqual([1000, 1000, 1000, 1000])
+  })
+})
