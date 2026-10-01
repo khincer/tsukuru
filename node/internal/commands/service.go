@@ -54,11 +54,23 @@ type Service struct {
 	// so the atomicity tests can fail an ingest or a recovery there. It is nil in
 	// production, so its cost is one nil check per event.
 	injectFault func() error
+
+	// afterRecoveryCommit runs right after one stranded command's transaction commits
+	// and before the next command is recovered, so a test can stop a run at that exact
+	// boundary. It is nil in production, so its cost is one nil check per recovered
+	// command.
+	afterRecoveryCommit func()
 }
 
 func New(s *events.Store, p provider.Provider, clock func() time.Time) *Service {
 	return &Service{store: s, prov: p, clock: clock}
 }
+
+// setAfterRecoveryCommit installs the per-command recovery hook. It is unexported and
+// never called in production. cmd/tsukuru's test drives it with go:linkname, because a
+// _test.go file here is not part of what an importer links against and so cannot carry
+// the hook to that package.
+func setAfterRecoveryCommit(s *Service, f func()) { s.afterRecoveryCommit = f }
 
 // Run ingests events from ch in order. It returns nil when ch closes, ctx.Err()
 // when ctx is done, or the first Ingest error.
@@ -303,7 +315,13 @@ func (s *Service) recover(ctx context.Context, ev events.Event, unresolved []str
 			return err
 		}
 	}
-	return s.store.Commit(tx)
+	if err := s.store.Commit(tx); err != nil {
+		return err
+	}
+	if s.afterRecoveryCommit != nil {
+		s.afterRecoveryCommit() // after the commit, so this command's rows are already durable
+	}
+	return nil
 }
 
 // resolved reports whether the log alone already settles permissionID: a recorded

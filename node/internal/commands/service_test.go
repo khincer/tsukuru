@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1070,6 +1073,98 @@ func TestRecoveryOnlyTouchesDispatchedCommands(t *testing.T) {
 	wantTrail(t, st, stranded, Requested, Accepted, Dispatched, Acknowledged)
 	for id, chain := range settled {
 		wantTrail(t, st, id, chain...)
+	}
+}
+
+// afterRecoveryCommit is the per-command seam cmd/tsukuru stops a run at, so it must run
+// exactly once per recovery that commits — not per step, not per run — and never for a
+// run that recovered nothing. Without "once per command" there is no "between two commits"
+// for a test to stand on.
+func TestAfterRecoveryCommitFiresOncePerCommittedCommand(t *testing.T) {
+	f := fake.New()
+	svc, _ := newService(t, f)
+	for _, pid := range []string{"p1", "p2"} {
+		crashThrough(t, svc, f, pid, Requested, Accepted, Dispatched)
+	}
+	fired := 0
+	svc.afterRecoveryCommit = func() { fired++ }
+
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fired != 2 {
+		t.Fatalf("the hook fired %d times over two stranded commands, want 2", fired)
+	}
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fired != 2 {
+		t.Fatalf("the hook fired %d times on a run that recovered nothing, want 2", fired)
+	}
+}
+
+// pkgOf is the package clause of a Go source file: the first line that is neither blank
+// nor a comment. Anything else is not a package clause and yields "".
+func pkgOf(src string) string {
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		rest, _ := strings.CutPrefix(trimmed, "package ")
+		return strings.TrimSpace(rest)
+	}
+	return ""
+}
+
+// Migration 002 dropped the one-approval-per-permission index because SQLite cannot
+// express "at most one non-terminal command" over immutable append-only rows, and the
+// invariant moved here: Service.Approve refuses a second live approval under Service.mu.
+// A transition row appended anywhere else can break that without touching the schema, so
+// the rule is checked instead of trusted — only package commands may append one.
+//
+// This is a guard against a future regression, NOT a proof that the current code is the
+// only possible writer. It sees a file that names the type and calls the store's append;
+// a writer that assembled the type from pieces, or reached SQLite without Store.Append,
+// would slip past. `_test.go` files are skipped: fixtures legitimately write rows.
+func TestOnlyCommandsAppendsTransitions(t *testing.T) {
+	// Concatenated, as in web/src/noInnerHtml.test.ts, so this file cannot match itself.
+	typ, call := "command."+"transitioned", ".Append("
+	root := filepath.Join("..", "..")
+	allowed, hits := 0, []string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		src := string(b)
+		if !strings.Contains(src, typ) || !strings.Contains(src, call) {
+			return nil
+		}
+		if pkgOf(src) == "commands" {
+			allowed++
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		hits = append(hits, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without a known writer the scan found, this guard could be passing on nothing.
+	if allowed == 0 {
+		t.Fatalf("no transition writer found under %s: the scan root is wrong, so this proves nothing", root)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("only package commands may append a transition row, but these files can (route it through Service, which holds mu):\n  %s",
+			strings.Join(hits, "\n  "))
 	}
 }
 

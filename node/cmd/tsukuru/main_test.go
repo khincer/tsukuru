@@ -17,10 +17,12 @@ import (
 	"sync"
 	"testing"
 	"time"
+	_ "unsafe" // for go:linkname
 
 	"github.com/coder/websocket"
 	"go.yaml.in/yaml/v3"
 
+	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
@@ -63,6 +65,16 @@ type node struct {
 // fresh DB path, no token) with overrides on top, and runs the node.
 func start(t *testing.T, env map[string]string) *node {
 	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	return startOn(t, env, ctx, cancel)
+}
+
+// startOn is start on a context the test made, so a test that has to act from inside
+// run() can reach that run's cancellation. The per-command recovery hook is the one thing
+// that needs it: a signal sent from the test goroutine lands whenever it lands, which is
+// not "between two commits".
+func startOn(t *testing.T, env map[string]string, ctx context.Context, cancel context.CancelFunc) *node {
+	t.Helper()
 	all := map[string]string{
 		"TSUKURU_PROVIDER": "fake", "TSUKURU_ADDR": "127.0.0.1:0", "TSUKURU_TOKEN": "",
 		"TSUKURU_ALLOWED_ORIGINS": "", "TSUKURU_DB_PATH": filepath.Join(t.TempDir(), "sub", "tsukuru.db"),
@@ -72,7 +84,6 @@ func start(t *testing.T, env map[string]string) *node {
 	for k, v := range all {
 		t.Setenv(k, v)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	n := &node{t: t, out: &syncBuf{}, cancel: cancel, done: make(chan struct{})}
 	go func() { n.code = run(ctx, n.out); close(n.done) }()
 	t.Cleanup(func() {
@@ -876,10 +887,10 @@ func TestRunRefusedConfigRunsNoRecovery(t *testing.T) {
 // talking to the provider leaves the log exactly as it was — no command gained a partial
 // chain — and the next boot finishes the remainder, adding each command's three rows once.
 //
-// The interruption lands on the truth query because that is the only seam a test in this
-// package can hold: RunRecovery has no per-command hook outside package commands, and
-// per-command atomicity is already proved there. Every assertion below is a plain
-// comparison of two reads, with no sleep and no retry.
+// The interruption lands on the truth query, which is the gate a provider can hold. The
+// other required boundary — the signal after the first command is recovered and before the
+// second is — is TestRunSigtermBetweenRecoveryCommits below. Every assertion here is a
+// plain comparison of two reads, with no sleep and no retry.
 func TestRunInterruptedRecoveryCompletesNextBoot(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "tsukuru.db")
 	stranded(t, db, "s1", "p1", "cmd-1")
@@ -914,6 +925,67 @@ func TestRunInterruptedRecoveryCompletesNextBoot(t *testing.T) {
 	}
 	want := append(slices.Clone(before),
 		"cmd-1 command.transitioned:ACKNOWLEDGED", "cmd-1 command.transitioned:EXECUTING", "cmd-1 command.transitioned:SUCCEEDED",
+		"cmd-2 command.transitioned:ACKNOWLEDGED", "cmd-2 command.transitioned:EXECUTING", "cmd-2 command.transitioned:SUCCEEDED")
+	if got := eventLines(t, body); !slices.Equal(got, want) {
+		t.Fatalf("the second boot's rows:\n got %v\nwant %v", got, want)
+	}
+}
+
+// setAfterRecoveryCommit reaches the unexported setter for the per-command recovery hook.
+// The hook cannot travel in a commands _test.go file instead: Go never compiles one into
+// the package an importer links against, so a helper declared there is undefined here
+// (verified: "undefined: commands.SetX"). Linkname keeps the seam unexported in
+// commands.Service while still letting this package drive it, and nothing else in the
+// build can reach an unexported field.
+//
+//go:linkname setAfterRecoveryCommit tsukuru/node/internal/commands.setAfterRecoveryCommit
+func setAfterRecoveryCommit(*commands.Service, func())
+
+// TestRunSigtermBetweenRecoveryCommitsCompletesNextBoot: the boundary the spec names — a
+// signal arriving after the first stranded command is recovered and before the second is.
+// Deterministic, not a race: recovery calls the hook after the first command's transaction
+// commits, the hook cancels run()'s own context, and the second command's transaction can
+// then only fail. Nothing is polled, slept or retried, and the order is the log's own:
+// DispatchedCommands returns the commands by seq, so cmd-1 is the one recovered first.
+func TestRunSigtermBetweenRecoveryCommitsCompletesNextBoot(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "tsukuru.db")
+	stranded(t, db, "s1", "p1", "cmd-1")
+	stranded(t, db, "s2", "p2", "cmd-2")
+	before := logLines(t, db)
+
+	// The context the node runs on is the test's, so the hook can signal it from inside
+	// recovery: run() receiving a cancelled context is what a SIGTERM does to it.
+	ctx, cancel := context.WithCancel(context.Background())
+	signal := sync.OnceFunc(cancel) // a signal, not a counter
+	old := newService
+	newService = func(st *events.Store, p provider.Provider) *commands.Service {
+		svc := old(st, p)
+		setAfterRecoveryCommit(svc, signal)
+		return svc
+	}
+	t.Cleanup(func() { newService = old; cancel() })
+
+	n := startOn(t, map[string]string{"TSUKURU_DB_PATH": db}, ctx, cancel)
+	if code := n.exit(); code != 0 {
+		t.Fatalf("exit %d after a signal between two recovery commits, want 0; stderr:\n%s", code, n.out)
+	}
+	// cmd-1 gained its three rows and exactly once; cmd-2 gained nothing at all.
+	after := append(slices.Clone(before),
+		"cmd-1 command.transitioned:ACKNOWLEDGED", "cmd-1 command.transitioned:EXECUTING", "cmd-1 command.transitioned:SUCCEEDED")
+	if got := logLines(t, db); !slices.Equal(got, after) {
+		t.Fatalf("the rows the interrupted run left behind:\n got %v\nwant %v", got, after)
+	}
+
+	// The next start finishes the remainder and does not touch the command that was
+	// already recovered: recovery only scans newest-state-DISPATCHED commands.
+	newService = old
+	n2 := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	base, tok, _ := strings.Cut(n2.url(), "/#token=")
+	code, body := call(t, "GET", base+"/api/v1/events?from_seq=0", tok, "")
+	if code != 200 {
+		t.Fatalf("GET /events after the restart: %d %q", code, body)
+	}
+	want := append(slices.Clone(after),
 		"cmd-2 command.transitioned:ACKNOWLEDGED", "cmd-2 command.transitioned:EXECUTING", "cmd-2 command.transitioned:SUCCEEDED")
 	if got := eventLines(t, body); !slices.Equal(got, want) {
 		t.Fatalf("the second boot's rows:\n got %v\nwant %v", got, want)
