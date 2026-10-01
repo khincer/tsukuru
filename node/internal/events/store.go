@@ -17,6 +17,9 @@ import (
 )
 
 // ErrUnique is returned (wrapped, use errors.Is) when an append violates a UNIQUE index.
+// No index in the current schema can raise it: migration 002 moved the one-approval-per-
+// permission rule out of the database and into Service.Approve. The mapping is kept so a
+// future UNIQUE index still surfaces as one recognisable error.
 var ErrUnique = errors.New("events: unique constraint")
 
 const sqliteConstraintUnique = 2067 // SQLITE_CONSTRAINT_UNIQUE extended result code
@@ -166,6 +169,11 @@ func (s *Store) ReadN(ctx context.Context, fromSeq int64, limit int) ([]Event, e
 	if err != nil {
 		return nil, err
 	}
+	return scanRows(rows)
+}
+
+// scanRows decodes the cols projection and closes rows; never a nil slice.
+func scanRows(rows *sql.Rows) ([]Event, error) {
 	defer rows.Close()
 	out := []Event{}
 	for rows.Next() {
@@ -229,6 +237,39 @@ WHERE type='command.transitioned' AND session_id=?
 AND seq=(SELECT max(seq) FROM events WHERE correlation_id=e.correlation_id)
 AND json_extract(payload,'$.state') NOT IN ('SUCCEEDED','REJECTED','CANCELLED','FAILED')
 ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&id)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	return id, err == nil, err
+}
+
+// DispatchedCommands returns the newest transition of every command whose own
+// newest state is DISPATCHED. Startup recovery reconciles exactly these: a
+// command that already left DISPATCHED is settled and must gain no row. Ordered
+// by seq; never a nil slice. Must be called outside a transaction.
+func (s *Store) DispatchedCommands(ctx context.Context) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+cols+` FROM events e
+WHERE type='command.transitioned' AND json_extract(payload,'$.state')='DISPATCHED'
+AND seq=(SELECT max(seq) FROM events WHERE type='command.transitioned' AND correlation_id=e.correlation_id)
+ORDER BY seq`)
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows)
+}
+
+// FindNonTerminalCommand returns a command carrying permissionID whose own newest
+// state is non-terminal (REQUESTED…DISPATCHED), if there is one. It holds the
+// "at most one live approval per permission" invariant that 002 removed from the
+// database: a FAILED, CANCELLED, REJECTED or SUCCEEDED command does not block a
+// retry, a running one does. Must be called outside a transaction.
+func (s *Store) FindNonTerminalCommand(ctx context.Context, permissionID string) (string, bool, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT correlation_id FROM events e
+WHERE type='command.transitioned' AND json_extract(payload,'$.permission_id')=?
+AND seq=(SELECT max(seq) FROM events WHERE type='command.transitioned' AND correlation_id=e.correlation_id)
+AND json_extract(payload,'$.state') NOT IN ('SUCCEEDED','REJECTED','CANCELLED','FAILED')
+ORDER BY seq DESC LIMIT 1`, permissionID).Scan(&id)
 	if err == sql.ErrNoRows {
 		return "", false, nil
 	}

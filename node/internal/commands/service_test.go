@@ -6,6 +6,8 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -753,5 +755,489 @@ func TestProviderTimeoutStartsAfterLock(t *testing.T) {
 				t.Fatalf("%v: the lock wait was charged to the provider budget", err)
 			}
 		})
+	}
+}
+
+// --- startup recovery + approval exclusivity (batch 2B) ---------------------
+//
+// crashThrough leaves a command for pid at the end of the given chain, exactly as a
+// process that died mid-command would: the fake knows the permission (and reports s1
+// busy), and the log holds the asked row plus one transition per state in the chain.
+func crashThrough(t *testing.T, svc *Service, f *fake.Fake, pid string, chain ...State) string {
+	t.Helper()
+	f.Ask("s1", pid)
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: pid}); err != nil {
+		t.Fatal(err)
+	}
+	id := "cmd-" + pid
+	c := &cmd{payload{CommandID: id, Kind: kind, PermissionID: pid, Reply: provider.Once}, "s1"}
+	for _, to := range chain {
+		if err := svc.step(ctx, nil, c, to, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return id
+}
+
+// idleAt flips the fake's status for sid to idle without ingesting the event, the way a
+// finished run looks at recovery time when the stream never drained.
+func idleAt(f *fake.Fake, sid string) { f.Emit(statusEvent(sid, "idle")) }
+
+// cmdTrail is the state chain a command went through, in order.
+func cmdTrail(t *testing.T, st *events.Store, cmdID string) []string {
+	t.Helper()
+	evs, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range evs {
+		if e.Type == transitioned && e.CorrelationID == cmdID {
+			var p payload
+			if err := json.Unmarshal(e.Payload, &p); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, string(p.State))
+		}
+	}
+	return out
+}
+
+func wantTrail(t *testing.T, st *events.Store, cmdID string, want ...State) {
+	t.Helper()
+	got := cmdTrail(t, st, cmdID)
+	w := make([]string, len(want))
+	for i, s := range want {
+		w[i] = string(s)
+	}
+	if !reflect.DeepEqual(got, w) {
+		t.Fatalf("command %s trail\n got %v\nwant %v", cmdID, got, w)
+	}
+}
+
+func latestPayload(t *testing.T, st *events.Store, cmdID string) payload {
+	t.Helper()
+	last, ok, err := st.Latest(ctx, cmdID)
+	if err != nil || !ok {
+		t.Fatalf("Latest(%s) ok=%v err=%v", cmdID, ok, err)
+	}
+	var p payload
+	if err := json.Unmarshal(last.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// slowTruth answers nothing about the world: both truth queries block until their
+// context ends, like an unreachable provider endpoint.
+type slowTruth struct{ slow }
+
+func (s slowTruth) UnresolvedPermissions(c context.Context) ([]string, error) {
+	return nil, s.wait(c)
+}
+func (s slowTruth) SessionStatusMap(c context.Context) (map[string]string, error) {
+	return nil, s.wait(c)
+}
+
+// A permission the provider still lists as unresolved never got its reply: the command
+// ends FAILED recovery_interrupted, recovery sends no reply, and the permission is
+// approvable again.
+func TestRecoveryUnresolvedFailsAndStaysApprovable(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wantTrail(t, st, id, Requested, Accepted, Dispatched, Failed)
+	if p := latestPayload(t, st, id); p.ErrorCode != "recovery_interrupted" || p.ErrorMessage == "" {
+		t.Fatalf("FAILED payload %+v, want error_code recovery_interrupted and a non-empty error_message", p)
+	}
+	if len(f.Calls) != 0 {
+		t.Fatalf("recovery sent a reply: %+v", f.Calls)
+	}
+	f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, nil }
+	id2, err := svc.Approve(ctx, "p1", provider.Once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTrail(t, st, id2, Requested, Accepted, Dispatched, Acknowledged)
+	if len(f.Calls) != 1 {
+		t.Fatalf("provider calls %+v, want exactly one reply on the retry", f.Calls)
+	}
+}
+
+// The reply landed and the session finished: DISPATCHED→ACKNOWLEDGED→EXECUTING→SUCCEEDED,
+// exactly three rows with nothing between them, and a fault before the last two leaves
+// nothing at all. The fault subtest is what pins "one commit": Changed() cannot report a
+// second commit, because both commits would land before it could be read.
+func TestRecoveryResolvedIdleCompletesInOneCommit(t *testing.T) {
+	t.Run("three contiguous rows", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+		f.ResolveExternally("p1") // the reply landed; the event is never drained
+		idleAt(f, "s1")           // ...and the session finished
+		head, err := st.Head(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		woken := st.Changed()
+		if err := svc.RunRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged, Executing, Succeeded)
+		evs, _ := st.ReadN(ctx, head, 10)
+		if len(evs) != 3 {
+			t.Fatalf("recovery appended %d rows, want exactly 3", len(evs))
+		}
+		for i, e := range evs {
+			if e.Seq != evs[0].Seq+int64(i) {
+				t.Fatalf("row %d has seq %d, want %d: something was written between them", i, e.Seq, evs[0].Seq+int64(i))
+			}
+		}
+		if !isClosed(woken) {
+			t.Fatal("the recovery transaction never woke Changed")
+		}
+	})
+	t.Run("a fault mid-recovery leaves nothing", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+		f.ResolveExternally("p1")
+		idleAt(f, "s1")
+		before := types(t, st)
+		woken := st.Changed()
+		boom := errors.New("fault between the recovery steps")
+		svc.injectFault = func() error { return boom }
+		if err := svc.RunRecovery(ctx); !errors.Is(err, boom) {
+			t.Fatalf("RunRecovery = %v, want the injected fault", err)
+		}
+		if got := types(t, st); !reflect.DeepEqual(got, before) {
+			t.Fatalf("a faulted recovery left rows behind:\n got %v\nwant %v", got, before)
+		}
+		if state, _ := st.LatestState(ctx, id); state != string(Dispatched) {
+			t.Fatalf("newest state is %s, want the untouched DISPATCHED", state)
+		}
+		if isClosed(woken) {
+			t.Fatal("the rolled-back recovery woke a Changed waiter")
+		}
+	})
+}
+
+// The reply landed but the session is still working: recovery bridges DISPATCHED to
+// ACKNOWLEDGED, writes no terminal row, and the live stream finishes the command.
+func TestRecoveryResolvedBusyBridgesToAcknowledged(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched) // f.Ask left s1 busy
+	f.ResolveExternally("p1")
+	head, err := st.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged)
+	if evs, _ := st.ReadN(ctx, head, 10); len(evs) != 1 {
+		t.Fatalf("recovery appended %d rows, want only the ACKNOWLEDGED one", len(evs))
+	}
+	if p := latestPayload(t, st, id); p.State == Succeeded || p.State == Failed {
+		t.Fatalf("recovery wrote the terminal state %s", p.State)
+	}
+	if err := svc.Ingest(ctx, statusEvent("s1", "idle")); err != nil { // the stream catches up
+		t.Fatal(err)
+	}
+	if state, _ := st.LatestState(ctx, id); state != string(Succeeded) {
+		t.Fatalf("after the stream idle the command is %s, want SUCCEEDED", state)
+	}
+	if head, err = st.Head(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if evs, _ := st.ReadN(ctx, head, 10); len(evs) != 0 {
+		t.Fatalf("a later run wrote %d more rows for a settled command", len(evs))
+	}
+}
+
+// Recovery is idempotent: repeated runs over a settled command append nothing, for
+// both outcomes.
+func TestRecoveryIdempotent(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*fake.Fake)
+	}{
+		{"resolved and idle", func(f *fake.Fake) { f.ResolveExternally("p1"); idleAt(f, "s1") }},
+		{"unresolved", func(*fake.Fake) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New()
+			svc, st := newService(t, f)
+			id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+			tc.setup(f)
+			if err := svc.RunRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			settled := latestPayload(t, st, id).State
+			before := types(t, st)
+			for range 3 {
+				if err := svc.RunRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := types(t, st); !reflect.DeepEqual(got, before) {
+				t.Fatalf("re-runs appended %v, want %v", got, before)
+			}
+			if state, _ := st.LatestState(ctx, id); state != string(settled) {
+				t.Fatalf("newest state is %s, want the settled %s", state, settled)
+			}
+		})
+	}
+}
+
+// Only commands whose newest state is DISPATCHED are examined; a command that already
+// left DISPATCHED is settled and must gain nothing.
+func TestRecoveryOnlyTouchesDispatchedCommands(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	settled := map[string][]State{}
+	for _, tc := range []struct {
+		pid   string
+		chain []State
+	}{
+		{"p-req", []State{Requested}},
+		{"p-acc", []State{Requested, Accepted}},
+		{"p-ack", []State{Requested, Accepted, Dispatched, Acknowledged}},
+		{"p-exe", []State{Requested, Accepted, Dispatched, Acknowledged, Executing}},
+		{"p-suc", []State{Requested, Accepted, Dispatched, Acknowledged, Executing, Succeeded}},
+	} {
+		id := crashThrough(t, svc, f, tc.pid, tc.chain...)
+		settled[id] = tc.chain
+	}
+	stranded := crashThrough(t, svc, f, "p-str", Requested, Accepted, Dispatched)
+	f.ResolveExternally("p-str") // resolved, s1 still busy: one row, no terminal state
+	head, err := st.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := st.ReadN(ctx, head, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 || evs[0].CorrelationID != stranded {
+		t.Fatalf("recovery appended %d rows for %+v, want one, for the stranded command", len(evs), evs)
+	}
+	wantTrail(t, st, stranded, Requested, Accepted, Dispatched, Acknowledged)
+	for id, chain := range settled {
+		wantTrail(t, st, id, chain...)
+	}
+}
+
+// A failing truth query leaves every stranded command untouched and hands the error
+// back, so the caller logs it and serves instead of aborting.
+func TestRecoveryTruthQueryErrorLeavesNothing(t *testing.T) {
+	boom := errors.New("truth endpoint 500")
+	for _, tc := range []struct {
+		name    string
+		prepare func(*fake.Fake)
+	}{
+		{"unresolved list fails", func(f *fake.Fake) { f.UnresolvedPermissionsErr = boom }},
+		{"session status fails", func(f *fake.Fake) { f.SessionStatusMapErr = boom }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New()
+			tc.prepare(f)
+			svc, st := newService(t, f)
+			id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+			f.ResolveExternally("p1")
+			idleAt(f, "s1")
+			before := types(t, st)
+			woken := st.Changed()
+			if err := svc.RunRecovery(ctx); !errors.Is(err, boom) {
+				t.Fatalf("RunRecovery = %v, want the truth-query error", err)
+			}
+			if got := types(t, st); !reflect.DeepEqual(got, before) {
+				t.Fatalf("a failed truth query wrote rows:\n got %v\nwant %v", got, before)
+			}
+			if state, _ := st.LatestState(ctx, id); state != string(Dispatched) {
+				t.Fatalf("the command is %s, want the untouched DISPATCHED", state)
+			}
+			if isClosed(woken) {
+				t.Fatal("a failed truth query committed something")
+			}
+		})
+	}
+}
+
+// A truth query that outruns RecoveryTimeout degrades the same way. The two seconds the
+// fake spends are only paid by a build that ignores the timeout.
+func TestRecoveryTruthQueryTimeoutLeavesNothing(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, slowTruth{slow{f, 2 * time.Second}})
+	svc.RecoveryTimeout = 30 * time.Millisecond
+	id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+	before := types(t, st)
+	woken := st.Changed()
+	if err := svc.RunRecovery(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunRecovery = %v, want the recovery deadline", err)
+	}
+	if got := types(t, st); !reflect.DeepEqual(got, before) {
+		t.Fatalf("a timed-out truth query wrote rows:\n got %v\nwant %v", got, before)
+	}
+	if state, _ := st.LatestState(ctx, id); state != string(Dispatched) {
+		t.Fatalf("the command is %s, want the untouched DISPATCHED", state)
+	}
+	if isClosed(woken) {
+		t.Fatal("a timed-out truth query committed something")
+	}
+}
+
+// --- approval exclusivity (the invariant migration 002 removed) --------------
+
+// A second approval of a live permission is REJECTED already_resolved and never reaches
+// the provider: the unique index that used to decide this race is gone.
+func TestApproveRejectsSecondApprovalOfALivePermission(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	first := ackCommand(t, svc, f) // ACKNOWLEDGED: still live
+	second, err := svc.Approve(ctx, "p1", provider.Once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second == first {
+		t.Fatal("the rejected command reused the live command's id")
+	}
+	wantTrail(t, st, second, Requested, Rejected)
+	if p := latestPayload(t, st, second); p.Reason != "already_resolved" {
+		t.Fatalf("reason %q, want already_resolved", p.Reason)
+	}
+	if len(f.Calls) != 1 {
+		t.Fatalf("provider calls %+v, want only the reply the winner made", f.Calls)
+	}
+}
+
+// Two approvals released together must yield exactly one winner and one REJECTED
+// already_resolved, with exactly one reply at the provider. The assertion is
+// order-independent, so it needs no sleeps: mu decides which goroutine wins, not luck.
+func TestConcurrentApprovalsYieldOneWinner(t *testing.T) {
+	const rounds = 8
+	for round := range rounds {
+		f := fake.New()
+		var reached atomic.Int32 // every ReplyPermission entry, refused ones included
+		svc, st := newService(t, probe{Fake: f, onReply: func() { reached.Add(1) }})
+		if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+			t.Fatal(err)
+		}
+		var ready, done sync.WaitGroup
+		ready.Add(2)
+		done.Add(2)
+		start := make(chan struct{})
+		ids, errs := make([]string, 2), make([]error, 2)
+		for i := range ids {
+			go func() {
+				defer done.Done()
+				ready.Done() // not deferred: the barrier must open before Approve
+				<-start
+				ids[i], errs[i] = svc.Approve(ctx, "p1", provider.Once)
+			}()
+		}
+		ready.Wait()
+		close(start) // both goroutines leave for Approve at the same instant
+		done.Wait()
+		if errs[0] != nil || errs[1] != nil {
+			t.Fatalf("round %d: Approve errors %v", round, errs)
+		}
+		if ids[0] == ids[1] {
+			t.Fatalf("round %d: both approvals returned command id %s", round, ids[0])
+		}
+		var winners, losers []string
+		for _, id := range ids {
+			switch g := cmdTrail(t, st, id); {
+			case reflect.DeepEqual(g, []string{"REQUESTED", "ACCEPTED", "DISPATCHED", "ACKNOWLEDGED"}):
+				winners = append(winners, id)
+			case reflect.DeepEqual(g, []string{"REQUESTED", "REJECTED"}):
+				losers = append(losers, id)
+			default:
+				t.Fatalf("round %d: command %s trail %v, want a full approval or a REQUESTED-then-REJECTED one", round, id, g)
+			}
+		}
+		if len(winners) != 1 || len(losers) != 1 {
+			t.Fatalf("round %d: %d winners %v and %d losers %v, want one each", round, len(winners), winners, len(losers), ids)
+		}
+		if p := latestPayload(t, st, losers[0]); p.Reason != "already_resolved" {
+			t.Fatalf("round %d: loser reason %q, want already_resolved", round, p.Reason)
+		}
+		if n := reached.Load(); n != 1 {
+			t.Fatalf("round %d: the provider saw %d replies, want exactly 1", round, n)
+		}
+	}
+}
+
+// A FAILED newest command with no recorded reply leaves the permission approvable: a
+// new command runs past ACCEPTED to the provider, exactly once, and the one after it
+// loses.
+func TestApproveRetriesAfterFailed(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched, Failed)
+	if _, ok, _ := st.FindByPermission(ctx, "provider.permission.replied", "p1"); ok {
+		t.Fatal("the fixture recorded a reply; the scenario is about its absence")
+	}
+	id, err := svc.Approve(ctx, "p1", provider.Once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged)
+	if len(f.Calls) != 1 {
+		t.Fatalf("provider calls %+v, want exactly one reply", f.Calls)
+	}
+	second, err := svc.Approve(ctx, "p1", provider.Once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTrail(t, st, second, Requested, Rejected)
+	if len(f.Calls) != 1 {
+		t.Fatalf("the retry after the winner reached the provider: %+v", f.Calls)
+	}
+}
+
+// A CANCELLED newest command whose provider call never landed does not block a retry.
+func TestApproveRetriesAfterCancelled(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	crashThrough(t, svc, f, "p2", Requested, Accepted, Dispatched, Cancelled)
+	id, err := svc.Approve(ctx, "p2", provider.Reject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged)
+	if len(f.Calls) != 1 {
+		t.Fatalf("provider calls %+v, want exactly one reply", f.Calls)
+	}
+}
+
+// SUCCEEDED is never retryable, even with no recorded reply: a recovery-bridged crash
+// must not leave the permission approvable again.
+func TestApproveNeverRetriesSucceeded(t *testing.T) {
+	f := fake.New()
+	var reached atomic.Int32
+	svc, st := newService(t, probe{Fake: f, onReply: func() { reached.Add(1) }})
+	crashThrough(t, svc, f, "p3", Requested, Accepted, Dispatched, Acknowledged, Executing, Succeeded)
+	id, err := svc.Approve(ctx, "p3", provider.Once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTrail(t, st, id, Requested, Rejected)
+	if p := latestPayload(t, st, id); p.Reason != "already_resolved" {
+		t.Fatalf("reason %q, want already_resolved", p.Reason)
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("the provider saw %d replies, want none", n)
 	}
 }

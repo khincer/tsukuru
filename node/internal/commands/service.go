@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -40,14 +41,18 @@ type Service struct {
 	// expired budget.
 	ProviderTimeout time.Duration
 
+	// RecoveryTimeout bounds the provider truth queries RunRecovery makes; zero means
+	// 10s. They run under mu too, so the budget starts once the lock is held.
+	RecoveryTimeout time.Duration
+
 	mu    sync.Mutex
 	store *events.Store
 	prov  provider.Provider
 	clock func() time.Time
 
-	// injectFault runs inside Ingest between the provider-event append and the
-	// transition appends, so the atomicity tests can fail an ingest there. It is nil
-	// in production, so its cost is one nil check per event.
+	// injectFault runs at the top of advance, before its first transition is appended,
+	// so the atomicity tests can fail an ingest or a recovery there. It is nil in
+	// production, so its cost is one nil check per event.
 	injectFault func() error
 }
 
@@ -157,11 +162,6 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 	if err := s.append(ctx, tx, "provider."+ev.Type, ev.SessionID, "", p); err != nil {
 		return err
 	}
-	if s.injectFault != nil {
-		if err := s.injectFault(); err != nil {
-			return err
-		}
-	}
 	if err := s.advance(ctx, tx, c, ev); err != nil {
 		return err
 	}
@@ -169,8 +169,14 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 }
 
 // advance writes the transitions ev causes for c; it writes nothing when ev moves no
-// command. It runs inside Ingest's transaction, so its rows are never visible alone.
+// command. It runs inside Ingest's or recovery's transaction, so its rows are never
+// visible alone.
 func (s *Service) advance(ctx context.Context, tx *sql.Tx, c *cmd, ev provider.Event) error {
+	if s.injectFault != nil {
+		if err := s.injectFault(); err != nil {
+			return err
+		}
+	}
 	if ev.Type == provider.SessionError {
 		var e struct {
 			Error struct{ Data struct{ Message string } }
@@ -217,6 +223,113 @@ func (s *Service) openCmd(ctx context.Context, session string) (*cmd, bool, erro
 func (s *Service) nodeEvent(ctx context.Context, typ, session string, p map[string]string) error {
 	p["session_id"] = session
 	return s.append(ctx, nil, typ, session, "", p)
+}
+
+// RunRecovery reconciles every command stranded at DISPATCHED against provider truth
+// and must finish before the HTTP server answers, so no client sees an unrecovered log.
+// Truth is the provider's, never elapsed local time: SSE has no replay. A truth query
+// that fails or times out returns its error and writes nothing, so the caller can log
+// it and serve anyway; the next start retries. Every command is committed on its own,
+// so an interrupted run leaves the remainder to the next start.
+//
+// mu is held for the whole run on purpose: an event that lands mid-recovery would
+// otherwise advance a command this loop is deciding on. That blocks the stream for the
+// length of one truth query, bounded by RecoveryTimeout.
+func (s *Service) RunRecovery(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stranded, err := s.store.DispatchedCommands(ctx)
+	if err != nil || len(stranded) == 0 {
+		return err
+	}
+	// Both reads are resolved before any transaction opens: the store holds one
+	// connection, so a Store read inside one would deadlock. The two queries answer for
+	// the whole world at once, which is why they are made once and not per command.
+	tctx, cancel := context.WithTimeout(ctx, cmp.Or(s.RecoveryTimeout, 10*time.Second))
+	defer cancel()
+	unresolved, err := s.prov.UnresolvedPermissions(tctx)
+	if err != nil {
+		return err
+	}
+	status, err := s.prov.SessionStatusMap(tctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, ev := range stranded {
+		if err := s.recover(ctx, ev, unresolved, status); err != nil {
+			errs = append(errs, err) // one bad command must not strand the rest
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// recover commits one stranded command on its own. Everything it needs is in ev (the
+// newest DISPATCHED row, so no Store read is needed and none may be made once its
+// transaction opens) and in the truth already queried under mu.
+func (s *Service) recover(ctx context.Context, ev events.Event, unresolved []string, status map[string]string) error {
+	var p payload
+	if err := json.Unmarshal(ev.Payload, &p); err != nil {
+		return err
+	}
+	c := &cmd{p, ev.SessionID}
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	switch {
+	case slices.Contains(unresolved, p.PermissionID):
+		// The reply never landed. Sending it now would race a human answering the same
+		// question, so record the interruption and leave the permission approvable.
+		if err := s.step(ctx, tx, c, Failed, fail("recovery_interrupted",
+			"the reply never reached the provider; approve again to retry")); err != nil {
+			return err
+		}
+	case status[ev.SessionID] == "busy":
+		// Still working: bridge to ACKNOWLEDGED and write no terminal state, because the
+		// live stream completes the command from the next status event.
+		if err := s.step(ctx, tx, c, Acknowledged, nil); err != nil {
+			return err
+		}
+	default: // idle, or absent from the status map, which counts as idle
+		if err := s.step(ctx, tx, c, Acknowledged, nil); err != nil {
+			return err
+		}
+		// advance steps through EXECUTING because the replied event never arrived here,
+		// and DISPATCHED cannot reach SUCCEEDED directly.
+		if err := s.advance(ctx, tx, c, provider.Event{Type: provider.SessionStatus,
+			SessionID: ev.SessionID, Raw: []byte(`{"status":{"type":"idle"}}`)}); err != nil {
+			return err
+		}
+	}
+	return s.store.Commit(tx)
+}
+
+// resolved reports whether the log alone already settles permissionID: a recorded
+// reply, a live command, or a SUCCEEDED one. FAILED, CANCELLED and REJECTED settle
+// nothing, which is what makes a retry after them possible.
+//
+// It runs before Approve's transaction opens, because the store holds one connection
+// and a read inside an open transaction would deadlock. mu is what makes the
+// check-then-write atomic instead: every writer (Ingest, Approve, Prompt, Abort,
+// RunRecovery) holds it, so nothing can change the log between the two.
+func (s *Service) resolved(ctx context.Context, permissionID string) (bool, error) {
+	if _, ok, err := s.store.FindByPermission(ctx, "provider.permission.replied", permissionID); ok || err != nil {
+		return ok, err
+	}
+	if _, ok, err := s.store.FindNonTerminalCommand(ctx, permissionID); ok || err != nil {
+		return ok, err
+	}
+	latest, ok, err := s.store.FindByPermission(ctx, transitioned, permissionID)
+	if err != nil || !ok {
+		return false, err
+	}
+	var p payload
+	if err := json.Unmarshal(latest.Payload, &p); err != nil {
+		return false, err
+	}
+	return p.State == Succeeded, nil
 }
 
 // callProvider runs f on ctx bounded by ProviderTimeout (mu held).
@@ -276,8 +389,10 @@ func (s *Service) Abort(ctx context.Context, sessionID string) error {
 }
 
 // Approve runs a reply_permission command for permissionID and returns its id.
-// A provider ErrAlreadyResolved ends it REJECTED already_resolved, any other provider
-// failure ends it FAILED; only infrastructure errors are returned.
+// A permission the log already settles, or that a command for it is still holding, is
+// REJECTED already_resolved without reaching the provider. A provider
+// ErrAlreadyResolved ends it REJECTED already_resolved, any other provider failure
+// ends it FAILED; only infrastructure errors are returned.
 func (s *Service) Approve(ctx context.Context, permissionID string, r provider.Reply) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -288,7 +403,9 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 	if !ok {
 		return "", fmt.Errorf("%w: %q", ErrUnknownPermission, permissionID)
 	}
-	_, resolved, err := s.store.FindByPermission(ctx, "provider.permission.replied", permissionID)
+	// The uniqueness check: a second approval of a live permission must lose, and only
+	// mu plus this read make that certain.
+	resolved, err := s.resolved(ctx, permissionID)
 	if err != nil {
 		return "", err
 	}
@@ -304,26 +421,22 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 	if err := s.step(ctx, tx, c, Requested, nil); err != nil {
 		return "", err
 	}
-	to := Accepted
-	if !resolved {
-		err = s.step(ctx, tx, c, Accepted, nil) // unique index decides the race
-		if err != nil && !errors.Is(err, events.ErrUnique) {
-			return "", err
-		}
-		resolved = err != nil
-	}
 	if resolved {
-		to = Rejected
 		if err := s.step(ctx, tx, c, Rejected, func(p *payload) { p.Reason = "already_resolved" }); err != nil {
 			return "", err
 		}
-	} else if err := s.step(ctx, tx, c, Dispatched, nil); err != nil {
-		return "", err
+	} else {
+		if err := s.step(ctx, tx, c, Accepted, nil); err != nil {
+			return "", err
+		}
+		if err := s.step(ctx, tx, c, Dispatched, nil); err != nil {
+			return "", err
+		}
 	}
 	if err := s.store.Commit(tx); err != nil {
 		return "", err
 	}
-	if to == Rejected {
+	if resolved {
 		return c.CommandID, nil
 	}
 	if err := s.callProvider(ctx, func(cc context.Context) error { return s.prov.ReplyPermission(cc, c.session, permissionID, r) }); err != nil {
