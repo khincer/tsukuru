@@ -1,0 +1,631 @@
+import { act, render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, expect, it, vi } from 'vitest'
+import { ApiError } from '../api/client'
+import { json } from '../test/fetch'
+import {
+  approvalsFor,
+  boot,
+  fold,
+  gate,
+  one,
+  openGate,
+  snap,
+  statusEvent,
+  stubQueuedFetch,
+  TOKEN,
+  type Gate,
+} from '../test/harness'
+import { lastSocket, stubWebSocket, type MockWebSocket } from '../test/mockws'
+import { setToken, takeTokenFromUrl } from '../token/token'
+import { parseRoute } from '../route'
+import { App } from './App'
+import { errorText, pillText } from './ui'
+
+const KEY = 'tsukuru.token'
+
+const sessionsRes = (asOf: number, n = 1) =>
+  json(200, {
+    as_of_seq: asOf,
+    sessions: Array.from({ length: n }, (_, i) => ({
+      id: `s${i + 1}`,
+      project_id: 'p1',
+      directory: '.',
+      title: `s${i + 1}`,
+      updated: 0,
+      status: 'idle',
+    })),
+  })
+
+const approvalsRes = (asOf: number, n = 0) =>
+  json(200, {
+    as_of_seq: asOf,
+    approvals: Array.from({ length: n }, (_, i) => ({
+      permission_id: `per_${i}`,
+      session_id: 's1',
+      asked_seq: 1,
+    })),
+  })
+
+const envelope = (status: number, message: string) => json(status, { error: { code: 'x', message } })
+
+const htmlBody = (status: number) =>
+  new Response(`<html><body>${status} served by a proxy</body></html>`, {
+    status,
+    headers: { 'Content-Type': 'text/html' },
+  })
+
+// node.error is in neither needsApprovals nor the unknown-session path, so folding it moves lastSeq
+// and nothing else. Without an envelope session_id it triggers no request at all.
+const inert = (seq: number, sessionId?: string) =>
+  JSON.stringify({
+    seq,
+    ts: '2026-01-01T00:00:00Z',
+    type: 'node.error',
+    ...(sessionId ? { session_id: sessionId } : {}),
+    payload: { op: 'abort', session_id: 's1', message: 'boom' },
+  })
+
+const asked = (seq: number) =>
+  JSON.stringify({
+    seq,
+    ts: '2026-01-01T00:00:00Z',
+    type: 'provider.permission.asked',
+    payload: { permission_id: `per_${seq}`, session_id: 's1' },
+  })
+
+const range = (from: number, to: number, make: (n: number) => string) =>
+  Array.from({ length: to - from + 1 }, (_, i) => make(from + i))
+
+// Three closes that never opened, with the reconnect timer advanced: the streak reaches the REST
+// probe. Needs fake timers, since backoff is otherwise wall-clock.
+async function failThreeTimes(sockets: MockWebSocket[]): Promise<void> {
+  for (let i = 0; i < 3; i++) {
+    await act(async () => {
+      lastSocket(sockets).remoteClose()
+      vi.advanceTimersByTime(30000)
+    })
+  }
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  sessionStorage.clear()
+  history.replaceState(null, '', '/')
+})
+
+it('takes a #token= fragment, calls with a Bearer and leaves the URL clean', async () => {
+  const before = history.length
+  history.replaceState(null, '', `/#token=${TOKEN}`)
+  const calls = stubQueuedFetch(sessionsRes(3), approvalsRes(3))
+  const sockets = stubWebSocket()
+
+  takeTokenFromUrl()
+  render(<App />)
+
+  expect(sessionStorage.getItem(KEY)).toBe(TOKEN)
+  // the snapshot has 1 session; its as_of_seq lands in status, not in lastSeq, so the log is 0
+  await screen.findByText(/sessions 1/)
+  expect(history.length).toBe(before)
+  expect(location.href).not.toContain(TOKEN)
+  expect(location.hash).toBe('')
+  expect(calls[0]?.headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
+  expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', `bearer.${TOKEN}`])
+})
+
+it('renders only the paste form with no token, and calls nothing', () => {
+  const calls = stubQueuedFetch()
+  const sockets = stubWebSocket()
+  render(<App />)
+
+  expect(screen.getByLabelText(/session token/i)).toBeInTheDocument()
+  expect(screen.queryByRole('status')).toBeNull()
+  expect(screen.queryByRole('main')).toBeNull()
+  expect(calls).toHaveLength(0)
+  expect(sockets).toHaveLength(0)
+})
+
+it('trims a pasted token, verifies it once, stores it and loads', async () => {
+  const calls = stubQueuedFetch(
+    sessionsRes(0), // the verifying call
+    sessionsRes(0), // the boot load that follows the store
+    approvalsRes(0),
+  )
+  const sockets = stubWebSocket()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.type(screen.getByLabelText(/session token/i), `  ${TOKEN}  `)
+  await u.click(screen.getByRole('button', { name: /connect/i }))
+
+  await screen.findByRole('status')
+  expect(sessionStorage.getItem(KEY)).toBe(TOKEN)
+  // one verifying /sessions, one boot load, one approvals snapshot - and never a second verify
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/v1/sessions',
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+  ])
+  expect(calls[0]?.headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
+  expect(calls[1]?.headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
+  expect(sockets[0]?.url).toContain('from_seq=0')
+})
+
+it('rejects a wrong token, stores nothing and keeps the form', async () => {
+  const calls = stubQueuedFetch(envelope(401, 'unauthorized'))
+  const sockets = stubWebSocket()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.type(screen.getByLabelText(/session token/i), 'wrong')
+  await u.click(screen.getByRole('button', { name: /connect/i }))
+
+  await screen.findByText(/token rejected/i)
+  expect(sessionStorage.getItem(KEY)).toBeNull()
+  expect(screen.getByLabelText(/session token/i)).toBeInTheDocument()
+  expect(sockets).toHaveLength(0)
+  expect(calls).toHaveLength(1)
+})
+
+it('shows an inline error and calls nothing for an empty submit', async () => {
+  const calls = stubQueuedFetch()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.type(screen.getByLabelText(/session token/i), '   ')
+  await u.click(screen.getByRole('button', { name: /connect/i }))
+
+  await screen.findByText(/cannot be empty/i)
+  expect(calls).toHaveLength(0)
+})
+
+it('clears the token on a 401, closes the stream and explains the restart', async () => {
+  stubQueuedFetch(envelope(401, 'unauthorized'), envelope(401, 'unauthorized'))
+  const sockets = stubWebSocket()
+  setToken(TOKEN)
+  render(<App />)
+
+  await screen.findByLabelText(/session token/i)
+  expect(sessionStorage.getItem(KEY)).toBeNull()
+  expect(lastSocket(sockets).closeCodes).toEqual([1000])
+  expect(screen.getByText(/restarted/i)).toBeInTheDocument()
+})
+
+it('resets the state and re-hydrates from seq 0 after a successful paste', async () => {
+  const calls = stubQueuedFetch(
+    sessionsRes(0), // boot on the stale token
+    approvalsRes(0),
+    envelope(401, 'unauthorized'), // the refetch that rejects it
+    sessionsRes(0), // verify the pasted token
+    sessionsRes(0), // re-hydrate after the store
+    approvalsRes(0),
+  )
+  const sockets = stubWebSocket()
+  const u = userEvent.setup()
+  setToken('stale-token')
+  render(<App />)
+
+  await screen.findByRole('status')
+  await fold(lastSocket(sockets), inert(7))
+  expect(screen.getByText(/log 7/)).toBeInTheDocument()
+
+  await fold(lastSocket(sockets), asked(8))
+  await screen.findByLabelText(/session token/i)
+
+  await u.type(screen.getByLabelText(/session token/i), TOKEN)
+  await u.click(screen.getByRole('button', { name: /connect/i }))
+  await screen.findByRole('status')
+
+  expect(screen.getByText(/log 0/)).toBeInTheDocument()
+  expect(screen.getByText(/events 0/)).toBeInTheDocument()
+  expect(sockets).toHaveLength(2)
+  expect(lastSocket(sockets).url).toContain('from_seq=0')
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+    '/api/v1/approvals?state=pending',
+    '/api/v1/sessions',
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+  ])
+})
+
+it('shows a 403 access-denied message and keeps the token', async () => {
+  stubQueuedFetch(envelope(403, 'origin not allowed'), envelope(403, 'origin not allowed'))
+  setToken(TOKEN)
+  render(<App />)
+
+  await screen.findByText(/access denied/i)
+  expect(sessionStorage.getItem(KEY)).toBe(TOKEN)
+})
+
+it('shows a generic 502 message for an HTML error body and injects nothing', async () => {
+  stubQueuedFetch(htmlBody(502), htmlBody(502))
+  setToken(TOKEN)
+  render(<App />)
+
+  await screen.findByText(/502/)
+  // the HTML body reached no node: no element was built from it and none of its text is on the page
+  expect(document.querySelectorAll('img, script, style, iframe, object')).toHaveLength(0)
+  expect(document.body.textContent).not.toContain('served by a proxy')
+})
+
+it('shows "cannot reach the Node" on a network failure', async () => {
+  stubQueuedFetch(new TypeError('Failed to fetch'), new TypeError('Failed to fetch'))
+  setToken(TOKEN)
+  render(<App />)
+
+  await screen.findByText(/cannot reach the Node/i)
+})
+
+it('offers a Retry on 502 and refetches when it is pressed', async () => {
+  const calls = stubQueuedFetch(htmlBody(502), htmlBody(502), sessionsRes(7), approvalsRes(7))
+  setToken(TOKEN)
+  const u = userEvent.setup()
+  render(<App />)
+
+  const retry = await screen.findByRole('button', { name: /retry/i })
+  expect(calls).toHaveLength(2)
+  await u.click(retry)
+
+  await screen.findByText(/sessions 1/)
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(calls).toHaveLength(4)
+})
+
+it('maps every status to a message and never leaks the token', () => {
+  // a stored token, so "never leaks" is a real claim and not a vacuous one on an empty sessionStorage
+  setToken(TOKEN)
+  expect(errorText(new ApiError(0, 'network', 'cannot reach the Node'))).toMatch(/cannot reach the Node/i)
+  expect(errorText(new ApiError(401, 'unauthorized', 'unauthorized'))).toMatch(/rejected/i)
+  expect(errorText(new ApiError(403, 'origin_forbidden', 'origin not allowed'))).toMatch(/access denied/i)
+  expect(errorText(new ApiError(404, 'not_found', 'session not found'))).toMatch(/not found/i)
+  expect(errorText(new ApiError(400, 'bad_request', 'from_seq must be positive'))).toBe(
+    'from_seq must be positive',
+  )
+  expect(errorText(new ApiError(413, 'payload_too_large', 'body too large'))).toBe('body too large')
+  expect(errorText(new ApiError(415, 'unsupported_media_type', 'expected application/json'))).toBe(
+    'expected application/json',
+  )
+  expect(errorText(new ApiError(502, 'http_502', 'request failed with status 502'))).toMatch(/502/)
+  expect(errorText(new Error('boom'))).not.toContain(TOKEN)
+  expect(pillText('denied')).toMatch(/access denied/i)
+})
+
+it('shows the stream state in the header pill', async () => {
+  stubQueuedFetch(sessionsRes(0), approvalsRes(0))
+  const sockets = stubWebSocket()
+  setToken(TOKEN)
+  render(<App />)
+
+  expect(await screen.findByRole('status')).toHaveTextContent('connecting')
+  await act(async () => {
+    lastSocket(sockets).open()
+  })
+  expect(screen.getByRole('status')).toHaveTextContent('live')
+  await act(async () => {
+    lastSocket(sockets).remoteClose()
+  })
+  expect(screen.getByRole('status')).toHaveTextContent('reconnecting')
+})
+
+it('shows access denied when the handshake probe is refused', async () => {
+  vi.useFakeTimers()
+  const calls = stubQueuedFetch(sessionsRes(0), approvalsRes(0), envelope(403, 'origin forbidden'))
+  const sockets = stubWebSocket()
+  setToken(TOKEN)
+  render(<App />)
+  await act(async () => {})
+
+  await failThreeTimes(sockets)
+  await act(async () => {})
+
+  expect(screen.getByRole('status')).toHaveTextContent(/access denied/i)
+  expect(calls[2]?.url).toBe('/api/v1/events?from_seq=0&limit=1')
+})
+
+it('never puts the token anywhere but the Authorization header and the subprotocol', async () => {
+  const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) =>
+    vi.spyOn(console, level).mockImplementation(() => {}),
+  )
+  const calls = stubQueuedFetch(
+    sessionsRes(0),
+    approvalsRes(0),
+    envelope(500, 'boom'),
+    envelope(401, 'unauthorized'),
+  )
+  const sockets = stubWebSocket()
+  setToken(TOKEN)
+  render(<App />)
+
+  await screen.findByRole('status')
+  await fold(lastSocket(sockets), asked(1))
+  await screen.findByText(/boom/)
+  await fold(lastSocket(sockets), asked(2))
+  await screen.findByLabelText(/session token/i)
+
+  // non-vacuous: the run really did reach REST, the socket and both error paths
+  expect(calls).toHaveLength(4)
+  expect(sockets.length).toBeGreaterThan(0)
+  expect(calls.some((c) => c.headers.get('Authorization') === `Bearer ${TOKEN}`)).toBe(true)
+
+  for (const c of calls) expect(c.url).not.toContain(TOKEN)
+  for (const ws of sockets) expect(ws.url).not.toContain(TOKEN)
+  expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', `bearer.${TOKEN}`])
+
+  const logged = spies
+    .flatMap((s) => s.mock.calls.map((args) => args.map((a) => String(a)).join(' ')))
+    .join('\n')
+  expect(logged).not.toContain(TOKEN)
+  expect(location.href).not.toContain(TOKEN)
+  expect(document.body.textContent).not.toContain(TOKEN)
+  expect(JSON.stringify(history.state)).not.toContain(TOKEN)
+})
+
+it('S8: a snapshot overtaken by the stream does not reset', async () => {
+  const sessionsGate = gate()
+  const approvalsGate = gate()
+  const calls = stubQueuedFetch(sessionsGate, approvalsGate)
+  const sockets = stubWebSocket()
+  setToken(TOKEN)
+  render(<App />)
+
+  await fold(lastSocket(sockets), ...range(1, 5, inert))
+  expect(screen.getByText(/log 5/)).toBeInTheDocument()
+
+  // sessions lands; only now is the approvals request sent, capturing at = 5
+  await openGate(() => sessionsGate.open({ as_of_seq: 5, sessions: [] }))
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+  ])
+
+  await fold(lastSocket(sockets), ...range(6, 10, inert))
+  expect(screen.getByText(/log 10/)).toBeInTheDocument()
+
+  // as_of_seq 8 is behind the point the request was issued from (5) but ahead of nothing: 8 > 5,
+  // so this is a stale snapshot, not a reset
+  await openGate(() => approvalsGate.open({ as_of_seq: 8, approvals: [] }))
+
+  expect(screen.getByText(/log 10/)).toBeInTheDocument()
+  expect(screen.getByText(/events 10/)).toBeInTheDocument()
+  expect(sockets).toHaveLength(1)
+})
+
+it('S8: a snapshot behind the log clears the state and re-hydrates from 0', async () => {
+  const firstGate = gate()
+  const staleGate = gate()
+  const calls = stubQueuedFetch(firstGate, approvalsRes(0), staleGate, sessionsRes(0), approvalsRes(0))
+  const sockets = stubWebSocket()
+  setToken(TOKEN)
+  render(<App />)
+
+  // the unknown session_id on the first event queues a sessions refetch behind the mount request
+  await fold(lastSocket(sockets), ...range(1, 50, (n) => inert(n, 's_new')))
+  expect(screen.getByText(/log 50/)).toBeInTheDocument()
+
+  await openGate(() => firstGate.open({ as_of_seq: 50, sessions: [] }))
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+    '/api/v1/sessions',
+  ])
+
+  await openGate(() => staleGate.open({ as_of_seq: 3, sessions: [] }))
+
+  expect(screen.getByText(/log 0/)).toBeInTheDocument()
+  expect(screen.getByText(/events 0/)).toBeInTheDocument()
+  expect(sockets).toHaveLength(2)
+  expect(lastSocket(sockets).url).toContain('from_seq=0')
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+    '/api/v1/sessions',
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+  ])
+})
+
+it('S8: the handshake probe carries the from_seq captured when it was issued', async () => {
+  vi.useFakeTimers()
+  const probeGate = gate()
+  const calls = stubQueuedFetch(sessionsRes(0), approvalsRes(0), probeGate)
+  const sockets = stubWebSocket()
+  setToken(TOKEN)
+  render(<App />)
+
+  await fold(lastSocket(sockets), ...range(1, 5, inert))
+  await failThreeTimes(sockets)
+  expect(calls[2]?.url).toBe('/api/v1/events?from_seq=5&limit=1')
+
+  // the log advances while the probe is in flight: the captured from_seq is not re-read on arrival
+  await fold(lastSocket(sockets), ...range(6, 10, inert))
+  await openGate(() => probeGate.open({ as_of_seq: 5, events: [] }))
+  expect(screen.getByText(/log 10/)).toBeInTheDocument()
+  expect(screen.getByText(/events 10/)).toBeInTheDocument()
+
+  // as_of_seq 5 equals the issue point, not below it, so this is a resume: the reconnect that follows
+  // continues from 10. A re-read of lastSeq on arrival, or any reset, would reopen at 0 and zero the log.
+  await act(async () => {
+    vi.advanceTimersByTime(30000)
+  })
+  expect(screen.getByText(/log 10/)).toBeInTheDocument()
+  expect(screen.getByText(/events 10/)).toBeInTheDocument()
+
+  // Only the FIRST socket may sit at 0: that is the boot connect, before any event was folded. Every
+  // socket after it is a reconnect and must resume from the log.
+  expect(sockets[0]?.url).toContain('from_seq=0')
+  for (const ws of sockets.slice(1)) expect(ws.url).not.toContain('from_seq=0')
+  expect(lastSocket(sockets).url).toContain('from_seq=10')
+})
+
+// --- routing and the project screens -------------------------------------------------
+
+const projectLinks = () => document.querySelectorAll('a[href^="#/projects/"]')
+
+it('one project: the sessions list shows directly, with no project list and no Projects link', async () => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  render(<App />)
+
+  expect(await screen.findByText('i18n work')).toBeInTheDocument()
+  expect(screen.getByText('src/web')).toBeInTheDocument()
+  expect(projectLinks()).toHaveLength(0)
+  expect(screen.queryByText(/^Projects$/)).toBeNull()
+})
+
+it('two projects: a list of 2, and selecting one navigates to #/projects/{id}', async () => {
+  boot(snap(0, [one(), one({ id: 's2', project_id: 'p2', title: 'billing work' })]), approvalsRes(0))
+  const u = userEvent.setup()
+  render(<App />)
+
+  const links = await screen.findAllByRole('link')
+  expect(links.map((a) => a.getAttribute('href'))).toEqual(['#/projects/p1', '#/projects/p2'])
+  // the index names projects, it does not list their sessions
+  expect(screen.queryByText('billing work')).toBeNull()
+
+  await u.click(screen.getByRole('link', { name: 'p2' }))
+
+  expect(await screen.findByText('billing work')).toBeInTheDocument()
+  expect(projectLinks()).toHaveLength(0)
+})
+
+it('no sessions: an empty state instead of a project list', async () => {
+  boot(snap(0, []), approvalsRes(0))
+  render(<App />)
+
+  expect(await screen.findByText(/No sessions yet/)).toBeInTheDocument()
+  expect(projectLinks()).toHaveLength(0)
+})
+
+it.each(['#/sessions/nope', '#/projects/nope', '#/zzz'])('%s is not found and links back', async (hash) => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  history.replaceState(null, '', `/${hash}`)
+  render(<App />)
+
+  expect(await screen.findByRole('link', { name: /projects/i })).toHaveAttribute('href', '#/')
+  expect(screen.queryByText('i18n work')).toBeNull()
+})
+
+it('#/projects/{id} opens that project even when there is only one', async () => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  history.replaceState(null, '', '/#/projects/p1')
+  render(<App />)
+
+  expect(await screen.findByText('i18n work')).toBeInTheDocument()
+  expect(projectLinks()).toHaveLength(0)
+})
+
+it('shows Loading until the sessions snapshot lands, never an empty state', async () => {
+  const sessionsGate = gate()
+  boot(sessionsGate, approvalsRes(0))
+  render(<App />)
+
+  expect(screen.getByText('Loading')).toBeInTheDocument()
+  expect(screen.queryByText(/No sessions yet/)).toBeNull()
+
+  await openGate(() => sessionsGate.open({ as_of_seq: 0, sessions: [] }))
+  expect(await screen.findByText(/No sessions yet/)).toBeInTheDocument()
+})
+
+it('an empty project_id shows as (no project)', async () => {
+  boot(snap(0, [one({ project_id: '' })]), approvalsRes(0))
+  render(<App />)
+
+  expect(await screen.findByText('(no project)')).toBeInTheDocument()
+  expect(screen.getByText('i18n work')).toBeInTheDocument()
+})
+
+it('renders the title and the directory as text, never as markup', async () => {
+  const xss = '<img src=x onerror=alert(1)><script>x()</script>'
+  boot(snap(0, [one({ title: xss, directory: xss })]), approvalsRes(0))
+  render(<App />)
+
+  expect(await screen.findAllByText(xss)).toHaveLength(2)
+  expect(document.querySelectorAll('img, script')).toHaveLength(0)
+})
+
+it('a busy session shows the working glyph and the count from the snapshot', async () => {
+  boot(snap(0, [one({ status: 'busy' })]), approvalsFor(0, 's1', 2))
+  render(<App />)
+
+  expect(await screen.findByText('busy')).toBeInTheDocument()
+  expect(screen.getByText('●')).toBeInTheDocument()
+  expect(screen.getByText('2 pending')).toBeInTheDocument()
+})
+
+it('the count follows the snapshot, not the asked event', async () => {
+  const refetch = gate()
+  const { calls, sockets } = boot(
+    snap(0, [one()]),
+    approvalsFor(0, 's1', 0), // nothing pending at boot
+    refetch, // the one the asked event asks for
+  )
+  render(<App />)
+  await screen.findByText('i18n work')
+  expect(screen.queryByText(/pending/)).toBeNull()
+
+  await fold(lastSocket(sockets), asked(1))
+
+  // the event is folded but its refetch has not landed: deriving the count here would show 1
+  expect(screen.queryByText(/pending/)).toBeNull()
+  expect(calls).toHaveLength(3)
+
+  const pending = { permission_id: 'per_1', session_id: 's1', asked_seq: 1 }
+  await openGate(() => refetch.open({ as_of_seq: 1, approvals: [pending] }))
+
+  expect(await screen.findByText('1 pending')).toBeInTheDocument()
+})
+
+it('the badge flips to idle from a stream event, with no reload', async () => {
+  const { calls, sockets } = boot(snap(0, [one({ status: 'busy' })]), approvalsRes(0))
+  render(<App />)
+  expect(await screen.findByText('busy')).toBeInTheDocument()
+  const before = calls.length
+
+  await fold(lastSocket(sockets), statusEvent(1, 'idle'))
+
+  expect(screen.getByText('idle')).toBeInTheDocument()
+  expect(screen.getByText('○')).toBeInTheDocument()
+  expect(screen.queryByText('busy')).toBeNull()
+  expect(calls).toHaveLength(before)
+})
+
+it('a session with no status seen shows the unknown badge, with no glyph', async () => {
+  boot(snap(0, [one({ status: 'unknown' })]), approvalsRes(0))
+  render(<App />)
+
+  expect(await screen.findByText('unknown')).toBeInTheDocument()
+  expect(document.querySelector('.glyph')?.textContent).toBe('')
+})
+
+it('percent-encodes a session link', async () => {
+  const id = 'C:/Users/me/proj a'
+  boot(snap(0, [one({ id, title: 'spaced out' })]), approvalsRes(0))
+  render(<App />)
+
+  await screen.findByText('spaced out')
+  const href = document.querySelector('a[href^="#/sessions/"]')?.getAttribute('href') ?? ''
+  expect(href).toBe('#/sessions/C%3A%2FUsers%2Fme%2Fproj%20a')
+  expect(parseRoute(href)).toEqual({ name: 'session', id })
+})
+
+it('an event for an unknown session id triggers a coalesced sessions refetch', async () => {
+  const { calls, sockets } = boot(
+    snap(0, [one()]),
+    approvalsRes(0),
+    snap(1, [one(), one({ id: 's_new', title: 'brand new' })]),
+  )
+  render(<App />)
+  await screen.findByText('i18n work')
+
+  await fold(lastSocket(sockets), statusEvent(1, 'idle', 's_new'))
+
+  expect(await screen.findByText('brand new')).toBeInTheDocument()
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+    '/api/v1/sessions',
+  ])
+})

@@ -1,0 +1,461 @@
+import { useId, useState, type FormEvent } from 'react'
+import { api, type Reply, type ReplyResponse } from '../api/client'
+import type { components } from '../api/schema'
+import { projectHref } from '../route'
+import type { State } from '../state/reducer'
+import { GLYPH, StatusBadge } from './ProjectScreens'
+import { errorText } from './ui'
+
+type Session = components['schemas']['Session']
+type Event = components['schemas']['Event']
+type Approval = components['schemas']['Approval']
+type CommandState = components['schemas']['CommandState']
+
+export interface SessionProps {
+  session: Session
+  events: Event[]
+  status: State['status']
+  commands: State['commands']
+  /** Every pending approval the Node holds; this screen keeps only its own session's. */
+  approvals: Approval[]
+  /** Re-read the pending snapshot. The Node owns the pending rule, so the list is never derived here. */
+  refetch: () => void
+}
+
+// design.md 14: a chronicle, not a wall of cards. A clock time, a word, and the provider's own words
+// underneath. The label map is the eight types in openapi.yaml; an unknown one falls back to the raw
+// type, which is better than a blank row.
+const LABEL: Record<string, string> = {
+  'provider.permission.asked': 'Permission requested',
+  'provider.permission.replied': 'Permission answered',
+  'provider.session.status': 'Session status',
+  'provider.session.error': 'Session error',
+  'command.transitioned': 'Command',
+  'node.prompt': 'Prompt sent',
+  'node.abort': 'Aborted',
+  'node.error': 'Node error',
+}
+
+// The four states the operator is waiting for. Everything else is the command still running, and
+// says so in one word rather than echoing an enum that will change in seconds.
+const DONE: ReadonlySet<CommandState> = new Set<CommandState>([
+  'SUCCEEDED',
+  'FAILED',
+  'CANCELLED',
+  'REJECTED',
+])
+
+// `already_resolved` is the one reason the operator must NOT read as a fault: the answer was already
+// in, so their reply was a no-op. Anything unmapped is shown exactly as the Node wrote it.
+const REASON: Record<string, string> = {
+  already_resolved: 'Already resolved — the answer was already in.',
+}
+
+// RFC3339 from the Node, read in the reader's own zone. A chronicle that silently showed UTC would
+// put every row hours out for most of the world; a ts the browser cannot parse falls back to itself.
+const clock = (ts: string): string => {
+  const at = new Date(ts)
+  return Number.isNaN(at.getTime()) ? ts : at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+}
+
+// The session's own slice of the log: envelope session_id (which commands/service.go stamps on every
+// append), ascending, and one row per seq. The dedupe is the component's own contract rather than the
+// reducer's, so the feed cannot double a line whatever hands it the list.
+function chronicle(events: Event[], sessionId: string): Event[] {
+  const mine = events.filter((e) => e.session_id === sessionId)
+  return Array.from(new Map(mine.map((e) => [e.seq, e])).values()).sort((a, b) => a.seq - b.seq)
+}
+
+export function SessionScreen({ session, events, status, commands, approvals, refetch }: SessionProps) {
+  return (
+    <section className="session">
+      <div className="project-head">
+        <div className="row-link">
+          <h2 className="project-name">{session.title}</h2>
+          <span className="row-dir">{session.directory}</span>
+        </div>
+        {/* An empty project_id cannot round-trip through a hash, so that row gets no way back. */}
+        {session.project_id ? (
+          <a className="link" href={projectHref(session.project_id)}>
+            Back to project
+          </a>
+        ) : null}
+      </div>
+      <ResultBanner session={session} events={events} status={status} commands={commands} />
+      {/* The approval is the reason this screen exists, so it sits above the chronicle rather than
+          below it: the operator should meet the decision before the transcript of it. */}
+      <Approvals
+        rows={approvals.filter((a) => a.session_id === session.id)}
+        session={session}
+        events={events}
+        refetch={refetch}
+      />
+      <Feed rows={chronicle(events, session.id)} />
+      <Controls session={session} />
+    </section>
+  )
+}
+
+// --- what the operator is shown before answering ---------------------------------------------
+
+export type Risk = 'high' | 'elevated' | 'routine' | 'unknown'
+
+export interface ApprovalFacts {
+  /** What will happen, in the provider's own words, or null when it said nothing. */
+  action: string | null
+  /** Why the agent wants it. */
+  reason: string | null
+  /** The files or directory it touches, when the payload named any. */
+  targets: string[]
+  risk: Risk
+  /** The words in the action that raised the risk. Empty when nothing did. */
+  markers: string[]
+}
+
+// design.md 12 asks the card to show what will happen, why, the affected project and files, and the
+// risk level. The payload is the provider's SSE properties verbatim, so the field names are the
+// provider's: these are the ones every adapter has used, and a key that is not in this list is not
+// guessed at — the whole payload is printed under the summary instead, so nothing is ever hidden by
+// a reader that did not recognise it.
+const ACTION_KEYS = ['command', 'action', 'pattern', 'cmd', 'tool', 'title', 'name']
+const REASON_KEYS = ['reason', 'why', 'message', 'description', 'explanation']
+const TARGET_KEYS = ['cwd', 'directory', 'dir', 'path', 'paths', 'file', 'files']
+
+// Risk is a word, and it names the word that raised it: a card whose reasoning the operator cannot
+// check is just an alarm. Deliberately coarse — the human answering IS the real control, so this
+// only has to separate "reads things" from "changes things" from "can destroy things".
+const RISKY = [
+  'rm -rf',
+  'sudo',
+  'drop table',
+  'drop database',
+  'truncate',
+  'delete',
+  'chmod',
+  'mkfs',
+  'git push --force',
+  '--force',
+  'kill',
+  'shutdown',
+]
+const ELEVATED = ['write', 'edit', 'create', 'install', 'migrate', 'commit', 'push', 'apply', 'update', 'rename', 'remove']
+
+// ponytail: substring matching on the command line. It will call a harmless command that happens to
+// contain `delete` risky; that is one false alarm an operator reads past, and a real command list per
+// tool would be a second thing to keep in step with every provider.
+export function describeApproval(approval: Approval): ApprovalFacts {
+  const raw = approval.raw ?? {}
+  const first = (keys: string[]): string | null => {
+    for (const key of keys) {
+      const value = raw[key]
+      if (typeof value === 'string' && value.trim()) return value.trim()
+    }
+    return null
+  }
+  const action = first(ACTION_KEYS)
+  const reason = first(REASON_KEYS)
+
+  const targets: string[] = []
+  for (const key of TARGET_KEYS) {
+    const value = raw[key]
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (typeof item === 'string' && item.trim()) targets.push(item.trim())
+    }
+  }
+
+  const line = action?.toLowerCase() ?? ''
+  const matched = RISKY.filter((word) => line.includes(word))
+  const touched = ELEVATED.filter((word) => line.includes(word))
+  const risk: Risk =
+    action === null ? 'unknown' : matched.length ? 'high' : touched.length ? 'elevated' : 'routine'
+
+  return { action, reason, targets: [...new Set(targets)], risk, markers: matched.length ? matched : touched }
+}
+
+export interface ReplyNote {
+  tone: 'info' | 'error'
+  text: string
+}
+
+// The state AT RESPONSE TIME. Only two of the nine values are a fault or a fact worth reporting: a
+// rejection the Node made for itself, and a command that failed. Everything else — including a state
+// that is already terminal — means the answer was taken and the real outcome arrives on the stream,
+// which the banner owns.
+export function replyNote(state: CommandState, reason?: string): ReplyNote {
+  if (state === 'REJECTED' && reason === 'already_resolved') {
+    return { tone: 'info', text: 'Already resolved — the answer was already in.' }
+  }
+  if (state === 'FAILED') {
+    return { tone: 'error', text: reason ? `The reply failed: ${reason}.` : 'The reply failed.' }
+  }
+  return { tone: 'info', text: 'Sent, awaiting the result.' }
+}
+
+// --- the approval card ----------------------------------------------------------------------
+
+function Approvals({
+  rows,
+  session,
+  events,
+  refetch,
+}: {
+  rows: Approval[]
+  session: Session
+  events: Event[]
+  refetch: () => void
+}) {
+  // One answer in flight for the whole screen: the operator should never be halfway through two
+  // decisions, and a second click is not a second request.
+  const [busy, setBusy] = useState<string | null>(null)
+  // The notes live here rather than on the card, because the card is the first thing the refetch
+  // removes: "this reply failed" and "the rule is gone" are the same moment, and a message that
+  // vanished with its card would leave the operator with no idea what just happened.
+  const [notes, setNotes] = useState<Record<string, ReplyNote>>({})
+
+  // A note is about sending the answer. Once the command that answer started has ended, the banner
+  // owns the outcome, and "awaiting the result" sitting beside SUCCEEDED would be a lie.
+  const settled = new Set(
+    events
+      .filter((e) => e.type === 'command.transitioned' && DONE.has(e.payload.state))
+      .map((e) => e.payload.permission_id),
+  )
+
+  if (rows.length === 0 && Object.keys(notes).length === 0) return null
+
+  async function answer(permissionId: string, reply: Reply): Promise<void> {
+    if (busy !== null) return
+    setBusy(permissionId)
+    setNotes((n) => {
+      const next = { ...n }
+      delete next[permissionId]
+      return next
+    })
+    try {
+      const res: ReplyResponse = await api.reply(permissionId, reply)
+      setNotes((n) => ({ ...n, [permissionId]: replyNote(res.state, res.reason) }))
+    } catch (reason) {
+      setNotes((n) => ({ ...n, [permissionId]: { tone: 'error', text: errorText(reason) } }))
+    } finally {
+      // Whatever the answer was, the list is only true after a fresh snapshot — a reply that never
+      // landed is exactly the state a card left on screen would hide. This runs on errors too.
+      refetch()
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="approvals">
+      {rows.map((approval) => (
+        <ApprovalCard
+          key={approval.permission_id}
+          approval={approval}
+          session={session}
+          busy={busy !== null}
+          onReply={(reply) => void answer(approval.permission_id, reply)}
+        />
+      ))}
+      {Object.entries(notes)
+        .filter(([permissionId]) => !settled.has(permissionId))
+        .map(([permissionId, note]) => (
+          <p
+            key={permissionId}
+            className="approval-note"
+            data-tone={note.tone}
+            role={note.tone === 'error' ? 'alert' : undefined}
+          >
+            {/* The rule may be gone by now, so the note says which answer it is about. */}
+            <span className="approval-note-id">{permissionId}</span>
+            {note.text}
+          </p>
+        ))}
+    </div>
+  )
+}
+
+function ApprovalCard({
+  approval,
+  session,
+  busy,
+  onReply,
+}: {
+  approval: Approval
+  session: Session
+  busy: boolean
+  onReply: (reply: Reply) => void
+}) {
+  const facts = describeApproval(approval)
+  return (
+    <article className="approval">
+      <p className="label">Approval required</p>
+      {/* Text, always: the payload is whatever the provider put in it. */}
+      <p className="approval-what">
+        {facts.action ?? 'The agent asked for permission and did not describe what it wants to run.'}
+      </p>
+      {facts.reason ? <p className="approval-why">{facts.reason}</p> : null}
+      <dl className="facts">
+        <div className="fact">
+          <dt>Project</dt>
+          <dd>{session.project_id || '(no project)'}</dd>
+        </div>
+        <div className="fact">
+          <dt>Directory</dt>
+          <dd>{session.directory}</dd>
+        </div>
+        {facts.targets.length ? (
+          <div className="fact">
+            <dt>Touches</dt>
+            <dd>{facts.targets.join(' ')}</dd>
+          </div>
+        ) : null}
+        <div className="fact">
+          <dt>Risk</dt>
+          <dd>{facts.risk}</dd>
+        </div>
+        {/* The correlation handle: this is the id the chronicle calls it by. */}
+        <div className="fact">
+          <dt>Permission</dt>
+          <dd>{approval.permission_id}</dd>
+        </div>
+      </dl>
+      {facts.markers.length ? (
+        <p className="approval-risk">Matched {facts.markers.join(', ')}. Read it before you answer.</p>
+      ) : null}
+      {approval.raw ? <pre className="approval-raw">{JSON.stringify(approval.raw, null, 2)}</pre> : null}
+      {/* Reject first and muted: a rejection is the safe default, so it is not what the accent, or
+          the resting eye, lands on. The one accent on this screen is the answer that cannot be undone. */}
+      <div className="approval-actions">
+        <button type="button" className="quiet" disabled={busy} onClick={() => onReply('reject')}>
+          Reject
+        </button>
+        <button type="button" className="action" disabled={busy} onClick={() => onReply('once')}>
+          Approve
+        </button>
+      </div>
+    </article>
+  )
+}
+
+// --- prompt and abort ------------------------------------------------------------------------
+
+function Controls({ session }: { session: Session }) {
+  const [text, setText] = useState('')
+  const [sending, setSending] = useState(false)
+  const [aborting, setAborting] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+  const id = useId()
+
+  async function send(event: FormEvent): Promise<void> {
+    event.preventDefault()
+    if (sending || !text.trim()) return
+    setSending(true)
+    setNotice(null)
+    try {
+      await api.prompt(session.id, text)
+      // Only a 202 clears the box. A prompt that failed is still what the operator meant to say, so
+      // losing it would make them retype the thing they just wrote.
+      setText('')
+    } catch (reason) {
+      setNotice(errorText(reason))
+    } finally {
+      setSending(false)
+    }
+  }
+
+  async function abort(): Promise<void> {
+    if (aborting) return
+    setAborting(true)
+    setNotice(null)
+    try {
+      await api.abort(session.id)
+    } catch (reason) {
+      setNotice(errorText(reason))
+    } finally {
+      setAborting(false)
+    }
+  }
+
+  // A form, so Enter sends and a browser form submit does the keyboard work. Neither button takes the
+  // accent: the approval is the only decision on this screen, and these two must not look like one.
+  return (
+    <form className="controls" onSubmit={send}>
+      <label className="label" htmlFor={id}>
+        Prompt
+      </label>
+      <input
+        id={id}
+        className="input"
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        disabled={sending}
+      />
+      <button type="submit" className="quiet" disabled={sending || !text.trim()}>
+        Send
+      </button>
+      {/* Abort stays available on an idle session: stopping nothing is legal and costs nothing. */}
+      <button type="button" className="quiet" onClick={() => void abort()} disabled={aborting}>
+        Abort
+      </button>
+      {notice ? (
+        <p className="notice" role="alert">
+          {notice}
+        </p>
+      ) : null}
+    </form>
+  )
+}
+
+export function ResultBanner({
+  session,
+  events,
+  status,
+  commands,
+}: Pick<SessionProps, 'session' | 'events' | 'status' | 'commands'>) {
+  // The command is found through this session's own events, so the banner can never report another
+  // session's outcome; the folded record then carries the state and the reason.
+  const last = events
+    .filter(
+      (e): e is Extract<Event, { type: 'command.transitioned' }> =>
+        e.type === 'command.transitioned' && e.session_id === session.id,
+    )
+    .at(-1)
+  const id = last?.payload?.command_id as string | undefined
+  const command = id ? commands[id] : undefined
+  const state = command?.state
+  const failed = state === 'FAILED'
+  const badge = <StatusBadge value={status[session.id]?.value ?? 'unknown'} />
+
+  // Nothing has been commanded yet, so there is no outcome to report: the status alone is the truth.
+  if (!state) return <div className="result">{badge}</div>
+
+  return (
+    <div className="result" data-outcome={state} role={failed ? 'alert' : undefined}>
+      <span className="glyph" aria-hidden="true">
+        {GLYPH[state] ?? ''}
+      </span>
+      <span className="result-state">{DONE.has(state) ? state : 'Running'}</span>
+      {badge}
+      {command?.reason ? <span className="result-reason">{REASON[command.reason] ?? command.reason}</span> : null}
+    </div>
+  )
+}
+
+function Feed({ rows }: { rows: Event[] }) {
+  if (rows.length === 0) return <p className="meta">Nothing has happened yet.</p>
+  return (
+    <ul className="feed">
+      {rows.map((e) => {
+        const raw = e.payload?.raw
+        return (
+          <li className="entry" key={e.seq} data-seq={e.seq}>
+            <time className="entry-time" dateTime={e.ts}>
+              {clock(e.ts)}
+            </time>
+            <span className="entry-label">{LABEL[e.type] ?? e.type}</span>
+            {/* Text, always: the payload is whatever the provider put in it. */}
+            {raw ? <pre className="entry-raw">{JSON.stringify(raw, null, 2)}</pre> : null}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}

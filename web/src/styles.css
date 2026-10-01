@@ -1,0 +1,494 @@
+/* Tsukuru. One warm neutral scale, one accent, a 4px base. Hierarchy comes from type and borders;
+   shadows stay out. See design.md. */
+:root {
+  --canvas: #f5f3ee;
+  --surface: #fbfaf7;
+  --surface-2: #efeee9;
+  --border: #d8d5ce;
+  --text: #20201e;
+  --muted: #6e6b64;
+  --subtle: #9a968d;
+  --accent: #b6533c;
+  --sans: 'Inter', 'Noto Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--canvas);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* The gate: a single quiet column, centred, with the field on the accent-free surface. */
+.gate {
+  max-width: 32rem;
+  margin: 0 auto;
+  padding: 64px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lede {
+  margin: 0 0 16px;
+  max-width: 28rem;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.label {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.input {
+  width: 100%;
+  padding: 12px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font: inherit;
+  transition: border-color 180ms ease;
+}
+
+.input:hover {
+  border-color: var(--subtle);
+}
+
+.problem,
+.notice {
+  margin: 0;
+  padding: 12px 16px;
+  border-left: 2px solid var(--accent);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.problem {
+  border-left-color: var(--muted);
+  color: var(--muted);
+}
+
+.notice .action {
+  margin-left: 16px;
+}
+
+/* One action per view. The accent marks what needs a decision, not every button. */
+.action {
+  align-self: start;
+  margin-top: 16px;
+  padding: 8px 24px;
+  background: var(--accent);
+  color: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  transition: opacity 180ms ease;
+}
+
+.action:hover {
+  opacity: 0.9;
+}
+
+.action:disabled {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--subtle);
+  cursor: default;
+  opacity: 1;
+}
+
+.shell {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 0 24px 64px;
+}
+
+.bar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 32px 0 24px;
+  border-bottom: 1px solid var(--border);
+}
+
+.wordmark {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+/* Connection state, in muted type: the accent belongs to the operator, not to the transport. */
+.pill {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: var(--subtle);
+}
+
+.content {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding-top: 32px;
+}
+
+.meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* A row is a rule, not a card: the border and the space do the separating, never a shadow. */
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+
+.row {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.project-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+/* The wordmark scale, so a project name reads as a context line and not as a headline. */
+.project-name {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+/* A standalone navigational link. The row has its own affordance (the whole row is the target). */
+.link {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.row-link {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.row-link:hover .row-title {
+  text-decoration: underline;
+}
+
+.row-title {
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+/* The directory is where the work is: mono, quiet, and never shortened away. */
+.row-dir {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* A glyph beside the word, never colour on its own. Exactly two things earn the accent: an agent
+   working, and an approval waiting on the operator. Everything else stays muted. */
+.badge {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.badge[data-state='busy'] {
+  color: var(--accent);
+}
+
+.glyph {
+  font-size: 12px;
+  line-height: 1;
+}
+
+.count {
+  color: var(--accent);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* The session screen is one column, on the same 24px rhythm as .content, so whatever B4 inserts
+   between the banner and the feed lands in the same space everything else does. */
+.session {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+/* The outcome line: a rule with the word on it, never a card. A fault is the one outcome that gets
+   an announcement role, and it still does not take the accent — the accent is for the operator's
+   attention, and a failed run is not asking for a decision. */
+.result {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px 0 12px 16px;
+  border-left: 2px solid var(--border);
+}
+
+.result[data-outcome='FAILED'] {
+  border-left-color: var(--muted);
+}
+
+.result-state {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+
+.result-reason {
+  color: var(--muted);
+  font-size: 12px;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+/* design.md 14: a chronicle. Time in the margin, a word beside it, the provider's own words under.
+   A rule per entry instead of a border per card, so an hour of activity scans as lines. */
+.feed {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.entry {
+  display: grid;
+  grid-template-columns: 4rem 1fr;
+  gap: 4px 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.entry-time {
+  color: var(--subtle);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.entry-label {
+  font-size: 13px;
+}
+
+.entry-raw {
+  grid-column: 2;
+  margin: 4px 0 0;
+  padding: 8px 12px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* --- the approval ------------------------------------------------------------------------ */
+
+/* design.md 12: the one thing on this screen that needs a decision is the one thing that earns a
+   boundary of its own. A border and the surface, never a shadow — and the accent stays on the
+   button below, so the card reads as "answer this", not as "something is broken". */
+.approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.approval {
+  padding: 24px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.approval .label {
+  margin: 0 0 8px;
+}
+
+/* What will happen, in the mono the work is written in: this is a command, not a sentence. */
+.approval-what {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.approval-why {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+/* Project, directory, what it touches, how risky: a definition list, because these are facts about
+   one decision rather than prose. */
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 8px 24px;
+  margin: 16px 0 0;
+}
+
+.fact {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fact dt {
+  color: var(--subtle);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.fact dd {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* High risk earns a sentence naming the word that raised it. A card that only looked alarming would
+   be an alarm the operator cannot check. */
+.approval-risk {
+  margin: 16px 0 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--muted);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.approval-raw {
+  margin: 16px 0 0;
+  padding: 12px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.approval-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.approval-actions .action,
+.approval-actions .quiet {
+  align-self: center;
+  margin-top: 0;
+}
+
+.approval-note {
+  margin: 16px 0 0;
+  padding: 8px 0 8px 12px;
+  border-left: 2px solid var(--border);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.approval-note[data-tone='error'] {
+  border-left-color: var(--muted);
+}
+
+.approval-note-id {
+  margin-right: 8px;
+  color: var(--subtle);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+/* Everything that is not the decision: a border and the page colour. */
+.quiet {
+  padding: 8px 24px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  transition: border-color 180ms ease;
+}
+
+.quiet:hover:not(:disabled) {
+  border-color: var(--subtle);
+}
+
+.quiet:disabled {
+  color: var(--subtle);
+  cursor: default;
+}
+
+/* The prompt row is the quiet end of the screen: one field and two border buttons, no accent. */
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.controls .label,
+.controls .notice {
+  flex-basis: 100%;
+}
+
+.controls .input {
+  flex: 1 1 16rem;
+  width: auto;
+}

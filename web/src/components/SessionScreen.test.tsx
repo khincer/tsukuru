@@ -1,0 +1,665 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { expect, it, vi } from 'vitest'
+import type { components } from '../api/schema'
+import type { State } from '../state/reducer'
+import { json } from '../test/fetch'
+import { approvalsFor, boot, fold, gate, one, openGate, snap, statusEvent, TOKEN } from '../test/harness'
+import { lastSocket } from '../test/mockws'
+import { App } from './App'
+import { describeApproval, replyNote, SessionScreen } from './SessionScreen'
+
+type Event = components['schemas']['Event']
+type CommandState = components['schemas']['CommandState']
+type Command = State['commands'][string]
+
+const S1 = one()
+const S2 = one({ id: 's2', project_id: 'p2', title: 'billing work' })
+
+// The suite talks to the component in two modes. Most rows render it directly, which is the only way
+// to hand it an event list the reducer would never produce (a duplicate seq, another session's
+// frames). The two routing rows go through App instead, because "the history arrives from seq 0" is
+// a property of the shell, not of a component.
+
+// The envelope is what identifies the session (commands/service.go stamps it on every append), and
+// the payload raw is the provider's own SSE body, verbatim.
+const frame = (
+  seq: number,
+  type: string,
+  sessionId: string,
+  payload: Record<string, unknown> = {},
+): Event => ({ seq, ts: '2026-01-01T19:42:00Z', type, session_id: sessionId, payload }) as Event
+
+const prompt = (seq: number, sessionId: string, text: string) =>
+  frame(seq, 'node.prompt', sessionId, { session_id: sessionId, text })
+
+// The rows need a body the feed actually shows, so they use a provider event: payload.raw is the
+// one field rendered as text, and node.prompt has no raw at all.
+const note = (seq: number, sessionId: string, message: string) =>
+  frame(seq, 'provider.session.error', sessionId, { session_id: sessionId, raw: { message } })
+
+const asked = (seq: number, sessionId: string, raw: Record<string, unknown>) =>
+  frame(seq, 'provider.permission.asked', sessionId, {
+    session_id: sessionId,
+    permission_id: 'per_1',
+    raw,
+  })
+
+const transition = (seq: number, commandId: string, sessionId: string, state: CommandState, extra: object = {}) =>
+  frame(seq, 'command.transitioned', sessionId, {
+    command_id: commandId,
+    kind: 'reply_permission',
+    state,
+    permission_id: 'per_1',
+    ...extra,
+  })
+
+const idle = (seq: number, sessionId = 's1') =>
+  frame(seq, 'provider.session.status', sessionId, {
+    session_id: sessionId,
+    raw: { status: { type: 'idle' } },
+  })
+
+const busy = (seq: number, sessionId = 's1') =>
+  frame(seq, 'provider.session.status', sessionId, {
+    session_id: sessionId,
+    raw: { status: { type: 'busy' } },
+  })
+
+const statusOf = (sessionId: string, value: string): State['status'] => ({
+  [sessionId]: { value, seq: 1 },
+})
+
+const view = ({
+  session = S1,
+  events = [],
+  status = {},
+  commands = {},
+  approvals = [],
+  refetch = () => {},
+}: {
+  session?: components['schemas']['Session']
+  events?: Event[]
+  status?: State['status']
+  commands?: Record<string, Command>
+  approvals?: components['schemas']['Approval'][]
+  refetch?: () => void
+}) => ({ session, events, status, commands, approvals, refetch })
+
+const show = (over: Parameters<typeof view>[0] = {}) => render(<SessionScreen {...view(over)} />)
+
+const seqs = () => [...document.querySelectorAll('[data-seq]')].map((el) => el.getAttribute('data-seq'))
+
+// The helpers above build an Event to RENDER, and the socket only ever receives the bytes the Node
+// sent: one JSON text frame per event, per openapi.yaml and stream.ts's JSON.parse. Handing an object
+// to `fold` type-errors, and at runtime coerces to "[object Object]" — which onFrame silently drops,
+// so the row under test would never exist. `wire` is the one place that boundary is crossed.
+const wire = (...events: Event[]): string[] => events.map((e) => JSON.stringify(e))
+
+// --- approvals, prompt, abort --------------------------------------------------------------
+
+type Approval = components['schemas']['Approval']
+
+const approval = (over: Partial<Approval> = {}): Approval =>
+  ({ permission_id: 'per_1', session_id: 's1', asked_seq: 1, ...over }) as Approval
+
+// The pending snapshot, named by permission id: `approvalsFor` counts from per_0, and every B4 row
+// is about a specific rule, so the id is the thing under test.
+const pending = (asOf: number, ...ids: string[]) =>
+  json(200, { as_of_seq: asOf, approvals: ids.map((permission_id) => approval({ permission_id })) })
+
+const err = (status: number, message: string) => json(status, { error: { code: `e_${status}`, message } })
+
+const replyRes = (state: string, reason?: string) =>
+  json(200, { command_id: 'cmd_1', state, ...(reason ? { reason } : {}) })
+
+const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }))
+const card = () => document.querySelector('.approval') as HTMLElement
+const send = () => screen.getByRole('button', { name: 'Send' })
+const abortBtn = () => screen.getByRole('button', { name: 'Abort' })
+const promptBox = () => screen.getByLabelText(/prompt/i)
+
+// --- what the operator is shown -----------------------------------------------------------
+
+it('describes what the agent wants, why, and what it touches', () => {
+  const f = describeApproval(
+    approval({
+      raw: {
+        tool: 'bash',
+        command: 'npm run db:migrate',
+        reason: 'Apply the migration created in the previous step.',
+        cwd: 'services/billing-api',
+        files: ['db/migrations/0042_add_invoices.sql'],
+      },
+    }),
+  )
+  expect(f.action).toBe('npm run db:migrate')
+  expect(f.reason).toBe('Apply the migration created in the previous step.')
+  expect(f.targets).toEqual(['services/billing-api', 'db/migrations/0042_add_invoices.sql'])
+  expect(f.risk).toBe('elevated')
+})
+
+it('a destructive command is high risk, and says which word said so', () => {
+  const f = describeApproval(approval({ raw: { tool: 'bash', command: 'rm -rf ./data' } }))
+  expect(f.risk).toBe('high')
+  expect(f.markers).toEqual(['rm -rf'])
+})
+
+it('a read is routine, so a card is not all alarm', () => {
+  expect(describeApproval(approval({ raw: { tool: 'read', command: 'cat README.md' } })).risk).toBe('routine')
+})
+
+it('a provider that described nothing is unknown, never invented', () => {
+  // The fake provider sends permission.asked with no raw at all, so this is a real shape, not an edge.
+  expect(describeApproval(approval())).toEqual({
+    action: null,
+    reason: null,
+    targets: [],
+    risk: 'unknown',
+    markers: [],
+  })
+})
+
+it('a non-terminal reply state reads as sent, however the Node spells it', () => {
+  for (const state of ['REQUESTED', 'ACCEPTED', 'DISPATCHED', 'ACKNOWLEDGED', 'EXECUTING', 'SUCCEEDED']) {
+    expect(replyNote(state as never)).toMatchObject({ tone: 'info' })
+  }
+  expect(replyNote('ACKNOWLEDGED').text).toMatch(/awaiting/i)
+})
+
+it('already_resolved is information and FAILED is a fault, with or without a reason', () => {
+  expect(replyNote('REJECTED', 'already_resolved')).toMatchObject({ tone: 'info' })
+  expect(replyNote('REJECTED', 'already_resolved').text).toMatch(/already resolved/i)
+  expect(replyNote('FAILED', 'provider_failed')).toMatchObject({ tone: 'error' })
+  expect(replyNote('FAILED', 'provider_failed').text).toMatch(/provider_failed/)
+  expect(replyNote('FAILED')).toMatchObject({ tone: 'error' })
+})
+
+// --- the approval card --------------------------------------------------------------------
+
+it('shows what will happen, the project, the risk and the full payload as text', () => {
+  const raw = { tool: 'bash', command: 'rm -rf ./data', cwd: 'services/billing-api', why: 'the agent asked' }
+  show({ approvals: [approval({ raw })] })
+  const c = card()
+
+  expect(within(c).getByText('rm -rf ./data')).toBeInTheDocument()
+  expect(within(c).getByText('the agent asked')).toBeInTheDocument()
+  expect(within(c).getByText('p1')).toBeInTheDocument() // the affected project
+  expect(within(c).getByText('src/web')).toBeInTheDocument() // the affected environment
+  expect(within(c).getByText('high')).toBeInTheDocument()
+  expect(within(c).getByText(/matched/i)).toHaveTextContent('rm -rf')
+  // the payload is shown whole, never collapsed
+  expect(c.querySelector('pre')?.textContent).toBe(JSON.stringify(raw, null, 2))
+})
+
+it('an approval the provider did not describe says so instead of inventing a command', () => {
+  show({ approvals: [approval()] })
+  const c = card()
+
+  expect(within(c).getByText(/did not describe/i)).toBeInTheDocument()
+  expect(c.querySelector('pre')).toBeNull()
+  expect(within(c).getByRole('button', { name: 'Approve' })).toBeInTheDocument()
+  expect(within(c).getByRole('button', { name: 'Reject' })).toBeInTheDocument()
+})
+
+it('lists only this session\'s approvals, and one card per rule', () => {
+  show({ approvals: [approval(), approval({ permission_id: 'per_2' }), approval({ permission_id: 'per_9', session_id: 's2' })] })
+
+  expect(document.querySelectorAll('.approval')).toHaveLength(2)
+  expect(screen.getByText('per_1')).toBeInTheDocument()
+  expect(screen.getByText('per_2')).toBeInTheDocument()
+  expect(screen.queryByText('per_9')).toBeNull()
+})
+
+it('keeps a permission payload literal: the card builds no element from it', () => {
+  const xss = '<img src=x onerror=alert(1)>'
+  show({ approvals: [approval({ raw: { command: xss } })] })
+
+  expect(screen.getByText(xss)).toBeInTheDocument()
+  expect(document.querySelectorAll('img, script')).toHaveLength(0)
+})
+
+// --- the reply ----------------------------------------------------------------------------
+
+it('Approve posts once, waits for the result, and the stream lands it with no reload', async () => {
+  const answered = gate()
+  const { calls, sockets } = boot(
+    snap(0, [S1]),
+    pending(1, 'per_1'),
+    answered,
+    pending(1, 'per_1'), // the command is queued, so the rule is still pending
+    pending(3), // and gone once the transition lands
+  )
+  history.replaceState(null, '', '/#/sessions/s1')
+  render(<App />)
+  await screen.findByRole('button', { name: 'Approve' })
+
+  click('Approve')
+  expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  await openGate(() => answered.open({ command_id: 'cmd_1', state: 'ACKNOWLEDGED' }))
+
+  expect(screen.getByText(/sent, awaiting/i)).toBeInTheDocument()
+  expect(within(card()).getByText('per_1')).toBeInTheDocument()
+  expect(calls.find((c) => c.url === '/api/v1/approvals/per_1/reply')?.body).toBe('{"reply":"once"}')
+
+  await fold(lastSocket(sockets), ...wire(transition(2, 'cmd_1', 's1', 'SUCCEEDED'), idle(3)))
+
+  // the rule is gone and the note with it: the banner is the outcome now
+  await waitFor(() => expect(document.querySelectorAll('.approval')).toHaveLength(0))
+  expect(screen.queryByText(/sent, awaiting/i)).toBeNull()
+  expect(screen.getByText('SUCCEEDED')).toBeInTheDocument()
+  expect(screen.getByText('idle')).toBeInTheDocument()
+})
+
+it('Reject posts reject, in the same shape', async () => {
+  const { calls } = boot(replyRes('REJECTED'), pending(2))
+  show({ approvals: [approval()] })
+
+  click('Reject')
+  await waitFor(() => expect(calls.some((c) => c.url.endsWith('/reply'))).toBe(true))
+  expect(calls[0]?.body).toBe('{"reply":"reject"}')
+})
+
+it('already_resolved is information, not an error, and still refetches', async () => {
+  const { calls } = boot(replyRes('REJECTED', 'already_resolved'), pending(2))
+  const refetch = vi.fn()
+  show({ approvals: [approval()], refetch })
+
+  click('Approve')
+  expect(await screen.findByText(/already resolved/i)).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(refetch).toHaveBeenCalledTimes(1)
+  expect(calls.filter((c) => c.url.startsWith('/api/v1/approvals/') && !c.url.includes('state='))).toHaveLength(1)
+})
+
+it('a FAILED reply is announced, and the refetched list no longer holds the rule', async () => {
+  boot(snap(0, [S1]), pending(1, 'per_1'), replyRes('FAILED', 'provider_failed'), pending(2))
+  history.replaceState(null, '', '/#/sessions/s1')
+  render(<App />)
+  await screen.findByRole('button', { name: 'Approve' })
+
+  click('Approve')
+  expect(await screen.findByRole('alert')).toHaveTextContent(/failed/i)
+  // the card goes with the snapshot, and the note stays: the operator still needs to know what failed
+  await waitFor(() => expect(document.querySelectorAll('.approval')).toHaveLength(0))
+  expect(screen.getByRole('alert')).toHaveTextContent('per_1')
+})
+
+it('a 404 reply says not found and still refetches', async () => {
+  const { calls } = boot(err(404, 'no such permission'), pending(2))
+  const refetch = vi.fn()
+  show({ approvals: [approval()], refetch })
+
+  click('Approve')
+  expect(await screen.findByRole('alert')).toHaveTextContent(/not found/i)
+  expect(refetch).toHaveBeenCalledTimes(1)
+})
+
+it.each([400, 413, 415])('a %d reply shows the Node\'s own message, and still refetches', async (status) => {
+  const refetch = vi.fn()
+  boot(err(status, 'nope, not that'), pending(2))
+  show({ approvals: [approval()], refetch })
+
+  click('Approve')
+  expect(await screen.findByRole('alert')).toHaveTextContent('nope, not that')
+  expect(refetch).toHaveBeenCalledTimes(1)
+})
+
+it('a second click while a reply is in flight sends nothing', async () => {
+  const held = gate()
+  const { calls } = boot(held, pending(2))
+  show({ approvals: [approval()] })
+
+  const approve = screen.getByRole('button', { name: 'Approve' })
+  fireEvent.click(approve)
+  fireEvent.click(approve)
+  fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+
+  expect(calls.filter((c) => c.url.endsWith('/reply'))).toHaveLength(1)
+  expect(approve).toBeDisabled()
+  await openGate(() => held.open({ command_id: 'cmd_1', state: 'ACKNOWLEDGED' }))
+  expect(screen.getByText(/sent, awaiting/i)).toBeInTheDocument()
+})
+
+it('a 401 reply tears the shell down and asks for the token again', async () => {
+  boot(snap(0, [S1]), pending(1, 'per_1'), err(401, 'bad token'), err(401, 'bad token'))
+  history.replaceState(null, '', '/#/sessions/s1')
+  render(<App />)
+  await screen.findByRole('button', { name: 'Approve' })
+
+  click('Approve')
+
+  expect(await screen.findByText(/no longer accepted/i)).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+})
+
+it('a slower snapshot behind the one on screen is ignored', async () => {
+  const shown = gate()
+  const slower = gate()
+  const { sockets } = boot(snap(0, [S1]), shown, slower)
+  history.replaceState(null, '', '/#/sessions/s1')
+  render(<App />)
+  await screen.findByText('i18n work')
+
+  await openGate(() => shown.open({ as_of_seq: 10, approvals: [approval()] }))
+  expect(screen.getByText('per_1')).toBeInTheDocument()
+
+  // an asked event is what asks for a new snapshot, and this answer is one the stream outran
+  await fold(lastSocket(sockets), ...wire(asked(1, 's1', {})))
+  await openGate(() => slower.open({ as_of_seq: 8, approvals: [approval({ permission_id: 'per_9' })] }))
+
+  expect(screen.getByText('per_1')).toBeInTheDocument()
+  expect(screen.queryByText('per_9')).toBeNull()
+})
+
+// --- the prompt box -----------------------------------------------------------------------
+
+it('Send posts the prompt verbatim and clears the box on 202', async () => {
+  const { calls } = boot(json(202, {}))
+  show({})
+
+  await userEvent.type(promptBox(), 'hi')
+  fireEvent.click(send())
+
+  await waitFor(() => expect(promptBox()).toHaveValue(''))
+  expect(calls[0]).toMatchObject({
+    url: '/api/v1/sessions/s1/prompt',
+    method: 'POST',
+    body: '{"text":"hi"}',
+  })
+})
+
+it('surrounding spaces are sent as typed, and whitespace alone is never sent', async () => {
+  const { calls } = boot(json(202, {}))
+  show({})
+
+  expect(send()).toBeDisabled()
+  await userEvent.type(promptBox(), '   ')
+  expect(send()).toBeDisabled()
+  fireEvent.click(send())
+  expect(calls).toHaveLength(0)
+
+  await userEvent.type(promptBox(), 'hi')
+  fireEvent.click(send())
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]?.body).toBe('{"text":"   hi"}')
+})
+
+it('a 502 shows the error and keeps the text', async () => {
+  const { calls } = boot(json(502, { error: { code: 'provider_failed', message: 'opencode timed out' } }))
+  show({})
+
+  await userEvent.type(promptBox(), 'hi')
+  fireEvent.click(send())
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(/provider is unavailable/i)
+  expect(promptBox()).toHaveValue('hi')
+  expect(send()).not.toBeDisabled()
+  expect(calls[0]?.url).not.toContain(TOKEN)
+})
+
+it('Send is disabled for the length of the request, and only clears once it lands', async () => {
+  const held = gate()
+  boot(held)
+  show({})
+
+  await userEvent.type(promptBox(), 'hi')
+  fireEvent.click(send())
+  expect(send()).toBeDisabled()
+  expect(promptBox()).toHaveValue('hi') // still the operator's, not sent-and-forgotten
+
+  await openGate(() => held.open({}, 202))
+  expect(promptBox()).toHaveValue('')
+  expect(send()).toBeDisabled() // nothing left to send, which is a different reason to be disabled
+})
+
+// --- abort --------------------------------------------------------------------------------
+
+it('Abort posts, re-enables on 204, and the node.abort event lands in the chronicle', async () => {
+  // Through App, because the last half of this scenario is about the stream, and a directly rendered
+  // screen has no socket: what the operator reads afterwards comes from the log, not from the call.
+  // The 4th entry is the refetch the abort itself triggers: an abort can resolve a pending permission
+  // on the Node, so node.abort asks for a fresh snapshot rather than deriving one here.
+  const { calls, sockets } = boot(
+    snap(0, [S1]),
+    pending(0),
+    new Response(null, { status: 204 }),
+    pending(0),
+  )
+  history.replaceState(null, '', '/#/sessions/s1')
+  render(<App />)
+  await screen.findByRole('button', { name: 'Abort' })
+
+  fireEvent.click(abortBtn())
+  // waitFor on the recorded call, not on the button: Abort is enabled before the click too
+  await waitFor(() => expect(calls.some((c) => c.url === '/api/v1/sessions/s1/abort')).toBe(true))
+  expect(calls.find((c) => c.url === '/api/v1/sessions/s1/abort')?.method).toBe('POST')
+  await waitFor(() => expect(abortBtn()).not.toBeDisabled())
+
+  await fold(lastSocket(sockets), ...wire(frame(1, 'node.abort', 's1', { session_id: 's1' })))
+  expect(document.querySelector('[data-seq="1"]')?.textContent).toContain('Aborted')
+})
+
+it('Abort is available on an idle session, and a 502 says the provider is down', async () => {
+  const { calls } = boot(json(502, { error: { code: 'provider_failed', message: 'opencode unreachable' } }))
+  show({ status: statusOf('s1', 'idle') })
+
+  expect(abortBtn()).not.toBeDisabled()
+  fireEvent.click(abortBtn())
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(/provider is unavailable/i)
+  expect(abortBtn()).not.toBeDisabled()
+  expect(calls[0]?.url).not.toContain(TOKEN)
+  expect(document.body.textContent).not.toContain(TOKEN)
+})
+
+// --- the feed ---------------------------------------------------------------------------
+
+it('shows only this session, in ascending seq, a repeated seq once', () => {
+  show({
+    events: [
+      note(3, 's1', 'third'),
+      note(2, 's1', 'second'),
+      note(2, 's1', 'second'),
+      note(1, 's2', 'other session'),
+    ],
+  })
+
+  expect(seqs()).toEqual(['2', '3'])
+  // two rows, and the JSON of each, exactly once
+  expect(document.body.textContent?.match(/second/g)).toHaveLength(1)
+  expect(document.body.textContent).toContain('third')
+  expect(document.body.textContent).not.toContain('other session')
+})
+
+it('shows the raw permission payload in full, as text', () => {
+  const raw = {
+    tool: 'bash',
+    command: 'npm run db:migrate',
+    args: { argv: ['npm', 'test'], ok: true, quoted: 'say "hi"' },
+    note: 'first\nsecond',
+  }
+  show({ events: [asked(1, 's1', raw)] })
+
+  // exactly design.md's shape: nothing trimmed, nothing summarised
+  expect(document.querySelector('pre')?.textContent).toBe(JSON.stringify(raw, null, 2))
+})
+
+it('keeps XSS-ish payload text literal and builds no element from it', () => {
+  const xss = '<img src=x onerror=alert(1)><script>x()</script>'
+  show({ events: [asked(1, 's1', { tool: 'bash', command: xss })] })
+
+  expect(document.body.textContent).toContain(xss)
+  expect(document.querySelectorAll('img, script')).toHaveLength(0)
+})
+
+it('stamps each entry with a clock time and a word', () => {
+  show({ events: [prompt(1, 's1', 'hi')] })
+
+  expect(document.querySelector('time')?.textContent).toMatch(/^\d{1,2}:\d{2}/)
+  expect(document.querySelector('.entry-label')?.textContent).toBe('Prompt sent')
+})
+
+it('an empty feed says so instead of rendering an empty list', () => {
+  show({ events: [] })
+
+  expect(screen.getByText(/nothing has happened yet/i)).toBeInTheDocument()
+  expect(seqs()).toEqual([])
+})
+
+// --- the result banner ------------------------------------------------------------------
+
+it('with no command yet, the banner shows only the session status', () => {
+  // The status arrives the way the shell delivers it: the reducer has already merged the snapshot
+  // and the events, so the banner reads state.status and nothing re-derives it here.
+  show({ events: [busy(1)], status: statusOf('s1', 'busy') })
+
+  expect(screen.getByText('busy')).toBeInTheDocument()
+  for (const word of ['SUCCEEDED', 'FAILED', 'CANCELLED', 'REJECTED', 'Running']) {
+    expect(screen.queryByText(word)).toBeNull()
+  }
+})
+
+it('SUCCEEDED reads as the outcome beside the session status', () => {
+  show({
+    events: [idle(3), transition(2, 'cmd_1', 's1', 'SUCCEEDED')],
+    status: statusOf('s1', 'idle'),
+    commands: { cmd_1: { state: 'SUCCEEDED', seq: 2 } },
+  })
+
+  expect(screen.getByText('SUCCEEDED')).toBeInTheDocument()
+  expect(screen.getByText('idle')).toBeInTheDocument()
+  expect(screen.getByText('✓')).toBeInTheDocument()
+  expect(screen.queryByText('Running')).toBeNull()
+  expect(screen.queryByText('◐')).toBeNull()
+})
+
+it('an abort that lands CANCELLED reads as cancelled, never as succeeded', () => {
+  show({
+    events: [idle(3), transition(2, 'cmd_1', 's1', 'CANCELLED')],
+    status: statusOf('s1', 'idle'),
+    commands: { cmd_1: { state: 'CANCELLED', seq: 2 } },
+  })
+
+  expect(screen.getByText('CANCELLED')).toBeInTheDocument()
+  expect(screen.queryByText('SUCCEEDED')).toBeNull()
+  expect(screen.getByText('◐')).toBeInTheDocument()
+})
+
+it('a command still running says so in a word instead of echoing the protocol state', () => {
+  show({
+    events: [transition(2, 'cmd_1', 's1', 'EXECUTING')],
+    status: statusOf('s1', 'busy'),
+    commands: { cmd_1: { state: 'EXECUTING', seq: 2 } },
+  })
+
+  expect(screen.getByText('Running')).toBeInTheDocument()
+  expect(screen.queryByText('EXECUTING')).toBeNull()
+  expect(screen.getByText('◐')).toBeInTheDocument()
+})
+
+it('REJECTED already_resolved is information, not an error', () => {
+  show({
+    events: [transition(2, 'cmd_1', 's1', 'REJECTED')],
+    status: statusOf('s1', 'busy'),
+    commands: { cmd_1: { state: 'REJECTED', reason: 'already_resolved', seq: 2 } },
+  })
+
+  expect(screen.getByText('REJECTED')).toBeInTheDocument()
+  expect(screen.getByText(/already resolved/i)).toBeInTheDocument()
+  expect(screen.queryByText('already_resolved')).toBeNull()
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('a FAILED outcome is the one that announces itself, with the reason verbatim', () => {
+  show({
+    events: [transition(2, 'cmd_1', 's1', 'FAILED')],
+    status: statusOf('s1', 'busy'),
+    commands: { cmd_1: { state: 'FAILED', reason: 'provider_failed', seq: 2 } },
+  })
+
+  expect(screen.getByRole('alert')).toBeInTheDocument()
+  expect(screen.getByText('FAILED')).toBeInTheDocument()
+  expect(screen.getByText('×')).toBeInTheDocument()
+  expect(screen.getByText('provider_failed')).toBeInTheDocument()
+})
+
+it('reports this session\'s command and never another session\'s', () => {
+  // The other session's command is the LAST one in the log, so a banner that forgot to scope the
+  // lookup would report FAILED. The reducer keeps every command in one map; only the events say
+  // whose a command is.
+  show({
+    events: [transition(2, 'cmd_1', 's1', 'SUCCEEDED'), transition(3, 'cmd_other', 's2', 'FAILED')],
+    status: statusOf('s1', 'idle'),
+    commands: {
+      cmd_1: { state: 'SUCCEEDED', seq: 2 },
+      cmd_other: { state: 'FAILED', seq: 3 },
+    },
+  })
+
+  expect(screen.getByText('SUCCEEDED')).toBeInTheDocument()
+  expect(screen.queryByText('FAILED')).toBeNull()
+})
+
+it('a session with no status seen shows unknown, with no glyph', () => {
+  show({ events: [prompt(1, 's1', 'hi')] })
+
+  expect(screen.getByText('unknown')).toBeInTheDocument()
+  expect(document.querySelector('.badge .glyph')?.textContent).toBe('')
+})
+
+// --- the route --------------------------------------------------------------------------
+
+it('the session route builds the feed and the banner from the folded history', async () => {
+  boot(snap(0, [S1, S2]), approvalsFor(0, 's1', 0))
+  history.replaceState(null, '', '/#/sessions/s1')
+  render(<App />)
+
+  expect(await screen.findByText('i18n work')).toBeInTheDocument()
+  expect(screen.getByText('src/web')).toBeInTheDocument()
+  expect(screen.getByText(/nothing has happened yet/i)).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('the history lands from seq 0 and the banner and the feed follow it live', async () => {
+  const { calls, sockets } = boot(
+    snap(0, [S1, S2]),
+    approvalsFor(0, 's1', 0),
+    approvalsFor(3, 's1', 0),
+    approvalsFor(3, 's1', 0),
+  )
+  history.replaceState(null, '', '/#/sessions/s1')
+  render(<App />)
+  await screen.findByText('i18n work')
+  expect(sockets[0]?.url).toContain('from_seq=0')
+
+  await fold(
+    lastSocket(sockets),
+    JSON.stringify({
+      seq: 1,
+      ts: '2026-01-01T19:42:00Z',
+      type: 'provider.permission.asked',
+      session_id: 's1',
+      payload: { session_id: 's1', permission_id: 'per_1', raw: { tool: 'bash' } },
+    }),
+    JSON.stringify({
+      seq: 2,
+      ts: '2026-01-01T19:43:00Z',
+      type: 'command.transitioned',
+      session_id: 's1',
+      payload: { command_id: 'cmd_1', kind: 'reply_permission', state: 'SUCCEEDED', permission_id: 'per_1' },
+    }),
+    statusEvent(3, 'idle'),
+  )
+
+  expect(await screen.findByText('SUCCEEDED')).toBeInTheDocument()
+  expect(screen.getByText('idle')).toBeInTheDocument()
+  expect(document.querySelector('pre')?.textContent).toContain('bash')
+  // the approvals snapshot is still the Node's to refresh, so nothing was re-derived here
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+    '/api/v1/approvals?state=pending',
+    '/api/v1/approvals?state=pending',
+  ])
+})
