@@ -42,6 +42,22 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 - `Abort` is atomic; the pending list shows retryable permissions; the slow-consumer
   e2e flake is fixed.
 
+### Phase 1, slice 5 — `p1-hardening` (shipped)
+
+- Provider events and `Abort` now reach every open command of a session, in one
+  transaction (approving two permissions on one session no longer strands the first).
+  `OpenCommandForSession` is gone, replaced by `Store.OpenCommands`.
+- The unobserved defaults are pinned by tests (server header/idle timeouts, WS write
+  timeout and ping interval, the 30 s provider and 10 s recovery deadlines); the
+  adapter's `tracker.busy` is pruned on idle.
+- `TSUKURU_ALLOWED_ORIGINS` is validated (exit 2), the SQLite file is created at 0600,
+  and a source-scan test fails on `InsecureSkipVerify` or a wildcard origin pattern.
+- `session.error` skips an open command that has no legal edge to `FAILED` instead of
+  rolling back the whole ingest.
+- Decisions recorded: `Service.mu` across provider calls is documented, not narrowed;
+  there is no `Service.Cancel` (`Abort` is the cancel); the non-loopback bind moves to
+  Phase 2.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -54,9 +70,8 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
    spec, then archive. The runtime ledger still holds one interrupted attempt for
    `p0-web-ui`.
 2. **Sync local `main`.** Local `main` is at `26f3dd1`; `origin/main` is `e37032b`.
-3. **Phantom modified files.** `git status` lists ~15 files as modified while `git diff`
-   is empty (`core.autocrlf=true` against `eol=lf`). Suggested fix, your call:
-   `git config core.autocrlf false` then `git add --renormalize .`.
+3. ~~Phantom modified files~~ — resolved. The contents were byte-identical to `HEAD`;
+   git only held stale index metadata, and `git add -u` cleared it.
 4. **Prune merged branches** (`feat/p0-*`, `feat/p1-*`, `fix/*`, `chore/*`).
 5. **Never verified live (user-owned):** a browser pass against a real OpenCode, and the
    gated `TSUKURU_OPENCODE_LIVE=1` smoke test. Both are needed to settle the unknowns
@@ -73,7 +88,8 @@ Order is by dependency. Each row becomes one SDD change.
 
 | # | Change (working name) | Scope | Why this position |
 |---|---|---|---|
-| 1 | `p1-hardening` | `OpenCommandForSession` still returns only the newest open command per session (mis-routes two concurrent commands); `tracker.busy` in the OpenCode adapter is never pruned; tests that pin the defaults (write timeout, ping interval, POST/recovery timeouts); `Service.mu` is held across `Abort` provider calls (queue depth × 30 s worst case); user-initiated `Service.Cancel`; `session.error` missed during a disconnect resyncs as success; opt-in non-loopback bind | small, removes known sharp edges before more features land |
+| 1 | ~~`p1-hardening`~~ | shipped (see Done) | — |
+| 1b | `p1-resync-errors` | a `session.error` missed during an SSE disconnect resyncs as success, and startup recovery has the same blind spot; the only candidate signal is `GET /session/{id}/message` `info.error`, whose shape was never verified live — run the live smoke first | split out of hardening: needs real OpenCode evidence |
 | 2 | `p1-command-ledger` | full command lifecycle persistence, idempotency keys, correlation/causation ids on every event, command/result tracing | the base for read models, replay and remote clients |
 | 3 | `p1-projects` | populate `project_id` (today always NULL; the correct source is the per-frame project in OpenCode `/global/event`), project-first organisation in API and UI | needs the ledger's ids; unlocks Phase 2 navigation |
 | 4 | `p1-identity-auth` | machine identity, real authentication replacing the static token, session persistence, process tracking | prerequisite for any remote access |
@@ -90,7 +106,9 @@ while the Node was down); `RecoveryTimeout` stays a struct field (decided: no en
 Tailscale connectivity, remote browser access, device identity and pairing, secure
 authentication, remote command execution, reconnect and sync. Tailscale gives network
 identity, not application authorisation, so pairing stays required. Depends on
-`p1-identity-auth`. Includes the packaging question deferred from Phase 0 (`go:embed`
+`p1-identity-auth`. Also owns the opt-in non-loopback bind (deferred from hardening: it
+touches the Host allowlist, CSP and printed URL, and would put a static token on plain
+HTTP). Includes the packaging question deferred from Phase 0 (`go:embed`
 of the web build, or keep serving from a directory).
 
 ### Phase 3 — desktop
@@ -138,4 +156,5 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p0-opencode-adapter` | #593 |
 | `p0-node-api` | #611 |
 | `p1-atomic-recovery` | #661 |
+| `p1-hardening` | proposal #664, spec #665, design #666, tasks #667, verify #675 (archive report follows the PR merge) |
 | `p0-web-ui` | none yet (proposal #612, spec #613, design #614, tasks #615) |
