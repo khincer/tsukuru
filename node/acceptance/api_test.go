@@ -419,7 +419,8 @@ func TestE2EAbort(t *testing.T) {
 }
 
 // With a command open (the fake's reply releases nothing, so it stays ACKNOWLEDGED) abort
-// cancels it before node.abort; the provider's late session.error changes no command.
+// records node.abort, then cancels it citing that row; the provider's late session.error
+// changes no command.
 func TestE2EAbortCancelsOpenCommand(t *testing.T) {
 	r := newRig(t)
 	r.fk.OnReply = func(c fake.Call) ([]provider.Event, error) { return nil, nil }
@@ -435,12 +436,15 @@ func TestE2EAbortCancelsOpenCommand(t *testing.T) {
 	}
 	fs := ws.until(typed("provider.session.status")) // the abort's idle: the last event of this abort
 	want := []string{"command.transitioned:REQUESTED", "command.transitioned:ACCEPTED", "command.transitioned:DISPATCHED",
-		"command.transitioned:ACKNOWLEDGED", "command.transitioned:CANCELLED", "node.abort", "provider.session.error", "provider.session.status"}
+		"command.transitioned:ACKNOWLEDGED", "node.abort", "command.transitioned:CANCELLED", "provider.session.error", "provider.session.status"}
 	if got := labels(fs); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got  %v\nwant %v", got, want)
 	}
-	if fs[4].Reason != "aborted" {
-		t.Fatalf("CANCELLED reason %q, want aborted", fs[4].Reason)
+	if fs[5].Reason != "aborted" {
+		t.Fatalf("CANCELLED reason %q, want aborted", fs[5].Reason)
+	}
+	if fs[5].CausationID != fs[4].Seq {
+		t.Fatalf("CANCELLED cites seq %d, want the node.abort row, seq %d", fs[5].CausationID, fs[4].Seq)
 	}
 	// CANCELLED with no recorded reply settles nothing: still listed, so it can be retried
 	if _, apps := n.approvals(t); len(apps) != 1 || apps[0].PermissionID != "p1" || apps[0].CommandState != "CANCELLED" {
@@ -451,8 +455,9 @@ func TestE2EAbortCancelsOpenCommand(t *testing.T) {
 	}
 }
 
-// Two open approval commands on one session: one abort cancels both before node.abort and
-// both stay listed (retryable), where the old newest-only routing cancelled one.
+// Two open approval commands on one session: one abort records node.abort and cancels both,
+// each citing it, and both stay listed (retryable), where the old newest-only routing
+// cancelled one.
 func TestE2EAbortCancelsAllOpenCommands(t *testing.T) {
 	r := newRig(t)
 	r.fk.OnReply = func(c fake.Call) ([]provider.Event, error) { return nil, nil }
@@ -470,9 +475,15 @@ func TestE2EAbortCancelsAllOpenCommands(t *testing.T) {
 	}
 	fs := ws.until(typed("provider.session.status")) // the abort's idle: the last event of this abort
 	got := labels(fs)
-	want := []string{"command.transitioned:CANCELLED", "command.transitioned:CANCELLED", "node.abort", "provider.session.error", "provider.session.status"}
+	want := []string{"node.abort", "command.transitioned:CANCELLED", "command.transitioned:CANCELLED", "provider.session.error", "provider.session.status"}
 	if len(got) < len(want) || !reflect.DeepEqual(got[len(got)-len(want):], want) {
 		t.Fatalf("got %v\nwant it to end with %v", got, want)
+	}
+	tail := fs[len(fs)-len(want):]
+	for _, c := range tail[1:3] {
+		if c.CausationID != tail[0].Seq {
+			t.Fatalf("CANCELLED seq %d cites %d, want the node.abort row, seq %d", c.Seq, c.CausationID, tail[0].Seq)
+		}
 	}
 	if _, apps := n.approvals(t); len(apps) != 2 || apps[0].CommandState != "CANCELLED" || apps[1].CommandState != "CANCELLED" {
 		t.Fatalf("approvals after the abort: %+v, want both CANCELLED", apps)

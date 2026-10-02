@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,7 +31,57 @@ func newService(t *testing.T, p provider.Provider) (*Service, *events.Store) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	t.Cleanup(func() { auditLog(t, st) }) // registered last, so it runs before st.Close
 	return New(st, p, func() time.Time { return time.Unix(0, 0) }), st
+}
+
+// auditLog fails t for every row auditProblems finds: the mechanical invariant behind every
+// test that builds its Service with newService.
+func auditLog(t *testing.T, st *events.Store) {
+	t.Helper()
+	for _, p := range auditProblems(st) {
+		t.Error("audit: " + p)
+	}
+}
+
+// auditProblems lists the rows that break the invariant: provider telemetry carries no ids, a
+// command row cites an earlier row, node.prompt / node.abort open an operation (an op- id, no
+// cause) and a node.error closes one (the same op id, citing the node.prompt / node.abort row).
+func auditProblems(st *events.Store) (out []string) {
+	evs, err := st.Read(ctx, 0)
+	if err != nil { // ponytail: a store the test closed cannot be read back, so it goes unaudited
+		return nil
+	}
+	bySeq := map[int64]events.Event{}
+	for _, e := range evs {
+		bySeq[e.Seq] = e
+	}
+	for _, e := range evs {
+		switch {
+		case e.Type == "node.prompt" || e.Type == "node.abort":
+			if !opIDRe.MatchString(e.CorrelationID) || e.CausationID != 0 {
+				out = append(out, fmt.Sprintf("seq %d %s corr=%q cause=%d, want an op- id and no cause", e.Seq, e.Type, e.CorrelationID, e.CausationID))
+			}
+		case e.Type == "node.error":
+			op := bySeq[e.CausationID]
+			if !opIDRe.MatchString(e.CorrelationID) || e.CausationID <= 0 || e.CausationID >= e.Seq ||
+				(op.Type != "node.prompt" && op.Type != "node.abort") || op.CorrelationID != e.CorrelationID {
+				out = append(out, fmt.Sprintf("seq %d node.error corr=%q cites %d (%s), want an op- id and the node.prompt / node.abort row of that op", e.Seq, e.CorrelationID, e.CausationID, op.Type))
+			}
+		case strings.HasPrefix(e.Type, "provider."):
+			if e.CorrelationID != "" || e.CausationID != 0 {
+				out = append(out, fmt.Sprintf("seq %d %s carries ids corr=%q cause=%d", e.Seq, e.Type, e.CorrelationID, e.CausationID))
+			}
+		case e.Type == transitioned:
+			var p payload
+			if err := json.Unmarshal(e.Payload, &p); err != nil {
+				out = append(out, fmt.Sprintf("seq %d payload: %v", e.Seq, err))
+			} else if e.CausationID <= 0 || e.CausationID >= e.Seq {
+				out = append(out, fmt.Sprintf("seq %d %s %s cites %d, want 0 < cause < seq", e.Seq, e.CorrelationID, p.State, e.CausationID))
+			}
+		}
+	}
+	return out
 }
 
 func types(t *testing.T, st *events.Store) (out []string) {
@@ -142,20 +194,123 @@ func TestStepRefusesIllegalTransition(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &cmd{payload: payload{CommandID: "c1", State: tc.from}, session: "s1"}
 			before := len(types(t, st))
-			if err := svc.step(ctx, nil, c, tc.to, nil); err == nil {
+			if err := svc.step(ctx, nil, c, tc.to, 1, nil); err == nil {
 				t.Fatalf("%s -> %s: no error", tc.from, tc.to)
 			}
 			if got := len(types(t, st)); got != before {
 				t.Fatalf("%d events appended on a refused transition", got-before)
 			}
-			if c.State != tc.from {
-				t.Fatalf("state %s, want unchanged %s", c.State, tc.from)
+			if c.State != tc.from || c.lastSeq != 0 {
+				t.Fatalf("state %s lastSeq %d, want unchanged %s and 0", c.State, c.lastSeq, tc.from)
 			}
 		})
 	}
-	c := &cmd{payload: payload{CommandID: "c1", State: Requested}, session: "s1"} // a legal edge still writes
-	if err := svc.step(ctx, nil, c, Accepted, nil); err != nil || c.State != Accepted || len(types(t, st)) != 1 {
+	// a legal edge still writes, citing the row it reacts to, and remembers its own seq
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	c := &cmd{payload: payload{CommandID: "c1", State: Requested}, session: "s1"}
+	if err := svc.step(ctx, nil, c, Accepted, 1, nil); err != nil || c.State != Accepted || len(types(t, st)) != 2 {
 		t.Fatalf("legal step: err=%v state=%s events=%v", err, c.State, types(t, st))
+	}
+	if got := links(t, st, "c1"); !reflect.DeepEqual(got, []link{{Accepted, 2, 1}}) || c.lastSeq != 2 {
+		t.Fatalf("rows %+v lastSeq %d, want ACCEPTED seq 2 citing 1 and lastSeq 2", got, c.lastSeq)
+	}
+}
+
+// A step whose write fails leaves the command exactly as it was: same state, same lastSeq.
+func TestStepKeepsLastSeqWhenWriteFails(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	c := &cmd{payload: payload{CommandID: "c1", State: Requested}, session: "s1"}
+	if err := svc.step(ctx, nil, c, Accepted, 1, nil); err != nil || c.lastSeq != 2 {
+		t.Fatalf("first step: err=%v lastSeq=%d, want nil and 2", err, c.lastSeq)
+	}
+	st.Close() // every append now fails
+	if err := svc.step(ctx, nil, c, Dispatched, c.lastSeq, nil); err == nil {
+		t.Fatal("step on a closed store: no error")
+	}
+	if c.State != Accepted || c.lastSeq != 2 {
+		t.Fatalf("state %s lastSeq %d after a failed write, want ACCEPTED and 2", c.State, c.lastSeq)
+	}
+}
+
+// step cites exactly the cause it is given: 0 stays NULL even when the command already has a
+// lastSeq. A fallback to lastSeq would hide a caller that forgot its cause behind a chain link.
+// The Service is built by hand: newService's audit would reject the row on purpose.
+func TestStepCauseZeroIsNotAFallback(t *testing.T) {
+	st, err := events.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := New(st, fake.New(), func() time.Time { return time.Unix(0, 0) })
+	c := &cmd{payload: payload{CommandID: "c1", State: Dispatched}, session: "s1", lastSeq: 7}
+	if err := svc.step(ctx, nil, c, Acknowledged, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := links(t, st, "c1"); !reflect.DeepEqual(got, []link{{Acknowledged, 1, 0}}) || c.lastSeq != 1 {
+		t.Fatalf("rows %+v lastSeq %d, want ACKNOWLEDGED seq 1 with NULL cause and lastSeq 1", got, c.lastSeq)
+	}
+}
+
+// The audit has to see what it guards: a log with broken rows among good ones reports
+// exactly the broken ones.
+func TestAuditFindsBrokenRows(t *testing.T) {
+	st, err := events.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rowR := func(typ, corr string, cause int64, s State, reason string) {
+		b, _ := json.Marshal(payload{CommandID: "c1", State: s, Reason: reason})
+		if _, err := st.Append(ctx, nil, events.Event{TS: "t", Type: typ, SessionID: "s1", CorrelationID: corr, CausationID: cause, Payload: b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row := func(typ, corr string, cause int64, s State) { rowR(typ, corr, cause, s, "") }
+	row("provider.session.status", "", 0, "")          // 1 ok
+	row("provider.permission.asked", "x", 0, "")       // 2 correlated telemetry
+	row("provider.permission.replied", "", 1, "")      // 3 caused telemetry
+	row(transitioned, "c1", 1, Requested)              // 4 ok
+	row(transitioned, "c1", 0, Accepted)               // 5 no cause
+	row(transitioned, "c1", 6, Dispatched)             // 6 cites itself
+	row(transitioned, "c1", 9, Dispatched)             // 7 cites a later row
+	row(transitioned, "c1", 4, Rejected)               // 8 ok
+	row(transitioned, "c1", 0, Acknowledged)           // 9 no cause: every state is held to the rule
+	row(transitioned, "c1", 0, Executing)              // 10 no cause
+	row(transitioned, "c1", 0, Succeeded)              // 11 no cause
+	row(transitioned, "c1", 0, Failed)                 // 12 no cause
+	row(transitioned, "c1", 8, Acknowledged)           // 13 ok
+	rowR(transitioned, "c1", 0, Cancelled, "aborted")  // 14 no cause: Abort's rows are held to the rule too
+	rowR(transitioned, "c1", 13, Cancelled, "aborted") // 15 ok
+	const opA, opB = "op-0123456789abcdef", "op-aaaaaaaaaaaaaaaa"
+	row("node.prompt", opA, 0, "")                   // 16 ok
+	row("node.prompt", "", 0, "")                    // 17 no op id
+	row("node.prompt", opA, 3, "")                   // 18 an operation has no cause
+	row("node.abort", "op-xyz", 0, "")               // 19 malformed op id
+	row("node.abort", "op-0123456789ABCDEF", 0, "")  // 20 op id is lowercase hex
+	row("node.abort", opB, 0, "")                    // 21 ok
+	row("node.error", opA, 16, "")                   // 22 ok: cites its node.prompt
+	row("node.error", opA, 0, "")                    // 23 no cause
+	row("node.error", opA, 24, "")                   // 24 cites itself
+	row("node.error", "op-bbbbbbbbbbbbbbbb", 16, "") // 25 cites the node.prompt of another op
+	row("node.error", "", 16, "")                    // 26 no op id
+	row("node.error", opA, 22, "")                   // 27 cites a node.error, not an operation
+	row("node.error", opB, 21, "")                   // 28 ok: cites its node.abort
+	row("node.error", opB, 30, "")                   // 29 cites a later row
+	got := auditProblems(st)
+	wantSeqs := []string{"seq 2 ", "seq 3 ", "seq 5 ", "seq 6 ", "seq 7 ", "seq 9 ", "seq 10 ", "seq 11 ", "seq 12 ", "seq 14 ",
+		"seq 17 ", "seq 18 ", "seq 19 ", "seq 20 ", "seq 23 ", "seq 24 ", "seq 25 ", "seq 26 ", "seq 27 ", "seq 29 "}
+	for i, seq := range wantSeqs {
+		if i >= len(got) || !strings.HasPrefix(got[i], seq) {
+			t.Fatalf("problems %q, want exactly rows %s", got, wantSeqs)
+		}
+	}
+	if len(got) != len(wantSeqs) {
+		t.Fatalf("problems %q, want exactly rows %s", got, wantSeqs)
 	}
 }
 
@@ -242,6 +397,87 @@ func TestApproveWakesChanged(t *testing.T) {
 	}
 }
 
+// link is one command.transitioned row: the state it wrote, its own seq and the seq it cites.
+type link struct {
+	state      State
+	seq, cause int64
+}
+
+// links returns the transition rows of cmdID in log order.
+func links(t *testing.T, st *events.Store, cmdID string) (out []link) {
+	t.Helper()
+	evs, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Type != transitioned || e.CorrelationID != cmdID {
+			continue
+		}
+		var p payload
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, link{p.State, e.Seq, e.CausationID})
+	}
+	return out
+}
+
+// Approve's rows form a chain: REQUESTED cites the permission.asked row, every later row
+// the command's previous one, including the rows written after the provider call.
+func TestApproveCausationChain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*fake.Fake)
+		want  []State
+	}{
+		{"acknowledged", func(*fake.Fake) {}, []State{Requested, Accepted, Dispatched, Acknowledged}},
+		{"rejected by the log", func(f *fake.Fake) {}, []State{Requested, Rejected}},
+		{"rejected by the provider", func(f *fake.Fake) { f.ResolveExternally("p1") }, []State{Requested, Accepted, Dispatched, Rejected}},
+		{"failed by the provider", func(f *fake.Fake) {
+			f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+		}, []State{Requested, Accepted, Dispatched, Failed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New()
+			svc, st := newService(t, f)
+			f.Ask("s1", "p1")
+			// an earlier row keeps the asked seq from being 1 by coincidence
+			if err := svc.Ingest(ctx, provider.Event{Type: provider.SessionStatus, SessionID: "s2", Raw: []byte(`{"status":{"type":"busy"}}`)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "rejected by the log" { // the log already holds a reply for p1
+				if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "p1"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			asked, ok, err := st.FindByPermission(ctx, "provider.permission.asked", "p1")
+			if err != nil || !ok || asked.Seq != 2 {
+				t.Fatalf("asked row %+v ok=%v err=%v, want seq 2", asked, ok, err)
+			}
+			tc.setup(f)
+			id, err := svc.Approve(ctx, "p1", provider.Once)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := links(t, st, id)
+			if len(got) != len(tc.want) {
+				t.Fatalf("rows %+v, want states %v", got, tc.want)
+			}
+			prev := asked.Seq
+			for i, l := range got {
+				if l.state != tc.want[i] || l.cause != prev {
+					t.Fatalf("row %d = %+v, want state %s citing seq %d\nall rows %+v", i, l, tc.want[i], prev, got)
+				}
+				prev = l.seq
+			}
+		})
+	}
+}
+
 // payloads returns the payload of every event of typ, in order.
 func payloads(t *testing.T, st *events.Store, typ string) (out []string) {
 	t.Helper()
@@ -301,6 +537,100 @@ func TestPromptProviderError(t *testing.T) {
 	}
 	if got := payloads(t, st, "node.error"); len(got) != 1 || got[0] != `{"message":"boom","op":"prompt","session_id":"s1"}` {
 		t.Fatalf("node.error payload %v", got)
+	}
+}
+
+// opIDRe is the operation id of a node.prompt / node.abort row and of the node.error it leads to.
+var opIDRe = regexp.MustCompile(`^op-[0-9a-f]{16}$`)
+
+// rowsOf returns the rows of one type, in seq order.
+func rowsOf(t *testing.T, st *events.Store, typ string) (out []events.Event) {
+	t.Helper()
+	evs, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Type == typ {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// byCorr is the lookup ix_corr serves, as a filter over the whole log: every row of one
+// correlation id, in ascending seq. (There is no Store.ByCorrelation until p1-command-trace.)
+func byCorr(t *testing.T, st *events.Store, corr string) (out []events.Event) {
+	t.Helper()
+	evs, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.CorrelationID == corr {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// Each Prompt gets its own operation id, stored as the correlation id of its node.prompt row,
+// which has no cause and an unchanged payload.
+func TestPromptOpID(t *testing.T) {
+	f := fake.New()
+	f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, nil }
+	svc, st := newService(t, f)
+	for _, text := range []string{"one", "two"} {
+		if err := svc.Prompt(ctx, "s1", text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := rowsOf(t, st, "node.prompt")
+	if len(rows) != 2 {
+		t.Fatalf("%d node.prompt rows, want 2", len(rows))
+	}
+	for i, r := range rows {
+		if !opIDRe.MatchString(r.CorrelationID) || r.CausationID != 0 {
+			t.Fatalf("node.prompt seq %d corr %q cause %d, want an op- id and NULL cause", r.Seq, r.CorrelationID, r.CausationID)
+		}
+		if want := fmt.Sprintf(`{"session_id":"s1","text":%q}`, []string{"one", "two"}[i]); string(r.Payload) != want {
+			t.Fatalf("payload %s, want %s unchanged", r.Payload, want)
+		}
+	}
+	if rows[0].CorrelationID == rows[1].CorrelationID {
+		t.Fatalf("two prompts share the op id %q", rows[0].CorrelationID)
+	}
+}
+
+// A failed SendPrompt records node.error under the SAME op id as its node.prompt, citing it; the
+// next prompt starts a new operation. A lookup by that id returns both rows in ascending seq.
+func TestPromptFailureSharesOpID(t *testing.T) {
+	f := fake.New()
+	f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+	svc, st := newService(t, f)
+	for range 2 {
+		if err := svc.Prompt(ctx, "s1", "hi"); !errors.Is(err, ErrProvider) {
+			t.Fatalf("got %v, want ErrProvider", err)
+		}
+	}
+	prompts, errs := rowsOf(t, st, "node.prompt"), rowsOf(t, st, "node.error")
+	if len(prompts) != 2 || len(errs) != 2 {
+		t.Fatalf("%d node.prompt and %d node.error rows, want 2 and 2", len(prompts), len(errs))
+	}
+	for i, p := range prompts {
+		e := errs[i]
+		if !opIDRe.MatchString(e.CorrelationID) || e.CorrelationID != p.CorrelationID {
+			t.Fatalf("node.error corr %q, want the node.prompt op id %q", e.CorrelationID, p.CorrelationID)
+		}
+		if e.CausationID != p.Seq {
+			t.Fatalf("node.error cites seq %d, want the node.prompt row, seq %d", e.CausationID, p.Seq)
+		}
+		if got := byCorr(t, st, p.CorrelationID); len(got) != 2 || got[0].Seq != p.Seq || got[1].Seq != e.Seq {
+			t.Fatalf("rows of %s: %+v, want node.prompt seq %d then node.error seq %d", p.CorrelationID, got, p.Seq, e.Seq)
+		}
+	}
+	if prompts[0].CorrelationID == prompts[1].CorrelationID {
+		t.Fatalf("two failing prompts share the op id %q", prompts[0].CorrelationID)
 	}
 }
 
@@ -367,6 +697,25 @@ func ackCommand(t *testing.T, svc *Service, f *fake.Fake) string {
 	return id
 }
 
+// abortSeq is the seq of the node.abort row written after head; it fails unless there is exactly one.
+func abortSeq(t *testing.T, st *events.Store, head int64) (seq int64) {
+	t.Helper()
+	evs, err := st.Read(ctx, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range evs {
+		if e.Type == "node.abort" {
+			seq, n = e.Seq, n+1
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d node.abort rows after seq %d, want exactly 1", n, head)
+	}
+	return seq
+}
+
 func TestAbortOrder(t *testing.T) {
 	f := fake.New()
 	var st *events.Store
@@ -377,8 +726,8 @@ func TestAbortOrder(t *testing.T) {
 	if err := svc.Abort(ctx, "s1"); err != nil {
 		t.Fatal(err)
 	}
-	// when the provider was called, CANCELLED and node.abort were already in the log, in that order
-	if len(atAbort) != before+2 || !reflect.DeepEqual(atAbort[before:], []string{"command.transitioned", "node.abort"}) {
+	// when the provider was called, node.abort and CANCELLED were already in the log, in that order
+	if len(atAbort) != before+2 || !reflect.DeepEqual(atAbort[before:], []string{"node.abort", "command.transitioned"}) {
 		t.Fatalf("log at provider Abort: %v (before: %d)", atAbort, before)
 	}
 	last, _, _ := st.Latest(ctx, id)
@@ -387,6 +736,7 @@ func TestAbortOrder(t *testing.T) {
 	if pl.State != Cancelled || pl.Reason != "aborted" {
 		t.Fatalf("command %+v, want CANCELLED aborted", pl)
 	}
+	wantCites(t, id, newRows(links(t, st, id), int64(before)), abortSeq(t, st, int64(before)), []State{Cancelled})
 	if n := len(f.Calls); n == 0 || f.Calls[n-1] != (fake.Call{Method: "Abort", SessionID: "s1"}) {
 		t.Fatalf("calls %+v", f.Calls)
 	}
@@ -402,6 +752,63 @@ func TestAbortOrder(t *testing.T) {
 	}
 	if got := payloads(t, st2, "node.error"); len(got) != 1 || got[0] != `{"message":"boom","op":"abort","session_id":"s1"}` {
 		t.Fatalf("node.error payload %v", got)
+	}
+}
+
+// Each Abort gets its own operation id on its node.abort row (NULL cause, payload unchanged); the
+// CANCELLED rows it writes keep the command id as their correlation.
+func TestAbortOpID(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	id := ackCommand(t, svc, f)
+	for range 2 { // the first cancels the open command, the second has none
+		if err := svc.Abort(ctx, "s1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := rowsOf(t, st, "node.abort")
+	if len(rows) != 2 {
+		t.Fatalf("%d node.abort rows, want 2", len(rows))
+	}
+	for _, r := range rows {
+		if !opIDRe.MatchString(r.CorrelationID) || r.CausationID != 0 || string(r.Payload) != `{"session_id":"s1"}` {
+			t.Fatalf("node.abort seq %d corr %q cause %d payload %s, want an op- id, NULL cause and the unchanged payload", r.Seq, r.CorrelationID, r.CausationID, r.Payload)
+		}
+	}
+	if rows[0].CorrelationID == rows[1].CorrelationID {
+		t.Fatalf("two aborts share the op id %q", rows[0].CorrelationID)
+	}
+	if got := byCorr(t, st, rows[0].CorrelationID); len(got) != 1 {
+		t.Fatalf("rows of %s: %+v, want only its node.abort (CANCELLED keeps the command id)", rows[0].CorrelationID, got)
+	}
+	if last, _, _ := st.Latest(ctx, id); last.CorrelationID != id || last.CausationID != rows[0].Seq {
+		t.Fatalf("CANCELLED corr %q cites %d, want %q citing the node.abort row, seq %d", last.CorrelationID, last.CausationID, id, rows[0].Seq)
+	}
+}
+
+// A provider Abort failure after the commit records node.error under the op id of that node.abort
+// row, citing it (not the CANCELLED row written after it).
+func TestAbortProviderFailureSharesOpID(t *testing.T) {
+	f := fake.New()
+	boom := errors.New("boom")
+	svc, st := newService(t, abortProbe{Fake: f, err: boom})
+	ackCommand(t, svc, f)
+	if err := svc.Abort(ctx, "s1"); !errors.Is(err, ErrProvider) || !errors.Is(err, boom) {
+		t.Fatalf("got %v, want ErrProvider wrapping boom", err)
+	}
+	aborts, errs := rowsOf(t, st, "node.abort"), rowsOf(t, st, "node.error")
+	if len(aborts) != 1 || len(errs) != 1 {
+		t.Fatalf("%d node.abort and %d node.error rows, want 1 and 1", len(aborts), len(errs))
+	}
+	a, e := aborts[0], errs[0]
+	if !opIDRe.MatchString(e.CorrelationID) || e.CorrelationID != a.CorrelationID {
+		t.Fatalf("node.error corr %q, want the node.abort op id %q", e.CorrelationID, a.CorrelationID)
+	}
+	if e.CausationID != a.Seq {
+		t.Fatalf("node.error cites seq %d, want the node.abort row, seq %d", e.CausationID, a.Seq)
+	}
+	if got := byCorr(t, st, a.CorrelationID); len(got) != 2 || got[0].Seq != a.Seq || got[1].Seq != e.Seq {
+		t.Fatalf("rows of %s: %+v, want node.abort seq %d then node.error seq %d", a.CorrelationID, got, a.Seq, e.Seq)
 	}
 }
 
@@ -808,13 +1215,25 @@ func crashThrough(t *testing.T, svc *Service, f *fake.Fake, pid string, chain ..
 		t.Fatal(err)
 	}
 	id := "cmd-" + pid
-	c := &cmd{payload{CommandID: id, Kind: kind, PermissionID: pid, Reply: provider.Once}, "s1"}
+	stepAll(t, svc, &cmd{payload: payload{CommandID: id, Kind: kind, PermissionID: pid, Reply: provider.Once}, session: "s1"}, chain)
+	return id
+}
+
+// stepAll walks c through chain as Approve does: the first row cites the permission.asked
+// row of its permission (read outside a transaction), each later one the previous row.
+func stepAll(t *testing.T, svc *Service, c *cmd, chain []State) {
+	t.Helper()
+	asked, ok, err := svc.store.FindByPermission(ctx, "provider.permission.asked", c.PermissionID)
+	if err != nil || !ok {
+		t.Fatalf("no permission.asked row for %s: ok=%v err=%v", c.PermissionID, ok, err)
+	}
+	cause := asked.Seq
 	for _, to := range chain {
-		if err := svc.step(ctx, nil, c, to, nil); err != nil {
+		if err := svc.step(ctx, nil, c, to, cause, nil); err != nil {
 			t.Fatal(err)
 		}
+		cause = c.lastSeq
 	}
-	return id
 }
 
 // idleAt flips the fake's status for sid to idle without ingesting the event, the way a
@@ -1391,18 +1810,18 @@ func TestApproveNeverRetriesSucceeded(t *testing.T) {
 	}
 }
 
-// Abort writes CANCELLED and node.abort in one transaction: a fault between them leaves
-// neither row and no provider call, and a clean run adds exactly those two rows, adjacent.
-// Changed() cannot show a second commit (both land before it is read), so the fault
-// subtest is what pins "one commit".
+// Abort writes node.abort and CANCELLED in one transaction: a fault after the writes and
+// before the commit leaves neither row and no provider call, and a clean run adds exactly
+// those two rows, adjacent, the CANCELLED one citing node.abort. Changed() cannot show a
+// second commit (both land before it is read), so the fault subtest is what pins "one commit".
 func TestAbortIsAtomic(t *testing.T) {
-	t.Run("a fault between the two writes leaves neither", func(t *testing.T) {
+	t.Run("fault before commit leaves nothing", func(t *testing.T) {
 		f := fake.New()
 		svc, st := newService(t, f)
 		id := ackCommand(t, svc, f)
 		before, calls := types(t, st), len(f.Calls)
 		woken := st.Changed()
-		boom := errors.New("fault between CANCELLED and node.abort")
+		boom := errors.New("fault before commit")
 		svc.injectFault = func() error { return boom }
 		if err := svc.Abort(ctx, "s1"); !errors.Is(err, boom) {
 			t.Fatalf("Abort = %v, want the injected fault", err)
@@ -1420,10 +1839,10 @@ func TestAbortIsAtomic(t *testing.T) {
 			t.Fatal("the rolled-back Abort woke a Changed waiter")
 		}
 	})
-	t.Run("a clean run adds exactly two adjacent rows", func(t *testing.T) {
+	t.Run("node.abort then CANCELLED citing it", func(t *testing.T) {
 		f := fake.New()
 		svc, st := newService(t, f)
-		ackCommand(t, svc, f)
+		id := ackCommand(t, svc, f)
 		head, err := st.Head(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -1433,9 +1852,10 @@ func TestAbortIsAtomic(t *testing.T) {
 			t.Fatal(err)
 		}
 		evs, _ := st.ReadN(ctx, head, 10)
-		if len(evs) != 2 || evs[0].Type != "command.transitioned" || evs[1].Type != "node.abort" || evs[1].Seq != evs[0].Seq+1 {
-			t.Fatalf("Abort appended %+v, want CANCELLED then node.abort, adjacent", evs)
+		if len(evs) != 2 || evs[0].Type != "node.abort" || evs[1].Type != "command.transitioned" || evs[1].Seq != evs[0].Seq+1 {
+			t.Fatalf("Abort appended %+v, want node.abort then CANCELLED, adjacent", evs)
 		}
+		wantCites(t, id, newRows(links(t, st, id), head), evs[0].Seq, []State{Cancelled})
 		if !isClosed(woken) {
 			t.Fatal("the Abort transaction never woke Changed")
 		}
@@ -1457,12 +1877,7 @@ func seedCmd(t *testing.T, svc *Service, sid, pid string, chain ...State) string
 		t.Fatal(err)
 	}
 	id := "cmd-" + pid
-	c := &cmd{payload{CommandID: id, Kind: kind, PermissionID: pid, Reply: provider.Once}, sid}
-	for _, to := range chain {
-		if err := svc.step(ctx, nil, c, to, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
+	stepAll(t, svc, &cmd{payload: payload{CommandID: id, Kind: kind, PermissionID: pid, Reply: provider.Once}, session: sid}, chain)
 	return id
 }
 
@@ -1665,8 +2080,8 @@ func TestIngestFaultOnSecondCommandRollsBack(t *testing.T) {
 	}
 }
 
-// Abort cancels every open command and records node.abort in one commit; the provider is
-// called once, only after that commit.
+// Abort records node.abort, then cancels every open command citing it, in one commit; the
+// provider is called once, only after that commit.
 func TestAbortCancelsAllOpen(t *testing.T) {
 	var st *events.Store
 	var head int64
@@ -1680,22 +2095,24 @@ func TestAbortCancelsAllOpen(t *testing.T) {
 	if err := svc.Abort(ctx, "s1"); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"command.transitioned:CANCELLED", "command.transitioned:CANCELLED", "node.abort"}
+	want := []string{"node.abort", "command.transitioned:CANCELLED", "command.transitioned:CANCELLED"}
 	wantRows(t, atAbort, want...)
 	wantRows(t, delta(t, st, head), want...)
 	if aborts != 1 || !isClosed(woken) {
 		t.Fatalf("provider Abort called %d times (want 1), Changed woken %v", aborts, isClosed(woken))
 	}
+	a := abortSeq(t, st, head)
 	for _, id := range []string{cA, cB} {
 		wantState(t, st, id, Cancelled)
 		if p := latestPayload(t, st, id); p.Reason != "aborted" {
 			t.Fatalf("command %s reason %q, want aborted", id, p.Reason)
 		}
+		wantCites(t, id, newRows(links(t, st, id), head), a, []State{Cancelled}) // each cites node.abort, not the row before
 	}
 }
 
-// A fault after both CANCELLED writes leaves neither of them, no node.abort, and no
-// provider call.
+// The fault hook runs after node.abort and both CANCELLED writes and before the commit, so
+// a fault there leaves none of the three rows and no provider call.
 func TestAbortFaultTwoCommandsRollsBack(t *testing.T) {
 	f := fake.New()
 	svc, st := newService(t, f)
@@ -1703,7 +2120,7 @@ func TestAbortFaultTwoCommandsRollsBack(t *testing.T) {
 	cB := seedCmd(t, svc, "s1", "pB", toAck...)
 	before, calls := types(t, st), len(f.Calls)
 	woken := st.Changed()
-	boom := errors.New("fault after both cancellations")
+	boom := errors.New("fault after all writes, before commit")
 	svc.injectFault = func() error { return boom }
 	if err := svc.Abort(ctx, "s1"); !errors.Is(err, boom) {
 		t.Fatalf("Abort = %v, want the injected fault", err)
@@ -1715,6 +2132,349 @@ func TestAbortFaultTwoCommandsRollsBack(t *testing.T) {
 	wantState(t, st, cB, Acknowledged)
 	if len(f.Calls) != calls || isClosed(woken) {
 		t.Fatalf("provider called (%+v) or Changed woken after a failed Abort", f.Calls)
+	}
+}
+
+// The fault hook has to fire while Abort's transaction holds the write lock: node.abort is
+// written and nothing is committed yet. A write from a second connection to the same file meets
+// SQLITE_BUSY exactly then, so a hook placed ahead of the first write, or after the commit, fails
+// here; the rollback tests alone cannot tell, because a fault before any write leaves the same log.
+func TestAbortFaultFiresWhileTheTransactionHoldsTheWriteLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.db")
+	st, err := events.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	other, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { other.Close() })
+	svc := New(st, fake.New(), func() time.Time { return time.Unix(0, 0) })
+	probed := errors.New("the fault hook never ran")
+	svc.injectFault = func() error {
+		_, probed = other.ExecContext(ctx, `INSERT INTO events(ts,type,payload) VALUES('t','node.abort','{}')`)
+		return errors.New("stop")
+	}
+	svc.Abort(ctx, "s1")
+	if probed == nil || !strings.Contains(probed.Error(), "locked") {
+		t.Fatalf("a write beside Abort's open transaction got %v, want a locked database", probed)
+	}
+}
+
+// --- causation of Ingest and recovery rows (p1-ledger-ids A2) -----------------
+
+// newRows returns the rows of ls written after seq head.
+func newRows(ls []link, head int64) (out []link) {
+	for _, l := range ls {
+		if l.seq > head {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// wantCites requires got to be exactly the states in want, each citing seq cause.
+func wantCites(t *testing.T, who string, got []link, cause int64, want []State) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s gained %+v, want states %v each citing seq %d", who, got, want, cause)
+	}
+	for i, l := range got {
+		if l.state != want[i] || l.cause != cause {
+			t.Fatalf("%s row %d = %+v, want %s citing seq %d (all new rows %+v)", who, i, l, want[i], cause, got)
+		}
+	}
+}
+
+// Every row Ingest writes for a provider event, the bridge rows included, cites that event's
+// row; a command the event does not move gains nothing, and each REQUESTED still cites its
+// own permission.asked row.
+func TestIngestCausation(t *testing.T) {
+	replied := func(pid string) provider.Event {
+		return provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: pid}
+	}
+	errEv := provider.Event{Type: provider.SessionError, SessionID: "s1", Raw: []byte(`{"error":{"data":{"message":"boom"}}}`)}
+	seed := func(chains ...[]State) func(*testing.T, *Service, *fake.Fake) []string {
+		return func(t *testing.T, svc *Service, _ *fake.Fake) (ids []string) {
+			for i, chain := range chains {
+				ids = append(ids, seedCmd(t, svc, "s1", fmt.Sprintf("p%d", i), chain...))
+			}
+			return ids
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		seed func(*testing.T, *Service, *fake.Fake) []string
+		ev   provider.Event
+		want [][]State // per seeded command: the rows this event adds
+	}{
+		{"replied matches by permission id", func(t *testing.T, svc *Service, f *fake.Fake) (ids []string) {
+			f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, nil }
+			for _, pid := range []string{"p0", "p1"} {
+				if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: pid}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, pid := range []string{"p0", "p1"} { // A approved first, then B, through the real Approve
+				id, err := svc.Approve(ctx, pid, provider.Once)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids = append(ids, id)
+			}
+			return ids
+		}, replied("p0"), [][]State{{Executing}, nil}},
+		{"a foreign replied adds no command row", seed(toAck), replied("other"), [][]State{nil}},
+		{"idle bridges EXECUTING then SUCCEEDED", seed(toAck), statusEvent("s1", "idle"), [][]State{{Executing, Succeeded}}},
+		{"idle completes several commands", seed(toExec, toAck), statusEvent("s1", "idle"),
+			[][]State{{Succeeded}, {Executing, Succeeded}}},
+		{"a repeated idle adds no command row", func(t *testing.T, svc *Service, f *fake.Fake) []string {
+			ids := seed(toExec)(t, svc, f)
+			if err := svc.Ingest(ctx, statusEvent("s1", "idle")); err != nil {
+				t.Fatal(err)
+			}
+			return ids
+		}, statusEvent("s1", "idle"), [][]State{nil}},
+		{"session error fails every command with a FAILED edge", seed(toAck, []State{Requested, Accepted, Dispatched}), errEv,
+			[][]State{{Failed}, {Failed}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New()
+			svc, st := newService(t, f)
+			ids := tc.seed(t, svc, f)
+			for _, id := range ids { // REQUESTED cites its own permission.asked row
+				asked, ok, err := st.FindByPermission(ctx, "provider.permission.asked", latestPayload(t, st, id).PermissionID)
+				if err != nil || !ok {
+					t.Fatalf("no permission.asked row for %s: ok=%v err=%v", id, ok, err)
+				}
+				if first := links(t, st, id)[0]; first.state != Requested || first.cause != asked.Seq {
+					t.Fatalf("%s first row %+v, want REQUESTED citing its asked seq %d", id, first, asked.Seq)
+				}
+			}
+			head, err := st.Head(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Ingest(ctx, tc.ev); err != nil {
+				t.Fatal(err)
+			}
+			evs, err := st.Read(ctx, head)
+			if err != nil || len(evs) == 0 || evs[0].Type != "provider."+tc.ev.Type {
+				t.Fatalf("rows %+v err %v, want the provider event first", evs, err)
+			}
+			trigger, rows := evs[0].Seq, 1
+			for i, id := range ids {
+				got := newRows(links(t, st, id), head)
+				wantCites(t, id, got, trigger, tc.want[i])
+				rows += len(got)
+			}
+			if len(evs) != rows {
+				t.Fatalf("this Ingest wrote %d rows, want the event and %d transitions", len(evs), rows-1)
+			}
+		})
+	}
+}
+
+// Recovery cites the stranded DISPATCHED row of each command it settles, not the newest row
+// of the log: a second stranded command written after the first tells them apart.
+func TestRecoveryCausation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*fake.Fake)
+		want  []State // what p1 gains; p2 is never resolved, so it always fails
+	}{
+		{"resolved and idle: bridge, EXECUTING, SUCCEEDED", func(f *fake.Fake) { f.ResolveExternally("p1"); idleAt(f, "s1") },
+			[]State{Acknowledged, Executing, Succeeded}},
+		{"resolved and busy: only the bridge", func(f *fake.Fake) { f.ResolveExternally("p1") }, []State{Acknowledged}},
+		{"unresolved: recovery_interrupted", func(*fake.Fake) {}, []State{Failed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New()
+			svc, st := newService(t, f)
+			id1 := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+			id2 := crashThrough(t, svc, f, "p2", Requested, Accepted, Dispatched)
+			tc.setup(f)
+			head, err := st.Head(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d1, d2 := links(t, st, id1)[2].seq, links(t, st, id2)[2].seq // the DISPATCHED rows
+			if d1 >= d2 || d1 == head {
+				t.Fatalf("DISPATCHED rows %d, %d (head %d): the first must not be the newest row", d1, d2, head)
+			}
+			if err := svc.RunRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wantCites(t, id1, newRows(links(t, st, id1), head), d1, tc.want)
+			wantCites(t, id2, newRows(links(t, st, id2), head), d2, []State{Failed})
+		})
+	}
+}
+
+// One session through every path that writes a command row (Approve, Ingest replied, idle and
+// error, recovery, Abort) leaves rows that each cite an earlier one, and every CANCELLED row
+// cites a node.abort row. The loop is read straight from the log, independent of the audit, and
+// the states seen guard it against running over nothing.
+func TestCausationInvariantAllPaths(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	asked := func(pid string) {
+		t.Helper()
+		if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: pid}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	approve := func(pid string) {
+		t.Helper()
+		if _, err := svc.Approve(ctx, pid, provider.Once); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ingest := func(ev provider.Event) {
+		t.Helper()
+		if err := svc.Ingest(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked("pA") // Approve, then Ingest replied and idle
+	approve("pA")
+	ingest(provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "pA"})
+	ingest(statusEvent("s1", "idle"))
+	approve("pA") // the log already settles it: REJECTED before the provider
+	asked("pB")   // the provider answers ErrAlreadyResolved: REJECTED after it
+	f.ResolveExternally("pB")
+	approve("pB")
+	asked("pC") // Ingest session.error
+	approve("pC")
+	ingest(provider.Event{Type: provider.SessionError, SessionID: "s1", Raw: []byte(`{"error":{"data":{"message":"boom"}}}`)})
+	crashThrough(t, svc, f, "pD", Requested, Accepted, Dispatched) // recovery: unresolved fails
+	crashThrough(t, svc, f, "pE", Requested, Accepted, Dispatched) // recovery: resolved and idle completes
+	f.ResolveExternally("pE")
+	idleAt(f, "s1")
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	crashThrough(t, svc, f, "pF", Requested, Accepted, Dispatched, Acknowledged) // Abort cancels two open commands
+	crashThrough(t, svc, f, "pG", Requested, Accepted, Dispatched, Acknowledged, Executing)
+	if err := svc.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typeAt := map[int64]string{}
+	for _, e := range evs {
+		typeAt[e.Seq] = e.Type
+	}
+	seen := map[State]bool{}
+	for _, e := range evs {
+		if e.Type != transitioned {
+			continue
+		}
+		var p payload
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		seen[p.State] = true
+		if e.CausationID <= 0 || e.CausationID >= e.Seq {
+			t.Errorf("seq %d %s %s cites %d, want 0 < cause < seq", e.Seq, e.CorrelationID, p.State, e.CausationID)
+		}
+		if p.State == Cancelled && typeAt[e.CausationID] != "node.abort" {
+			t.Errorf("seq %d %s CANCELLED cites seq %d (%s), want a node.abort row", e.Seq, e.CorrelationID, e.CausationID, typeAt[e.CausationID])
+		}
+	}
+	for _, s := range []State{Requested, Accepted, Dispatched, Acknowledged, Executing, Succeeded, Failed, Rejected, Cancelled} {
+		if !seen[s] {
+			t.Errorf("no %s row written: the session did not exercise that path", s)
+		}
+	}
+}
+
+// Rows written before this change keep NULL ids for good: the new code reads them, cites them
+// and never rewrites them, and only the rows it writes carry ids. The log is built outside
+// newService, whose audit would hold the old rows to the new rule, and reopened from disk.
+func TestCausationStartsAtDeploy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	st, err := events.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := func(typ, corr string, p any) {
+		b, _ := json.Marshal(p)
+		if _, err := st.Append(ctx, nil, events.Event{TS: "t", Type: typ, SessionID: "s1", CorrelationID: corr, Payload: b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask := func(pid string) {
+		old("provider.permission.asked", "", map[string]string{"session_id": "s1", "permission_id": pid})
+	}
+	row := func(id, pid string, s State) {
+		old(transitioned, id, payload{CommandID: id, Kind: kind, State: s, PermissionID: pid, Reply: provider.Once})
+	}
+	ask("pA")                 // seq 1
+	ask("pB")                 // seq 2
+	for _, s := range toAck { // cmd-A seq 3-6
+		row("cmd-A", "pA", s)
+	}
+	for _, s := range []State{Requested, Accepted, Dispatched} { // cmd-B seq 7-9, stranded
+		row("cmd-B", "pB", s)
+	}
+	old("node.prompt", "", map[string]string{"session_id": "s1", "text": "hi"}) // seq 10
+	old("node.abort", "", map[string]string{"session_id": "s1"})                // seq 11
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err = events.Open(path) // the new binary opens the old database
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	before, err := st.Read(ctx, 0)
+	if err != nil || len(before) != 11 {
+		t.Fatalf("old log has %d rows (err %v), want 11", len(before), err)
+	}
+	for _, e := range before {
+		if e.CausationID != 0 || e.CorrelationID != "" && e.Type != transitioned {
+			t.Fatalf("seed row %+v already carries ids", e)
+		}
+	}
+	f := fake.New()
+	f.Ask("s1", "pB") // pB never got its reply: recovery fails cmd-B
+	svc := New(st, f, func() time.Time { return time.Unix(0, 0) })
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Ingest(ctx, statusEvent("s1", "idle")); err != nil { // completes cmd-A
+		t.Fatal(err)
+	}
+	idA, err := svc.Approve(ctx, "pA", provider.Once) // settled by the log: REJECTED, citing the old asked row
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(after[:len(before)], before) {
+		t.Fatalf("old rows changed:\n now %+v\n was %+v", after[:len(before)], before)
+	}
+	idle := after[len(before)+1] // [FAILED(cmd-B), idle, EXECUTING, SUCCEEDED, REQUESTED, REJECTED]
+	if idle.Type != "provider.session.status" || idle.CausationID != 0 {
+		t.Fatalf("seq %d %s cites %d, want the idle event with no ids", idle.Seq, idle.Type, idle.CausationID)
+	}
+	wantCites(t, "cmd-B", newRows(links(t, st, "cmd-B"), 11), 9, []State{Failed}) // the old DISPATCHED row
+	wantCites(t, "cmd-A", newRows(links(t, st, "cmd-A"), 11), idle.Seq, []State{Executing, Succeeded})
+	got := links(t, st, idA)
+	if len(got) != 2 || got[0] != (link{Requested, got[0].seq, 1}) || got[1] != (link{Rejected, got[1].seq, got[0].seq}) {
+		t.Fatalf("approve rows %+v, want REQUESTED citing the old asked row 1 then REJECTED citing it", got)
+	}
+	if n := len(after) - len(before); n != 6 {
+		t.Fatalf("%d new rows, want exactly 6", n)
 	}
 }
 

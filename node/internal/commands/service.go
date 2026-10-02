@@ -58,10 +58,10 @@ type Service struct {
 	prov  provider.Provider
 	clock func() time.Time
 
-	// injectFault runs at the top of advance (once per command), and in Abort after the
-	// cancellations and before node.abort, so the atomicity tests can fail an ingest,
-	// a recovery or an abort before anything commits. It is nil in production, so its
-	// cost is one nil check per event.
+	// injectFault runs at the top of advance (once per command), and in Abort after all
+	// its writes (node.abort and the cancellations) and before the commit, so the
+	// atomicity tests can fail an ingest, a recovery or an abort before anything commits.
+	// It is nil in production, so its cost is one nil check per event.
 	injectFault func() error
 
 	// afterRecoveryCommit runs right after one stranded command's transaction commits
@@ -111,24 +111,28 @@ type payload struct {
 	ErrorMessage string         `json:"error_message,omitempty"`
 }
 
-// cmd is a command's identity plus its current state.
+// cmd is a command's identity plus its current state. lastSeq is the seq of the row step
+// last wrote for it, in memory only: Approve reads it to chain its own sequential rows.
 type cmd struct {
 	payload
 	session string
+	lastSeq int64
 }
 
-func (s *Service) append(ctx context.Context, tx *sql.Tx, typ, session, corr string, p any) error {
+// append writes one row and returns its seq, which is valid inside tx before it commits.
+// cause is the seq of the row this one reacts to; 0 stores NULL.
+func (s *Service) append(ctx context.Context, tx *sql.Tx, typ, session, corr string, cause int64, p any) (int64, error) {
 	b, err := json.Marshal(p)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, err = s.store.Append(ctx, tx, events.Event{TS: s.clock().UTC().Format(time.RFC3339Nano),
-		Type: typ, SessionID: session, CorrelationID: corr, Payload: b})
-	return err
+	return s.store.Append(ctx, tx, events.Event{TS: s.clock().UTC().Format(time.RFC3339Nano),
+		Type: typ, SessionID: session, CorrelationID: corr, CausationID: cause, Payload: b})
 }
 
-// step moves c to `to`, refusing illegal transitions without writing anything.
-func (s *Service) step(ctx context.Context, tx *sql.Tx, c *cmd, to State, mod func(*payload)) error {
+// step moves c to `to` citing the row `cause`, refusing illegal transitions without
+// writing anything. Only a successful write updates c (state and lastSeq).
+func (s *Service) step(ctx context.Context, tx *sql.Tx, c *cmd, to State, cause int64, mod func(*payload)) error {
 	if c.State != "" && !Can(c.State, to) {
 		return fmt.Errorf("illegal transition %s -> %s", c.State, to)
 	}
@@ -137,10 +141,11 @@ func (s *Service) step(ctx context.Context, tx *sql.Tx, c *cmd, to State, mod fu
 	if mod != nil {
 		mod(&p)
 	}
-	if err := s.append(ctx, tx, transitioned, c.session, c.CommandID, p); err != nil {
+	seq, err := s.append(ctx, tx, transitioned, c.session, c.CommandID, cause, p)
+	if err != nil {
 		return err
 	}
-	c.payload = p
+	c.payload, c.lastSeq = p, seq
 	return nil
 }
 
@@ -164,7 +169,8 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		Raw          json.RawMessage `json:"raw,omitempty"`
 	}{ev.SessionID, ev.PermissionID, ev.Raw}
 	if ev.Type == provider.PermissionAsked { // a request moves no command
-		return s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", p)
+		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", 0, p)
+		return err
 	}
 	// The open commands are resolved before the transaction opens: the store holds one
 	// connection, so a Store read inside it would deadlock.
@@ -173,18 +179,20 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		return err
 	}
 	if len(cs) == 0 { // no command to keep atomic with
-		return s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", p)
+		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", 0, p)
+		return err
 	}
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := s.append(ctx, tx, "provider."+ev.Type, ev.SessionID, "", p); err != nil {
+	e, err := s.append(ctx, tx, "provider."+ev.Type, ev.SessionID, "", 0, p)
+	if err != nil {
 		return err
 	}
-	for _, c := range cs {
-		if err := s.advance(ctx, tx, c, ev); err != nil {
+	for _, c := range cs { // every row for this event, bridge rows included, cites its row e
+		if err := s.advance(ctx, tx, c, ev, e); err != nil {
 			return err
 		}
 	}
@@ -193,8 +201,9 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 
 // advance writes the transitions ev causes for c; it writes nothing when ev moves no
 // command. It runs inside Ingest's or recovery's transaction, so its rows are never
-// visible alone.
-func (s *Service) advance(ctx context.Context, tx *sql.Tx, c *cmd, ev provider.Event) error {
+// visible alone. Every row it writes, the bridge rows included, cites cause: the one row
+// the trigger left in the log (the stored provider event, or the stranded DISPATCHED row).
+func (s *Service) advance(ctx context.Context, tx *sql.Tx, c *cmd, ev provider.Event, cause int64) error {
 	if s.injectFault != nil {
 		if err := s.injectFault(); err != nil {
 			return err
@@ -211,22 +220,22 @@ func (s *Service) advance(ctx context.Context, tx *sql.Tx, c *cmd, ev provider.E
 			Error struct{ Data struct{ Message string } }
 		}
 		json.Unmarshal(ev.Raw, &e) // a malformed Raw just yields the fallback message
-		return s.step(ctx, tx, c, Failed, fail("provider_error", e.Error.Data.Message))
+		return s.step(ctx, tx, c, Failed, cause, fail("provider_error", e.Error.Data.Message))
 	}
 	var st struct{ Status struct{ Type string } }
 	json.Unmarshal(ev.Raw, &st)
 	switch {
 	case ev.Type == provider.PermissionReplied && ev.PermissionID == c.PermissionID && c.State == Acknowledged,
 		st.Status.Type == "busy" && c.State == Acknowledged:
-		return s.step(ctx, tx, c, Executing, nil)
+		return s.step(ctx, tx, c, Executing, cause, nil)
 	case st.Status.Type == "idle" && (c.State == Acknowledged || c.State == Executing):
 		// idle can beat the replied event: step through EXECUTING to keep the edges legal
 		if c.State == Acknowledged {
-			if err := s.step(ctx, tx, c, Executing, nil); err != nil {
+			if err := s.step(ctx, tx, c, Executing, cause, nil); err != nil {
 				return err
 			}
 		}
-		return s.step(ctx, tx, c, Succeeded, nil)
+		return s.step(ctx, tx, c, Succeeded, cause, nil)
 	}
 	return nil // foreign replied, repeated idle, retry
 }
@@ -248,10 +257,19 @@ func (s *Service) openCmds(ctx context.Context, session string) ([]*cmd, error) 
 	return cs, nil
 }
 
-// nodeEvent appends a node.* event of the session.
-func (s *Service) nodeEvent(ctx context.Context, typ, session string, p map[string]string) error {
+// newID returns prefix and 16 lowercase hex characters (8 crypto-random bytes): "cmd-" names a
+// command, "op-" a Prompt or Abort call.
+func newID(prefix string) string {
+	var b [8]byte
+	rand.Read(b[:])
+	return prefix + hex.EncodeToString(b[:])
+}
+
+// nodeEvent appends a node.* event of the session under the operation id op, citing the row
+// cause (0 stores NULL), and returns its seq.
+func (s *Service) nodeEvent(ctx context.Context, typ, session, op string, cause int64, p map[string]string) (int64, error) {
 	p["session_id"] = session
-	return s.append(ctx, nil, typ, session, "", p)
+	return s.append(ctx, nil, typ, session, op, cause, p)
 }
 
 // RunRecovery reconciles every command stranded at DISPATCHED against provider truth
@@ -295,13 +313,14 @@ func (s *Service) RunRecovery(ctx context.Context) error {
 
 // recover commits one stranded command on its own. Everything it needs is in ev (the
 // newest DISPATCHED row, so no Store read is needed and none may be made once its
-// transaction opens) and in the truth already queried under mu.
+// transaction opens) and in the truth already queried under mu. Every row it writes cites
+// ev.Seq, the stranded DISPATCHED row.
 func (s *Service) recover(ctx context.Context, ev events.Event, unresolved []string, status map[string]string) error {
 	var p payload
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
 		return err
 	}
-	c := &cmd{p, ev.SessionID}
+	c := &cmd{payload: p, session: ev.SessionID}
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
 		return err
@@ -311,24 +330,24 @@ func (s *Service) recover(ctx context.Context, ev events.Event, unresolved []str
 	case slices.Contains(unresolved, p.PermissionID):
 		// The reply never landed. Sending it now would race a human answering the same
 		// question, so record the interruption and leave the permission approvable.
-		if err := s.step(ctx, tx, c, Failed, fail("recovery_interrupted",
+		if err := s.step(ctx, tx, c, Failed, ev.Seq, fail("recovery_interrupted",
 			"the reply never reached the provider; approve again to retry")); err != nil {
 			return err
 		}
 	case status[ev.SessionID] == "busy":
 		// Still working: bridge to ACKNOWLEDGED and write no terminal state, because the
 		// live stream completes the command from the next status event.
-		if err := s.step(ctx, tx, c, Acknowledged, nil); err != nil {
+		if err := s.step(ctx, tx, c, Acknowledged, ev.Seq, nil); err != nil {
 			return err
 		}
 	default: // idle, or absent from the status map, which counts as idle
-		if err := s.step(ctx, tx, c, Acknowledged, nil); err != nil {
+		if err := s.step(ctx, tx, c, Acknowledged, ev.Seq, nil); err != nil {
 			return err
 		}
 		// advance steps through EXECUTING because the replied event never arrived here,
 		// and DISPATCHED cannot reach SUCCEEDED directly.
 		if err := s.advance(ctx, tx, c, provider.Event{Type: provider.SessionStatus,
-			SessionID: ev.SessionID, Raw: []byte(`{"status":{"type":"idle"}}`)}); err != nil {
+			SessionID: ev.SessionID, Raw: []byte(`{"status":{"type":"idle"}}`)}, ev.Seq); err != nil {
 			return err
 		}
 	}
@@ -374,35 +393,43 @@ func (s *Service) callProvider(ctx context.Context, f func(context.Context) erro
 	return f(c)
 }
 
-// providerFailed records a failed provider call as node.error and returns it as ErrProvider.
-func (s *Service) providerFailed(ctx context.Context, op, session string, cause error) error {
-	if err := s.nodeEvent(ctx, "node.error", session, map[string]string{"op": op, "message": cause.Error()}); err != nil {
-		return err
+// providerFailed records a failed provider call (opName is "prompt" or "abort") as node.error
+// under the call's operation id opID, citing the node.prompt / node.abort row cause, and returns
+// err as ErrProvider.
+func (s *Service) providerFailed(ctx context.Context, opName, session, opID string, cause int64, err error) error {
+	if _, werr := s.nodeEvent(ctx, "node.error", session, opID, cause, map[string]string{"op": opName, "message": err.Error()}); werr != nil {
+		return werr
 	}
-	return fmt.Errorf("%w: %w", ErrProvider, cause)
+	return fmt.Errorf("%w: %w", ErrProvider, err)
 }
 
 // Prompt records the prompt text verbatim as node.prompt, then sends it to the
 // provider; provider events that follow therefore come after node.prompt. mu is held
-// across SendPrompt. No command is created. A provider failure is recorded as
-// node.error and returned as ErrProvider.
+// across SendPrompt. No command is created. The call gets one operation id ("op-..."), the
+// correlation id of node.prompt (which cites nothing) and of the node.error a provider failure
+// is recorded as, which cites the node.prompt row; the failure is returned as ErrProvider.
 func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.nodeEvent(ctx, "node.prompt", sessionID, map[string]string{"text": text}); err != nil {
+	op := newID("op-")
+	p, err := s.nodeEvent(ctx, "node.prompt", sessionID, op, 0, map[string]string{"text": text})
+	if err != nil {
 		return err
 	}
 	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.SendPrompt(c, sessionID, text) }); err != nil {
-		return s.providerFailed(ctx, "prompt", sessionID, err)
+		return s.providerFailed(ctx, "prompt", sessionID, op, p, err)
 	}
 	return nil
 }
 
-// Abort cancels every open command of the session (reason "aborted") and records
-// node.abort in one transaction, then calls the provider abort, all under mu. The
-// provider call stays outside the transaction so no tx is held open across provider
-// HTTP. The events the provider emits afterwards arrive through Ingest and change no
-// command. A provider failure is recorded as node.error and returned as ErrProvider.
+// Abort records node.abort, then cancels every open command of the session (reason
+// "aborted"), each CANCELLED row citing node.abort, in one transaction, then calls the
+// provider abort, all under mu. The provider call stays outside the transaction so no
+// tx is held open across provider HTTP. The events the provider emits afterwards arrive
+// through Ingest and change no command. The call gets one operation id ("op-..."), the
+// correlation id of node.abort (which cites nothing; the CANCELLED rows keep their command id)
+// and of the node.error a provider failure is recorded as, which cites the node.abort row; the
+// failure is returned as ErrProvider.
 func (s *Service) Abort(ctx context.Context, sessionID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -417,8 +444,13 @@ func (s *Service) Abort(ctx context.Context, sessionID string) error {
 		return err
 	}
 	defer tx.Rollback()
+	op := newID("op-")
+	a, err := s.append(ctx, tx, "node.abort", sessionID, op, 0, map[string]string{"session_id": sessionID})
+	if err != nil {
+		return err
+	}
 	for _, c := range cs {
-		if err := s.step(ctx, tx, c, Cancelled, func(p *payload) { p.Reason = "aborted" }); err != nil {
+		if err := s.step(ctx, tx, c, Cancelled, a, func(p *payload) { p.Reason = "aborted" }); err != nil {
 			return err
 		}
 	}
@@ -427,14 +459,11 @@ func (s *Service) Abort(ctx context.Context, sessionID string) error {
 			return err
 		}
 	}
-	if err := s.append(ctx, tx, "node.abort", sessionID, "", map[string]string{"session_id": sessionID}); err != nil {
-		return err
-	}
 	if err := s.store.Commit(tx); err != nil {
 		return err
 	}
 	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.Abort(c, sessionID) }); err != nil {
-		return s.providerFailed(ctx, "abort", sessionID, err)
+		return s.providerFailed(ctx, "abort", sessionID, op, a, err)
 	}
 	return nil
 }
@@ -460,27 +489,25 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 	if err != nil {
 		return "", err
 	}
-	var b [8]byte
-	rand.Read(b[:])
-	c := &cmd{payload{CommandID: "cmd-" + hex.EncodeToString(b[:]), Kind: kind, PermissionID: permissionID, Reply: r}, asked.SessionID}
+	c := &cmd{payload: payload{CommandID: newID("cmd-"), Kind: kind, PermissionID: permissionID, Reply: r}, session: asked.SessionID}
 
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
-	if err := s.step(ctx, tx, c, Requested, nil); err != nil {
+	if err := s.step(ctx, tx, c, Requested, asked.Seq, nil); err != nil {
 		return "", err
 	}
 	if resolved {
-		if err := s.step(ctx, tx, c, Rejected, func(p *payload) { p.Reason = "already_resolved" }); err != nil {
+		if err := s.step(ctx, tx, c, Rejected, c.lastSeq, func(p *payload) { p.Reason = "already_resolved" }); err != nil {
 			return "", err
 		}
 	} else {
-		if err := s.step(ctx, tx, c, Accepted, nil); err != nil {
+		if err := s.step(ctx, tx, c, Accepted, c.lastSeq, nil); err != nil {
 			return "", err
 		}
-		if err := s.step(ctx, tx, c, Dispatched, nil); err != nil {
+		if err := s.step(ctx, tx, c, Dispatched, c.lastSeq, nil); err != nil {
 			return "", err
 		}
 	}
@@ -492,9 +519,9 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 	}
 	if err := s.callProvider(ctx, func(cc context.Context) error { return s.prov.ReplyPermission(cc, c.session, permissionID, r) }); err != nil {
 		if errors.Is(err, provider.ErrAlreadyResolved) {
-			return c.CommandID, s.step(ctx, nil, c, Rejected, func(p *payload) { p.Reason = "already_resolved" })
+			return c.CommandID, s.step(ctx, nil, c, Rejected, c.lastSeq, func(p *payload) { p.Reason = "already_resolved" })
 		}
-		return c.CommandID, s.step(ctx, nil, c, Failed, fail("provider_error", err.Error()))
+		return c.CommandID, s.step(ctx, nil, c, Failed, c.lastSeq, fail("provider_error", err.Error()))
 	}
-	return c.CommandID, s.step(ctx, nil, c, Acknowledged, nil)
+	return c.CommandID, s.step(ctx, nil, c, Acknowledged, c.lastSeq, nil)
 }
