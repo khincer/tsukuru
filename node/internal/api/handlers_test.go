@@ -1376,6 +1376,21 @@ func TestIdempotencyDocumented(t *testing.T) {
 		!strings.Contains(opDesc, "as 502 again") {
 		t.Errorf("replyApproval: parameter %v, 200 header %v, 422 %v, description %q", hasParam, hdr, resp["422"], opDesc)
 	}
+	for _, tc := range []struct{ path, ok string }{{"/api/v1/sessions/{session_id}/prompt", "202"}, {"/api/v1/sessions/{session_id}/abort", "204"}} {
+		op := get(doc, "paths", tc.path, "post")
+		hasParam := false
+		params, _ := op["parameters"].([]any)
+		for _, p := range params {
+			hasParam = hasParam || get(p)["$ref"] == "#/components/parameters/IdempotencyKey"
+		}
+		desc, _ := op["description"].(string)
+		resp := get(op, "responses")
+		hdr := get(resp, tc.ok, "headers", "Idempotency-Replayed")["$ref"]
+		if !hasParam || hdr != "#/components/headers/IdempotencyReplayed" || get(resp, "422")["$ref"] != "#/components/responses/Error" ||
+			!strings.Contains(desc, "as 502 again") || get(resp, "502")["headers"] != nil { // S3: the replayed 502 is prose only
+			t.Errorf("%s: parameter %v, %s header %v, 422 %v, 502 headers %v, description %q", tc.path, hasParam, tc.ok, hdr, resp["422"], get(resp, "502")["headers"], desc)
+		}
+	}
 }
 
 func TestNewHandlersDefaults(t *testing.T) {
@@ -1706,5 +1721,189 @@ func TestFailMapping(t *testing.T) {
 				t.Fatalf("%d %q header %q, want %d %s with the fixed message", rec.Code, rec.Body, rec.Header(), tc.status, tc.code)
 			}
 		})
+	}
+}
+
+// opKind is one of the two keyed fire-and-forget endpoints; other is a body that conflicts with ok.
+type opKind struct {
+	name, path, ok, other string
+	status                int
+}
+
+// abortCounts fails every Abort and counts them (the fake does not see a failing wrapper's calls).
+type abortCounts struct {
+	*fake.Fake
+	n *int
+}
+
+func (a abortCounts) Abort(context.Context, string) error { *a.n++; return errors.New("boom-secret") }
+
+var opKinds = []opKind{
+	{"prompt", "/sessions/s1/prompt", `{"text":"hi"}`, `{"text":"bye"}`, 202},
+	{"abort", "/sessions/s1/abort", `{}`, "", 204},
+}
+
+func (g *rig) keyedPost(path, body string, keys ...string) *httptest.ResponseRecorder {
+	g.t.Helper()
+	h := http.Header{}
+	if keys != nil {
+		h[keyHdr] = keys
+	}
+	return g.callRaw("POST", path, body, h)
+}
+
+func TestPromptAbortKeyHeader(t *testing.T) {
+	for _, op := range opKinds {
+		t.Run(op.name+" accepts", func(t *testing.T) {
+			for _, k := range []string{"!", "~", strings.Repeat("k", 255), "6f1c-uuid_like.key:1"} {
+				g := newRig(t)
+				g.want(g.keyedPost(op.path, op.ok, k), op.status, "")
+			}
+		})
+		t.Run(op.name+" absent is keyless", func(t *testing.T) {
+			g := newRig(t)
+			g.want(g.keyedPost(op.path, op.ok), op.status, "")
+			g.want(g.keyedPost(op.path, op.ok), op.status, "") // a second request, not a replay
+			if len(g.f.Calls) != 2 || len(g.log()) != 2 || strings.Contains(string(g.log()[0].Payload), "idempotency_key") {
+				t.Fatalf("calls %+v log %+v", g.f.Calls, g.log())
+			}
+		})
+		for _, tc := range []struct {
+			name string
+			keys []string
+		}{
+			{"present but empty", []string{""}}, {"256 chars", []string{strings.Repeat("z", 256)}}, {"space inside", []string{"zq9 b"}},
+			{"tab", []string{"zq9\tb"}}, {"non-ASCII", []string{"zq9é"}}, {"two values", []string{"zq9a", "zq9b"}},
+		} {
+			t.Run(op.name+" rejects "+tc.name, func(t *testing.T) {
+				g := newRig(t)
+				rec := g.keyedPost(op.path, op.ok, tc.keys...)
+				g.wantErr(rec, 400, "bad_request")
+				if strings.Contains(rec.Body.String(), "zq9") || len(g.log()) != 0 || len(g.f.Calls) != 0 || rec.Header().Get(replayedHdr) != "" {
+					t.Fatalf("a bad key must change nothing: body %q, log %+v, calls %+v", rec.Body, g.log(), g.f.Calls)
+				}
+			})
+		}
+		t.Run(op.name+" key checked before the body", func(t *testing.T) {
+			g := newRig(t)
+			rec := g.callRaw("POST", op.path, op.ok, http.Header{keyHdr: {"zq9 b"}, "Content-Type": {"text/plain"}})
+			g.wantErr(rec, 400, "bad_request") // not 415
+			rec = g.callRaw("POST", op.path, `{"zq9":`, http.Header{keyHdr: {"zq9 b"}})
+			g.wantErr(rec, 400, "bad_request")
+			if strings.Contains(rec.Body.String(), "zq9") || len(g.f.Calls) != 0 {
+				t.Fatalf("echoed or called: %q %+v", rec.Body, g.f.Calls)
+			}
+		})
+	}
+}
+
+func TestPromptAbortReplayHeaders(t *testing.T) {
+	for _, op := range opKinds {
+		t.Run(op.name+" replay", func(t *testing.T) {
+			g := newRig(t)
+			first := g.keyedPost(op.path, op.ok, "k1")
+			g.want(first, op.status, "")
+			if v, has := first.Header()[replayedHdr]; has {
+				t.Fatalf("the first call carries %s: %q", replayedHdr, v)
+			}
+			before := len(g.log())
+			again := g.keyedPost(op.path, op.ok, "k1")
+			g.want(again, op.status, "")
+			if got := again.Header().Values(replayedHdr); !slices.Equal(got, []string{"true"}) {
+				t.Fatalf("%s = %q, want exactly true", replayedHdr, got)
+			}
+			if len(g.f.Calls) != 1 || len(g.log()) != before {
+				t.Fatalf("a replay writes nothing and calls no provider: calls %+v, log %d -> %d", g.f.Calls, before, len(g.log()))
+			}
+		})
+		t.Run(op.name+" other request is 422 with no header", func(t *testing.T) {
+			g := newRig(t)
+			g.want(g.keyedPost(op.path, op.ok, "k1"), op.status, "")
+			before := len(g.log())
+			path, body := op.path, op.other
+			if op.name == "abort" {
+				path, body = "/sessions/s2/abort", op.ok // abort differs by session only
+			}
+			rec := g.keyedPost(path, body, "k1")
+			g.wantErr(rec, 422, "idempotency_key_reused")
+			if _, has := rec.Header()[replayedHdr]; has || len(g.log()) != before || len(g.f.Calls) != 1 {
+				t.Fatalf("a 422 is not a replay and writes nothing: header %q, log %d -> %d, calls %+v", rec.Header(), before, len(g.log()), g.f.Calls)
+			}
+		})
+	}
+	t.Run("prompt replay of a failed original is 502 again, flagged", func(t *testing.T) {
+		g := newRig(t)
+		g.f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom-secret") }
+		first := g.keyedPost("/sessions/s1/prompt", `{"text":"hi"}`, "k1")
+		g.wantErr(first, 502, "provider_error")
+		if _, has := first.Header()[replayedHdr]; has {
+			t.Fatalf("the first call carries %s", replayedHdr)
+		}
+		before := len(g.log())
+		again := g.keyedPost("/sessions/s1/prompt", `{"text":"hi"}`, "k1")
+		g.wantErr(again, 502, "provider_error")
+		if got := again.Header().Values(replayedHdr); !slices.Equal(got, []string{"true"}) {
+			t.Fatalf("%s = %q, want exactly true on the replayed 502", replayedHdr, got)
+		}
+		if strings.Contains(again.Body.String(), "boom") || len(g.f.Calls) != 1 || len(g.log()) != before {
+			t.Fatalf("body %q, calls %d, log %d -> %d: no new row, no provider call", again.Body, len(g.f.Calls), before, len(g.log()))
+		}
+	})
+	t.Run("abort replay of a failed original is 502 again, flagged", func(t *testing.T) {
+		n := 0
+		g := newRig(t, func(f *fake.Fake) provider.Provider { return abortCounts{f, &n} })
+		g.wantErr(g.keyedPost("/sessions/s1/abort", `{}`, "k1"), 502, "provider_error")
+		before := len(g.log())
+		again := g.keyedPost("/sessions/s1/abort", `{}`, "k1")
+		g.wantErr(again, 502, "provider_error")
+		if got := again.Header().Values(replayedHdr); !slices.Equal(got, []string{"true"}) {
+			t.Fatalf("%s = %q, want exactly true on the replayed 502", replayedHdr, got)
+		}
+		if n != 1 || len(g.log()) != before {
+			t.Fatalf("provider aborts %d, log %d -> %d: no new row, no provider call", n, before, len(g.log()))
+		}
+	})
+	t.Run("abort replay cancels nothing", func(t *testing.T) {
+		g := newRig(t)
+		g.want(g.keyedPost("/sessions/s1/abort", `{}`, "k1"), 204, "")
+		g.ingest(asked("per_1", "s1"))
+		c := g.reply("per_1", "once") // a newer open command on the same session
+		before := len(g.log())
+		rec := g.keyedPost("/sessions/s1/abort", `{}`, "k1")
+		g.want(rec, 204, "")
+		if st, _ := g.st.LatestState(ctx, c.CommandID); st != "ACKNOWLEDGED" || rec.Header().Get(replayedHdr) != "true" || len(g.log()) != before {
+			t.Fatalf("state %s header %q log %d -> %d: the replay must not cancel the newer command", st, rec.Header(), before, len(g.log()))
+		}
+	})
+	t.Run("one key across endpoints is 422", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		g.mustReplyKeyed("per_1", "once", "kr")
+		g.want(g.keyedPost("/sessions/s1/prompt", `{"text":"hi"}`, "kp"), 202, "")
+		before := len(g.log())
+		for _, tc := range [][3]string{{"/sessions/s1/prompt", `{"text":"hi"}`, "kr"}, {"/sessions/s1/abort", `{}`, "kp"}, {"/sessions/s1/prompt", `{"text":"hi"}`, "kp2"}} {
+			rec := g.keyedPost(tc[0], tc[1], tc[2])
+			if tc[2] == "kp2" {
+				g.want(rec, 202, "") // a fresh key still works
+				continue
+			}
+			g.wantErr(rec, 422, "idempotency_key_reused")
+		}
+		g.wantErr(g.replyKeyed("per_1", "once", "kp"), 422, "idempotency_key_reused")
+		if len(g.log()) != before+1 { // only the fresh-key prompt wrote (its node.prompt)
+			t.Fatalf("log %d -> %d", before, len(g.log()))
+		}
+	})
+}
+
+func TestPromptKeyReuseMessageLeaksNothing(t *testing.T) {
+	g := newRig(t)
+	g.want(g.keyedPost("/sessions/s1/prompt", `{"text":"hi"}`, "zq9-secret-key"), 202, "")
+	rec := g.keyedPost("/sessions/s1/prompt", `{"text":"bye"}`, "zq9-secret-key")
+	g.wantErr(rec, 422, "idempotency_key_reused")
+	for _, leak := range []string{"zq9", "hi", "bye", "s1"} {
+		if strings.Contains(rec.Body.String(), leak) {
+			t.Fatalf("the 422 body leaks %q: %s", leak, rec.Body)
+		}
 	}
 }

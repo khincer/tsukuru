@@ -2741,6 +2741,14 @@ func TestKeyedCommandEveryWriter(t *testing.T) {
 		wantTrail(t, st, id, Requested, Cancelled)
 		wantKeyHolders(t, st, first+"REQUESTED=K1")
 	})
+	t.Run("keyed abort over keyed command", func(t *testing.T) { // the key lands on node.abort, never on CANCELLED
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThroughKeyed(t, svc, f, "p1", "K1", Requested)
+		abortKeyed(t, svc, "K2", "s1")
+		wantTrail(t, st, id, Requested, Cancelled)
+		wantKeyHolders(t, st, first+"REQUESTED=K1", "node.abort=K2")
+	})
 	t.Run("keyless command", func(t *testing.T) {
 		f := fake.New()
 		svc, st := newService(t, f)
@@ -3386,4 +3394,352 @@ func TestNoStoreReadInsideTx(t *testing.T) {
 			t.Fatalf("found %q, want the handlers.go Begin", found)
 		}
 	})
+}
+
+// --- idempotency keys on prompt and abort (p1-idempotency, batch B1a) --------
+
+// callsTo counts the provider calls of one method the fake recorded.
+func callsTo(f *fake.Fake, method string) (n int) {
+	for _, c := range f.Calls {
+		if c.Method == method {
+			n++
+		}
+	}
+	return n
+}
+
+func promptKeyed(t *testing.T, svc *Service, key, sid, text string) (op string, replayed bool) {
+	t.Helper()
+	op, replayed, err := svc.PromptKeyed(ctx, key, sid, text)
+	if err != nil {
+		t.Fatalf("PromptKeyed(%q, %q): %v", key, sid, err)
+	}
+	return op, replayed
+}
+
+func abortKeyed(t *testing.T, svc *Service, key, sid string) (op string, replayed bool) {
+	t.Helper()
+	op, replayed, err := svc.AbortKeyed(ctx, key, sid)
+	if err != nil {
+		t.Fatalf("AbortKeyed(%q, %q): %v", key, sid, err)
+	}
+	return op, replayed
+}
+
+// A prompt replayed under its key writes nothing, does not reach the provider again and hands back
+// the first call's operation id.
+func TestPromptReplay(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	op, replayed := promptKeyed(t, svc, "K1", "s1", "hi")
+	if replayed || !opIDRe.MatchString(op) {
+		t.Fatalf("first call = (%q, %v), want a new op- id and no replay", op, replayed)
+	}
+	wantKeyHolders(t, st, "node.prompt=K1")
+	check := noWrite(t, st)
+	op2, replayed := promptKeyed(t, svc, "K1", "s1", "hi")
+	check()
+	if op2 != op || !replayed {
+		t.Fatalf("replay = (%q, %v), want (%q, true)", op2, replayed, op)
+	}
+	if n := callsTo(f, "SendPrompt"); n != 1 {
+		t.Fatalf("%d SendPrompt calls, want the first call's only", n)
+	}
+}
+
+// The key is one more field of the node.prompt / node.abort payload, present only when given.
+func TestPromptKeyPayload(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	promptKeyed(t, svc, "K1", "s1", "hi")
+	promptKeyed(t, svc, "", "s1", "hi")
+	abortKeyed(t, svc, "K2", "s1")
+	abortKeyed(t, svc, "", "s1")
+	var got []string
+	for _, typ := range []string{"node.prompt", "node.abort"} {
+		got = append(got, payloads(t, st, typ)...)
+	}
+	want := []string{
+		`{"idempotency_key":"K1","session_id":"s1","text":"hi"}`, `{"session_id":"s1","text":"hi"}`,
+		`{"idempotency_key":"K2","session_id":"s1"}`, `{"session_id":"s1"}`,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("payloads\n got %v\nwant %v", got, want)
+	}
+}
+
+// A replay of a prompt the provider refused reports that failure again: the node.error is found
+// under the operation id, nothing is written and the provider is not called a second time.
+func TestPromptReplayProviderFailure(t *testing.T) {
+	f := fake.New()
+	boom := errors.New("boom")
+	f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, boom }
+	svc, st := newService(t, f)
+	op, replayed, err := svc.PromptKeyed(ctx, "K1", "s1", "hi")
+	if !errors.Is(err, ErrProvider) || replayed || !opIDRe.MatchString(op) {
+		t.Fatalf("first call = (%q, %v, %v), want an op- id and ErrProvider", op, replayed, err)
+	}
+	check := noWrite(t, st)
+	op2, replayed, err := svc.PromptKeyed(ctx, "K1", "s1", "hi")
+	check()
+	if op2 != op || !replayed || !errors.Is(err, ErrProvider) || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("replay = (%q, %v, %v), want (%q, true, ErrProvider boom)", op2, replayed, err, op)
+	}
+	if n := callsTo(f, "SendPrompt"); n != 1 {
+		t.Fatalf("%d SendPrompt calls, want 1", n)
+	}
+	prompts, errs := rowsOf(t, st, "node.prompt"), rowsOf(t, st, "node.error")
+	if len(errs) != 1 || errs[0].CausationID != prompts[0].Seq {
+		t.Fatalf("node.error rows %+v, want one citing node.prompt seq %d", errs, prompts[0].Seq)
+	}
+	wantKeyHolders(t, st, "node.prompt=K1") // never on the node.error
+}
+
+// The same key with another text or another session is a different request: refused, nothing
+// written, nothing sent, and the error names neither the key nor the text.
+func TestPromptReplayConflict(t *testing.T) {
+	const key, text = "secret-key-77", "secret prompt text"
+	for name, c := range map[string]struct{ sid, text string }{
+		"other text": {"s1", "bye"}, "other session": {"s2", text},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := fake.New()
+			svc, st := newService(t, f)
+			promptKeyed(t, svc, key, "s1", text)
+			check := noWrite(t, st)
+			op, replayed, err := svc.PromptKeyed(ctx, key, c.sid, c.text)
+			check()
+			if !errors.Is(err, ErrIdempotencyConflict) || op != "" || replayed {
+				t.Fatalf("PromptKeyed = (%q, %v, %v), want ErrIdempotencyConflict and nothing else", op, replayed, err)
+			}
+			if strings.Contains(err.Error(), key) || strings.Contains(err.Error(), text) {
+				t.Fatalf("the error names the key or the text: %v", err)
+			}
+			if n := callsTo(f, "SendPrompt"); n != 1 {
+				t.Fatalf("%d SendPrompt calls, want the first call's only", n)
+			}
+		})
+	}
+}
+
+// A replayed abort is inert: it cancels nothing, even a command opened after the first call, and
+// the provider hears the abort once.
+func TestAbortReplayCancelsNothing(t *testing.T) {
+	f := quiet()
+	svc, st := newService(t, f)
+	ask(t, svc, "s1", "p1")
+	ask(t, svc, "s1", "p2")
+	first, _ := approveKeyed(t, svc, "", "p1", provider.Once)
+	op, replayed := abortKeyed(t, svc, "K1", "s1")
+	if replayed || !opIDRe.MatchString(op) {
+		t.Fatalf("first abort = (%q, %v), want a new op- id and no replay", op, replayed)
+	}
+	wantState(t, st, first, Cancelled)
+	second, _ := approveKeyed(t, svc, "", "p2", provider.Once) // opened after the abort
+	wantState(t, st, second, Acknowledged)
+	check := noWrite(t, st)
+	op2, replayed := abortKeyed(t, svc, "K1", "s1")
+	check()
+	if op2 != op || !replayed {
+		t.Fatalf("replay = (%q, %v), want (%q, true)", op2, replayed, op)
+	}
+	wantState(t, st, second, Acknowledged)
+	if n := callsTo(f, "Abort"); n != 1 {
+		t.Fatalf("%d provider Abort calls, want 1", n)
+	}
+}
+
+// A replay of an abort the provider refused reports that failure again, with no row and no call.
+func TestAbortReplayProviderFailure(t *testing.T) {
+	var attempts int
+	boom := errors.New("boom")
+	svc, st := newService(t, abortProbe{Fake: fake.New(), onAbort: func() { attempts++ }, err: boom})
+	op, replayed, err := svc.AbortKeyed(ctx, "K1", "s1")
+	if !errors.Is(err, ErrProvider) || replayed || !opIDRe.MatchString(op) {
+		t.Fatalf("first call = (%q, %v, %v), want an op- id and ErrProvider", op, replayed, err)
+	}
+	check := noWrite(t, st)
+	op2, replayed, err := svc.AbortKeyed(ctx, "K1", "s1")
+	check()
+	if op2 != op || !replayed || !errors.Is(err, ErrProvider) || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("replay = (%q, %v, %v), want (%q, true, ErrProvider boom)", op2, replayed, err, op)
+	}
+	if attempts != 1 {
+		t.Fatalf("%d provider Abort attempts, want 1", attempts)
+	}
+	wantKeyHolders(t, st, "node.abort=K1")
+}
+
+// The same key aborting another session is refused: that session's open command stays open and the
+// provider is not asked again.
+func TestAbortReplayConflictOtherSession(t *testing.T) {
+	const key = "secret-key-77"
+	f := quiet()
+	svc, st := newService(t, f)
+	ask(t, svc, "s2", "p2")
+	other, _ := approveKeyed(t, svc, "", "p2", provider.Once)
+	abortKeyed(t, svc, key, "s1")
+	check := noWrite(t, st)
+	op, replayed, err := svc.AbortKeyed(ctx, key, "s2")
+	check()
+	if !errors.Is(err, ErrIdempotencyConflict) || op != "" || replayed {
+		t.Fatalf("AbortKeyed = (%q, %v, %v), want ErrIdempotencyConflict and nothing else", op, replayed, err)
+	}
+	if strings.Contains(err.Error(), key) {
+		t.Fatalf("the error names the key: %v", err)
+	}
+	wantState(t, st, other, Acknowledged)
+	if n := callsTo(f, "Abort"); n != 1 {
+		t.Fatalf("%d provider Abort calls, want the first call's only", n)
+	}
+}
+
+// One key never serves two kinds of operation: each ordered pair of reply, prompt and abort is
+// refused with no row, no provider call and an error that names neither the key nor the text.
+func TestIdempotencyCrossEndpointConflict(t *testing.T) {
+	const key, text = "secret-key-77", "secret prompt text"
+	ops := map[string]func(svc *Service) error{
+		"reply":  func(svc *Service) error { _, _, err := svc.ApproveKeyed(ctx, key, "p1", provider.Once); return err },
+		"prompt": func(svc *Service) error { _, _, err := svc.PromptKeyed(ctx, key, "s1", text); return err },
+		"abort":  func(svc *Service) error { _, _, err := svc.AbortKeyed(ctx, key, "s1"); return err },
+	}
+	for first, a := range ops {
+		for second, b := range ops {
+			if first == second {
+				continue
+			}
+			t.Run(first+" then "+second, func(t *testing.T) {
+				f := quiet()
+				svc, st := newService(t, f)
+				ask(t, svc, "s1", "p1")
+				if err := a(svc); err != nil {
+					t.Fatal(err)
+				}
+				calls := len(f.Calls)
+				check := noWrite(t, st)
+				err := b(svc)
+				check()
+				if !errors.Is(err, ErrIdempotencyConflict) {
+					t.Fatalf("second operation = %v, want ErrIdempotencyConflict", err)
+				}
+				if strings.Contains(err.Error(), key) || strings.Contains(err.Error(), text) {
+					t.Fatalf("the error names the key or the text: %v", err)
+				}
+				if len(f.Calls) != calls {
+					t.Fatalf("provider calls %+v, want none after the first", f.Calls)
+				}
+			})
+		}
+	}
+}
+
+// Without a key nothing is deduplicated: "" is not a key, so identical keyless calls each make their
+// own operation and none of them carries a key field.
+func TestKeylessCallsNeverCollide(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	seen := map[string]bool{}
+	for range 2 {
+		for _, op := range []func() (string, bool){
+			func() (string, bool) { return promptKeyed(t, svc, "", "s1", "hi") },
+			func() (string, bool) { return abortKeyed(t, svc, "", "s1") },
+		} {
+			id, replayed := op()
+			if replayed || seen[id] {
+				t.Fatalf("keyless call = (%q, %v), want a fresh operation", id, replayed)
+			}
+			seen[id] = true
+		}
+	}
+	if err := svc.Prompt(ctx, "s1", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := types(t, st); len(got) != 6 || callsTo(f, "SendPrompt") != 3 || callsTo(f, "Abort") != 3 {
+		t.Fatalf("rows %v and calls %+v, want 6 rows and 3 prompts and 3 aborts sent", got, f.Calls)
+	}
+	wantKeyHolders(t, st) // no key anywhere, not even an empty one
+}
+
+// Eight prompts and eight aborts released together, one key per group: one origin row each, one
+// provider call each, the same op id everywhere, and exactly one caller per group that is not a replay.
+func TestConcurrentPromptsAndAborts(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	const n = 8
+	ops, replays, errs := make([]string, 2*n), make([]bool, 2*n), make([]error, 2*n)
+	together(2*n, func(i int) {
+		if i < n {
+			ops[i], replays[i], errs[i] = svc.PromptKeyed(ctx, "KP", "s1", "hi")
+		} else {
+			ops[i], replays[i], errs[i] = svc.AbortKeyed(ctx, "KA", "s1")
+		}
+	})
+	for _, g := range [][2]int{{0, n}, {n, 2 * n}} {
+		firsts := 0
+		for i := g[0]; i < g[1]; i++ {
+			if errs[i] != nil || ops[i] != ops[g[0]] {
+				t.Fatalf("caller %d = (%q, %v), want the op %q and no error", i, ops[i], errs[i], ops[g[0]])
+			}
+			if !replays[i] {
+				firsts++
+			}
+		}
+		if firsts != 1 {
+			t.Fatalf("group %v: %d non-replayed calls, want exactly 1", g, firsts)
+		}
+	}
+	if got := keyHolders(t, st); len(got) != 2 || !slices.Contains(got, "node.prompt=KP") || !slices.Contains(got, "node.abort=KA") { // the groups interleave
+		t.Fatalf("rows carrying idempotency_key %v, want one node.prompt and one node.abort", got)
+	}
+	if len(rowsOf(t, st, "node.prompt")) != 1 || len(rowsOf(t, st, "node.abort")) != 1 {
+		t.Fatalf("rows %v, want one node.prompt and one node.abort", types(t, st))
+	}
+	if callsTo(f, "SendPrompt") != 1 || callsTo(f, "Abort") != 1 {
+		t.Fatalf("provider calls %+v, want one prompt and one abort", f.Calls)
+	}
+}
+
+// A replay and a refused request of a prompt or abort write nothing: the whole log and the Changed
+// channel are the same afterwards, and the provider hears nothing more.
+func TestReplayWritesNothingPromptAbort(t *testing.T) {
+	for name, c := range map[string]struct {
+		do   func(svc *Service) (replayed bool, err error)
+		want error // nil = a replay
+	}{
+		"prompt replay": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KP", "s1", "hi"); return r, err }, nil},
+		"prompt other text": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KP", "s1", "bye"); return r, err },
+			ErrIdempotencyConflict},
+		"prompt other session": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KP", "s2", "hi"); return r, err },
+			ErrIdempotencyConflict},
+		"abort replay": {func(svc *Service) (bool, error) { _, r, err := svc.AbortKeyed(ctx, "KA", "s1"); return r, err }, nil},
+		"abort other session": {func(svc *Service) (bool, error) { _, r, err := svc.AbortKeyed(ctx, "KA", "s2"); return r, err },
+			ErrIdempotencyConflict},
+		"prompt key on abort": {func(svc *Service) (bool, error) { _, r, err := svc.AbortKeyed(ctx, "KP", "s1"); return r, err },
+			ErrIdempotencyConflict},
+		"abort key on prompt": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KA", "s1", "hi"); return r, err },
+			ErrIdempotencyConflict},
+		"reply key on prompt": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KR", "s1", "hi"); return r, err },
+			ErrIdempotencyConflict},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := quiet()
+			svc, st := newService(t, f)
+			ask(t, svc, "s1", "p1")
+			approveKeyed(t, svc, "KR", "p1", provider.Once)
+			promptKeyed(t, svc, "KP", "s1", "hi")
+			abortKeyed(t, svc, "KA", "s1")
+			calls := len(f.Calls)
+			check := noWrite(t, st)
+			replayed, err := c.do(svc)
+			check()
+			if !errors.Is(err, c.want) || replayed != (c.want == nil) {
+				t.Fatalf("call = (replayed %v, %v), want error %v", replayed, err, c.want)
+			}
+			if len(f.Calls) != calls {
+				t.Fatalf("provider calls %+v, want none after the setup's", f.Calls)
+			}
+		})
+	}
 }

@@ -107,7 +107,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Record the prompt and send it to the provider; does not wait for the run */
+        /**
+         * Record the prompt and send it to the provider; does not wait for the run
+         * @description With an Idempotency-Key, a repeat of the same session and text is a replay: nothing is written, the provider is not called again and the response is 202 with Idempotency-Replayed: true. A key whose first call failed is still consumed: its replay answers the provider failure as 502 again, with the same header (the 502 response has no typed header). The same key with a different session, text or endpoint is 422 idempotency_key_reused.
+         */
         post: operations["promptSession"];
         delete?: never;
         options?: never;
@@ -124,7 +127,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Cancel every open command of the session, then abort the provider run */
+        /**
+         * Cancel every open command of the session, then abort the provider run
+         * @description With an Idempotency-Key, a repeat for the same session is a replay: nothing is written or cancelled (a command opened since stays open), the provider is not called again and the response is 204 with Idempotency-Replayed: true. A key whose first call failed is still consumed: its replay answers the provider failure as 502 again, with the same header (the 502 response has no typed header). The same key with a different session or endpoint is 422 idempotency_key_reused.
+         */
         post: operations["abortSession"];
         delete?: never;
         options?: never;
@@ -536,7 +542,10 @@ export interface operations {
     promptSession: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Makes a retry safe. A repeat of the same request with the same key is a replay, and a different request with that key is 422. Keys are global to the node, never expire, and are stored verbatim. They are visible in /events and the command trace and are not a secret: never put sensitive data in one. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
             path: {
                 session_id: string;
             };
@@ -551,6 +560,7 @@ export interface operations {
             /** @description Accepted, no body */
             202: {
                 headers: {
+                    "Idempotency-Replayed": components["headers"]["IdempotencyReplayed"];
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -560,6 +570,7 @@ export interface operations {
             403: components["responses"]["Error"];
             413: components["responses"]["Error"];
             415: components["responses"]["Error"];
+            422: components["responses"]["Error"];
             500: components["responses"]["Error"];
             502: components["responses"]["Error"];
         };
@@ -567,7 +578,10 @@ export interface operations {
     abortSession: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Makes a retry safe. A repeat of the same request with the same key is a replay, and a different request with that key is 422. Keys are global to the node, never expire, and are stored verbatim. They are visible in /events and the command trace and are not a secret: never put sensitive data in one. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
             path: {
                 session_id: string;
             };
@@ -582,6 +596,7 @@ export interface operations {
             /** @description Aborted, no body */
             204: {
                 headers: {
+                    "Idempotency-Replayed": components["headers"]["IdempotencyReplayed"];
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -591,6 +606,7 @@ export interface operations {
             403: components["responses"]["Error"];
             413: components["responses"]["Error"];
             415: components["responses"]["Error"];
+            422: components["responses"]["Error"];
             500: components["responses"]["Error"];
             502: components["responses"]["Error"];
         };

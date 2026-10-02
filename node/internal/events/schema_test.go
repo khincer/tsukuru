@@ -47,7 +47,7 @@ func TestLoopOutputValidates(t *testing.T) {
 		}
 	}
 	drain()
-	if err := svc.Prompt(ctx, "s1", "hello"); err != nil { // node.prompt, then busy and asked p-1
+	if _, _, err := svc.PromptKeyed(ctx, "k-prompt", "s1", "hello"); err != nil { // node.prompt carries the key, then busy and asked p-1
 		t.Fatal(err)
 	}
 	drain()
@@ -55,14 +55,18 @@ func TestLoopOutputValidates(t *testing.T) {
 	if err := svc.Prompt(ctx, "s1", "again"); !errors.Is(err, commands.ErrProvider) { // node.prompt, node.error
 		t.Fatalf("failing Prompt = %v, want ErrProvider", err)
 	}
-	if err := svc.Abort(ctx, "s1"); err != nil { // node.abort, then session.error, idle, replied p-1
+	if _, _, err := svc.AbortKeyed(ctx, "k-abort", "s1"); err != nil { // node.abort carries the key, then session.error, idle, replied p-1
 		t.Fatal(err)
 	}
 	drain()
 	evs, _ := st.Read(ctx, 0)
 	seen := map[string]bool{}
+	keyed := 0
 	for _, e := range evs {
 		seen[e.Type] = true
+		if strings.Contains(string(e.Payload), `"idempotency_key"`) {
+			keyed++
+		}
 		b, _ := json.Marshal(e)
 		if err := valid(t, "Event", b); err != nil {
 			t.Fatalf("seq %d: %v", e.Seq, err)
@@ -73,6 +77,9 @@ func TestLoopOutputValidates(t *testing.T) {
 		if !seen[typ] {
 			t.Errorf("event type %s never produced (seen %v)", typ, seen)
 		}
+	}
+	if keyed != 3 { // REQUESTED, node.prompt, node.abort: the three keyed first rows, each schema-valid above
+		t.Errorf("%d rows carry idempotency_key, want 3", keyed)
 	}
 }
 

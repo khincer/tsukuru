@@ -102,38 +102,60 @@ paths:
     post:
       operationId: promptSession
       summary: Record the prompt and send it to the provider; does not wait for the run
+      description: >-
+        With an Idempotency-Key, a repeat of the same session and text is a replay: nothing is written,
+        the provider is not called again and the response is 202 with Idempotency-Replayed: true. A key
+        whose first call failed is still consumed: its replay answers the provider failure as 502 again,
+        with the same header (the 502 response has no typed header). The same key with a different session,
+        text or endpoint is 422 idempotency_key_reused.
       security: [{bearer: []}]
       parameters:
         - {name: session_id, in: path, required: true, schema: {type: string, minLength: 1}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: '#/components/schemas/PromptRequest'}}}
       responses:
-        '202': {description: 'Accepted, no body'}
+        '202':
+          description: Accepted, no body
+          headers:
+            Idempotency-Replayed: {$ref: '#/components/headers/IdempotencyReplayed'}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '413': {$ref: '#/components/responses/Error'}
         '415': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
   /api/v1/sessions/{session_id}/abort:
     post:
       operationId: abortSession
       summary: Cancel every open command of the session, then abort the provider run
+      description: >-
+        With an Idempotency-Key, a repeat for the same session is a replay: nothing is written or
+        cancelled (a command opened since stays open), the provider is not called again and the response
+        is 204 with Idempotency-Replayed: true. A key whose first call failed is still consumed: its
+        replay answers the provider failure as 502 again, with the same header (the 502 response has no
+        typed header). The same key with a different session or endpoint is 422 idempotency_key_reused.
       security: [{bearer: []}]
       parameters:
         - {name: session_id, in: path, required: true, schema: {type: string, minLength: 1}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
         required: true
         content: {application/json: {schema: {type: object, additionalProperties: false}}}
       responses:
-        '204': {description: 'Aborted, no body'}
+        '204':
+          description: Aborted, no body
+          headers:
+            Idempotency-Replayed: {$ref: '#/components/headers/IdempotencyReplayed'}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '413': {$ref: '#/components/responses/Error'}
         '415': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
   /api/v1/ws:

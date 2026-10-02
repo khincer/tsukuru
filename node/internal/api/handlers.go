@@ -208,9 +208,7 @@ func (h *handlers) reply(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
-	if replayed {
-		w.Header().Set("Idempotency-Replayed", "true")
-	}
+	markReplayed(w, replayed)
 	writeJSON(w, 200, struct {
 		CommandID string `json:"command_id"`
 		State     string `json:"state"`
@@ -314,7 +312,19 @@ func (h *handlers) command(w http.ResponseWriter, r *http.Request) {
 	}{v, rows, causes})
 }
 
+// markReplayed flags a replay; it must run before anything is written (a replayed provider failure
+// is replayed too, and its 502 carries the header).
+func markReplayed(w http.ResponseWriter, again bool) {
+	if again {
+		w.Header().Set("Idempotency-Replayed", "true")
+	}
+}
+
 func (h *handlers) prompt(w http.ResponseWriter, r *http.Request) {
+	key, ok := idemKey(w, r)
+	if !ok {
+		return
+	}
 	var b struct {
 		Text string `json:"text"`
 	}
@@ -325,7 +335,9 @@ func (h *handlers) prompt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "text must not be empty")
 		return
 	}
-	if err := h.svc.Prompt(detached(r), r.PathValue("session_id"), b.Text); err != nil {
+	_, again, err := h.svc.PromptKeyed(detached(r), key, r.PathValue("session_id"), b.Text)
+	markReplayed(w, again)
+	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
@@ -333,10 +345,16 @@ func (h *handlers) prompt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) abort(w http.ResponseWriter, r *http.Request) {
+	key, ok := idemKey(w, r)
+	if !ok {
+		return
+	}
 	if !readJSON(w, r, &struct{}{}) {
 		return
 	}
-	if err := h.svc.Abort(detached(r), r.PathValue("session_id")); err != nil {
+	_, again, err := h.svc.AbortKeyed(detached(r), key, r.PathValue("session_id"))
+	markReplayed(w, again)
+	if err != nil {
 		h.fail(w, r, err)
 		return
 	}

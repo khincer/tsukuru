@@ -417,17 +417,63 @@ func (s *Service) providerFailed(ctx context.Context, opName, session, opID stri
 // correlation id of node.prompt (which cites nothing) and of the node.error a provider failure
 // is recorded as, which cites the node.prompt row; the failure is returned as ErrProvider.
 func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	op := newID("op-")
-	p, err := s.nodeEvent(ctx, "node.prompt", sessionID, op, 0, map[string]string{"text": text})
+	_, _, err := s.PromptKeyed(ctx, "", sessionID, text)
+	return err
+}
+
+// opOutcome reports how the operation origin opened ended (mu held; never inside a transaction):
+// ErrProvider carrying the recorded message when a node.error exists under its operation id, nil
+// otherwise. A replay returns it so the caller sees the original failure again, not a success.
+func (s *Service) opOutcome(ctx context.Context, origin events.Event) error {
+	rows, err := s.store.ByCorrelation(ctx, origin.CorrelationID, origin.Seq, 0)
 	if err != nil {
 		return err
 	}
-	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.SendPrompt(c, sessionID, text) }); err != nil {
-		return s.providerFailed(ctx, "prompt", sessionID, op, p, err)
+	for _, e := range rows {
+		if e.Type == "node.error" {
+			var p struct {
+				Message string `json:"message"`
+			}
+			json.Unmarshal(e.Payload, &p) // a malformed payload just yields an empty message
+			return fmt.Errorf("%w: %s", ErrProvider, p.Message)
+		}
 	}
 	return nil
+}
+
+// PromptKeyed is Prompt under an Idempotency-Key and returns the operation id. A non-empty key
+// already stored for the same session and text replays: nothing is written, the provider is not
+// called, the first call's id comes back with replayed=true, and a provider failure the first call
+// recorded is reported again (ErrProvider). The same key with another session, another text or
+// another kind of operation is ErrIdempotencyConflict. The key is stored on node.prompt only.
+func (s *Service) PromptKeyed(ctx context.Context, key, sessionID, text string) (op string, replayed bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	origin, replayed, err := s.replay(ctx, key, "node.prompt", func(e events.Event) bool {
+		var p struct { // payload has no text field
+			Text string `json:"text"`
+		}
+		return e.SessionID == sessionID && json.Unmarshal(e.Payload, &p) == nil && p.Text == text
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if replayed {
+		return origin.CorrelationID, true, s.opOutcome(ctx, origin)
+	}
+	op = newID("op-")
+	m := map[string]string{"text": text}
+	if key != "" { // "" is a real value in ux_idem_key
+		m["idempotency_key"] = key
+	}
+	p, err := s.nodeEvent(ctx, "node.prompt", sessionID, op, 0, m)
+	if err != nil {
+		return "", false, err
+	}
+	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.SendPrompt(c, sessionID, text) }); err != nil {
+		return op, false, s.providerFailed(ctx, "prompt", sessionID, op, p, err)
+	}
+	return op, false, nil
 }
 
 // Abort records node.abort, then cancels every open command of the session (reason
@@ -439,41 +485,64 @@ func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
 // and of the node.error a provider failure is recorded as, which cites the node.abort row; the
 // failure is returned as ErrProvider.
 func (s *Service) Abort(ctx context.Context, sessionID string) error {
+	_, _, err := s.AbortKeyed(ctx, "", sessionID)
+	return err
+}
+
+// AbortKeyed is Abort under an Idempotency-Key and returns the operation id. A non-empty key
+// already stored for the same session replays: nothing is written, nothing is cancelled (not even
+// a command opened after the first call), the provider is not called, the first call's id comes
+// back with replayed=true, and a provider failure the first call recorded is reported again
+// (ErrProvider). The same key with another session or another kind of operation is
+// ErrIdempotencyConflict. The key is stored on node.abort only; the CANCELLED rows carry none.
+func (s *Service) AbortKeyed(ctx context.Context, key, sessionID string) (op string, replayed bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The replay check comes before openCmds: a replay must not even look at the open commands.
+	origin, replayed, err := s.replay(ctx, key, "node.abort", func(e events.Event) bool { return e.SessionID == sessionID })
+	if err != nil {
+		return "", false, err
+	}
+	if replayed {
+		return origin.CorrelationID, true, s.opOutcome(ctx, origin)
+	}
 	// Resolved before the transaction opens: the store holds one connection, so a Store
 	// read inside it would deadlock.
 	cs, err := s.openCmds(ctx, sessionID)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	defer tx.Rollback()
-	op := newID("op-")
-	a, err := s.append(ctx, tx, "node.abort", sessionID, op, 0, map[string]string{"session_id": sessionID})
+	op = newID("op-")
+	m := map[string]string{"session_id": sessionID}
+	if key != "" { // "" is a real value in ux_idem_key
+		m["idempotency_key"] = key
+	}
+	a, err := s.append(ctx, tx, "node.abort", sessionID, op, 0, m)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	for _, c := range cs {
 		if err := s.step(ctx, tx, c, Cancelled, a, func(p *payload) { p.Reason = "aborted" }); err != nil {
-			return err
+			return "", false, err
 		}
 	}
 	if s.injectFault != nil {
 		if err := s.injectFault(); err != nil {
-			return err
+			return "", false, err
 		}
 	}
 	if err := s.store.Commit(tx); err != nil {
-		return err
+		return "", false, err
 	}
 	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.Abort(c, sessionID) }); err != nil {
-		return s.providerFailed(ctx, "abort", sessionID, op, a, err)
+		return op, false, s.providerFailed(ctx, "abort", sessionID, op, a, err)
 	}
-	return nil
+	return op, false, nil
 }
 
 // Approve runs a reply_permission command for permissionID and returns its id.

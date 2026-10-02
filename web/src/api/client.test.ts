@@ -125,6 +125,52 @@ describe('requests', () => {
     await expect(api.reply('p1', 'once')).resolves.toEqual(body)
   })
 
+  it('sends a fresh Idempotency-Key on reply, prompt and abort, and on nothing else', async () => {
+    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+    const calls = stubFetch(
+      json(200, { as_of_seq: 1, sessions: [] }),
+      json(200, { as_of_seq: 1, approvals: [] }),
+      json(200, { events: [], as_of_seq: 9 }),
+      json(200, { command_id: 'c1', state: 'ACKNOWLEDGED' }),
+      json(200, { command_id: 'c2', state: 'REJECTED' }),
+      new Response(null, { status: 202 }),
+      new Response(null, { status: 202 }),
+      envelope(502, 'provider_error', 'provider call failed'),
+      new Response(null, { status: 202 }),
+      new Response(null, { status: 204 }),
+    )
+    await api.sessions()
+    await api.approvals()
+    await api.probe(1)
+    await api.reply('p1', 'once')
+    await api.reply('p1', 'reject')
+    await api.prompt('s1', 'hi')
+    await api.prompt('s1', 'hi') // an identical second prompt is a second action
+    await caught(api.prompt('s1', 'hi')) // a 502 ...
+    await api.prompt('s1', 'hi') // ... and the user's retry is a new action too
+    await api.abort('s1')
+
+    for (const c of calls.slice(0, 3)) expect(c.headers.has('Idempotency-Key')).toBe(false)
+    const keys = calls.slice(3).map((c) => c.headers.get('Idempotency-Key'))
+    for (const k of keys) expect(k).toMatch(UUID)
+    expect(new Set(keys).size).toBe(keys.length)
+    for (const c of calls.slice(3)) {
+      expect(c.headers.get('Authorization')).toBe(`Bearer ${T}`)
+      expect(c.headers.get('Content-Type')).toBe('application/json')
+      expect(c.url).not.toContain(c.headers.get('Idempotency-Key') ?? '?')
+      expect(c.body ?? '').not.toContain(c.headers.get('Idempotency-Key') ?? '?')
+    }
+  })
+
+  it('throws before fetch when crypto.randomUUID is missing, with no fallback key', async () => {
+    const calls = stubFetch(json(200, { command_id: 'c1', state: 'ACKNOWLEDGED' }))
+    vi.stubGlobal('crypto', {})
+    await expect(api.reply('p1', 'once')).rejects.toBeInstanceOf(TypeError)
+    await expect(api.prompt('s1', 'hi')).rejects.toBeInstanceOf(TypeError)
+    await expect(api.abort('s1')).rejects.toBeInstanceOf(TypeError)
+    expect(calls).toHaveLength(0)
+  })
+
   it('202 and 204 bodies are never parsed', async () => {
     const accepted = new Response('not json', { status: 202 })
     const noContent = new Response(null, { status: 204 })
@@ -229,6 +275,35 @@ describe('errors', () => {
       expect(String(e)).not.toContain(T)
       expect(JSON.stringify(e)).not.toContain(T)
     }
+    for (const s of spies) expect(s).not.toHaveBeenCalled()
+  })
+
+  it('a 422 idempotency_key_reused is an ordinary envelope error and keeps the token', async () => {
+    stubFetch(envelope(422, 'idempotency_key_reused', 'idempotency key reused for a different request'))
+    const e = await caught(api.reply('p1', 'once'))
+    expect([e.status, e.code, e.message]).toEqual([
+      422,
+      'idempotency_key_reused',
+      'idempotency key reused for a different request',
+    ])
+    expect(getToken()).toBe(T)
+  })
+
+  it('the key is in no ApiError message and no console output (422 and 502 runs)', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) => vi.spyOn(console, m))
+    const calls = stubFetch(
+      envelope(422, 'idempotency_key_reused', 'idempotency key reused for a different request'),
+      envelope(502, 'provider_error', 'provider call failed'),
+      new Response('<html>oops</html>', { status: 502 }),
+    )
+    const errs = [await caught(api.reply('p1', 'once')), await caught(api.prompt('s1', 'hi')), await caught(api.abort('s1'))]
+    expect(errs.map((e) => e.status)).toEqual([422, 502, 502])
+    calls.forEach((c, i) => {
+      const k = c.headers.get('Idempotency-Key') ?? ''
+      expect(k).not.toBe('')
+      const e = errs[i] as ApiError
+      for (const s of [e.message, String(e), JSON.stringify(e)]) expect(s).not.toContain(k)
+    })
     for (const s of spies) expect(s).not.toHaveBeenCalled()
   })
 })
