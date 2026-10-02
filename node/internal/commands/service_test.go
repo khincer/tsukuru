@@ -1370,3 +1370,54 @@ func TestApproveNeverRetriesSucceeded(t *testing.T) {
 		t.Fatalf("the provider saw %d replies, want none", n)
 	}
 }
+
+// Abort writes CANCELLED and node.abort in one transaction: a fault between them leaves
+// neither row and no provider call, and a clean run adds exactly those two rows, adjacent.
+// Changed() cannot show a second commit (both land before it is read), so the fault
+// subtest is what pins "one commit".
+func TestAbortIsAtomic(t *testing.T) {
+	t.Run("a fault between the two writes leaves neither", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := ackCommand(t, svc, f)
+		before, calls := types(t, st), len(f.Calls)
+		woken := st.Changed()
+		boom := errors.New("fault between CANCELLED and node.abort")
+		svc.injectFault = func() error { return boom }
+		if err := svc.Abort(ctx, "s1"); !errors.Is(err, boom) {
+			t.Fatalf("Abort = %v, want the injected fault", err)
+		}
+		if got := types(t, st); !reflect.DeepEqual(got, before) {
+			t.Fatalf("a faulted Abort left rows behind:\n got %v\nwant %v", got, before)
+		}
+		if state, _ := st.LatestState(ctx, id); state != string(Acknowledged) {
+			t.Fatalf("command is %s, want the untouched ACKNOWLEDGED", state)
+		}
+		if len(f.Calls) != calls {
+			t.Fatalf("provider called after a failed write: %+v", f.Calls)
+		}
+		if isClosed(woken) {
+			t.Fatal("the rolled-back Abort woke a Changed waiter")
+		}
+	})
+	t.Run("a clean run adds exactly two adjacent rows", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		ackCommand(t, svc, f)
+		head, err := st.Head(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		woken := st.Changed()
+		if err := svc.Abort(ctx, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		evs, _ := st.ReadN(ctx, head, 10)
+		if len(evs) != 2 || evs[0].Type != "command.transitioned" || evs[1].Type != "node.abort" || evs[1].Seq != evs[0].Seq+1 {
+			t.Fatalf("Abort appended %+v, want CANCELLED then node.abort, adjacent", evs)
+		}
+		if !isClosed(woken) {
+			t.Fatal("the Abort transaction never woke Changed")
+		}
+	})
+}

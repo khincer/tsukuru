@@ -50,7 +50,7 @@ type Service struct {
 	prov  provider.Provider
 	clock func() time.Time
 
-	// injectFault runs at the top of advance, before its first transition is appended,
+	// injectFault runs at the top of advance, and in Abort between its two writes, before they commit,
 	// so the atomicity tests can fail an ingest or a recovery there. It is nil in
 	// production, so its cost is one nil check per event.
 	injectFault func() error
@@ -381,29 +381,39 @@ func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
 	return nil
 }
 
-// Abort cancels the session's open command (reason "aborted") if any, records
-// node.abort, then calls the provider abort, all under mu. The events the provider
-// emits afterwards arrive through Ingest and change no command. A provider failure
-// is recorded as node.error and returned as ErrProvider.
-//
-// Known limit, deliberate: those two rows are autocommitted separately, so a crash
-// between them leaves the CANCELLED transition with no node.abort beside it. Abort is
-// the last non-atomic multi-row write in Service — Ingest and RunRecovery each commit
-// once. No spec scenario in p1-atomic-recovery covers it, so it is recorded rather than
-// changed here; making it one transaction is the next slice's job.
+// Abort cancels the session's open command (reason "aborted") if any and records
+// node.abort in one transaction, then calls the provider abort, all under mu. The
+// provider call stays outside the transaction so no tx is held open across provider
+// HTTP. The events the provider emits afterwards arrive through Ingest and change no
+// command. A provider failure is recorded as node.error and returned as ErrProvider.
 func (s *Service) Abort(ctx context.Context, sessionID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Resolved before the transaction opens: the store holds one connection, so a Store
+	// read inside it would deadlock.
 	c, ok, err := s.openCmd(ctx, sessionID)
 	if err != nil {
 		return err
 	}
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	if ok {
-		if err := s.step(ctx, nil, c, Cancelled, func(p *payload) { p.Reason = "aborted" }); err != nil {
+		if err := s.step(ctx, tx, c, Cancelled, func(p *payload) { p.Reason = "aborted" }); err != nil {
 			return err
 		}
 	}
-	if err := s.nodeEvent(ctx, "node.abort", sessionID, map[string]string{}); err != nil {
+	if s.injectFault != nil {
+		if err := s.injectFault(); err != nil {
+			return err
+		}
+	}
+	if err := s.append(ctx, tx, "node.abort", sessionID, "", map[string]string{"session_id": sessionID}); err != nil {
+		return err
+	}
+	if err := s.store.Commit(tx); err != nil {
 		return err
 	}
 	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.Abort(c, sessionID) }); err != nil {
