@@ -940,3 +940,17 @@ func TestPathsDefined(t *testing.T) {
 		}
 	}
 }
+
+func TestNewHandlersDefaults(t *testing.T) {
+	h := newHandlers(Config{}, nil, nil, nil)
+	if h.writeTimeout != 10*time.Second || h.ping != 25*time.Second || cap(h.sem) != 16 {
+		t.Fatalf("writeTimeout %v ping %v cap(sem) %d, want 10s 25s 16", h.writeTimeout, h.ping, cap(h.sem))
+	}
+}
+
+func TestNewHandlersOverride(t *testing.T) {
+	h := newHandlers(Config{WriteTimeout: 3 * time.Second, PingInterval: 7 * time.Second, MaxConns: 2}, nil, nil, nil)
+	if h.writeTimeout != 3*time.Second || h.ping != 7*time.Second || cap(h.sem) != 2 {
+		t.Fatalf("writeTimeout %v ping %v cap(sem) %d, want 3s 7s 2", h.writeTimeout, h.ping, cap(h.sem))
+	}
+}

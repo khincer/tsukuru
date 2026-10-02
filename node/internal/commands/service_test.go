@@ -1680,3 +1680,90 @@ func TestAbortFaultTwoCommandsRollsBack(t *testing.T) {
 		t.Fatalf("provider called (%+v) or Changed woken after a failed Abort", f.Calls)
 	}
 }
+
+// --- pinned provider deadlines (p1-hardening C2a) ---------------------------
+//
+// deadlines records, per provider method, how much of its context deadline was left when
+// the call started. A fresh WithTimeout started just before the call leaves a hair under
+// the full budget, so the assertions are windows, never sleeps. A call made without a
+// deadline records a huge value that fails every window.
+type deadlines struct {
+	*fake.Fake
+	left map[string]time.Duration
+}
+
+func newDeadlines() *deadlines { return &deadlines{fake.New(), map[string]time.Duration{}} }
+
+func (d *deadlines) rec(name string, c context.Context) {
+	left := time.Duration(1 << 62)
+	if dl, ok := c.Deadline(); ok {
+		left = time.Until(dl)
+	}
+	d.left[name] = left
+}
+
+func (d *deadlines) SendPrompt(c context.Context, sid, text string) error {
+	d.rec("SendPrompt", c)
+	return d.Fake.SendPrompt(c, sid, text)
+}
+func (d *deadlines) ReplyPermission(c context.Context, sid, pid string, r provider.Reply) error {
+	d.rec("ReplyPermission", c)
+	return d.Fake.ReplyPermission(c, sid, pid, r)
+}
+func (d *deadlines) Abort(c context.Context, sid string) error {
+	d.rec("Abort", c)
+	return d.Fake.Abort(c, sid)
+}
+func (d *deadlines) UnresolvedPermissions(c context.Context) ([]string, error) {
+	d.rec("UnresolvedPermissions", c)
+	return d.Fake.UnresolvedPermissions(c)
+}
+func (d *deadlines) SessionStatusMap(c context.Context) (map[string]string, error) {
+	d.rec("SessionStatusMap", c)
+	return d.Fake.SessionStatusMap(c)
+}
+
+// wantWindow asserts the named call ran and had (lo, hi] left of its deadline.
+func (d *deadlines) wantWindow(t *testing.T, name string, lo, hi time.Duration) {
+	t.Helper()
+	left, ok := d.left[name]
+	if !ok {
+		t.Errorf("%s was never called", name)
+		return
+	}
+	if left <= lo || left > hi {
+		t.Errorf("%s had %v of deadline left, want in (%v, %v]", name, left, lo, hi)
+	}
+}
+
+func TestProviderCallDeadlines(t *testing.T) {
+	d := newDeadlines()
+	svc, _ := newService(t, d) // default config: nothing overrides ProviderTimeout
+	if err := svc.Prompt(ctx, "s1", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Approve(ctx, "p1", provider.Once); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"SendPrompt", "ReplyPermission", "Abort"} {
+		d.wantWindow(t, name, 29*time.Second, 30*time.Second)
+	}
+}
+
+func TestRecoveryTruthQueryDeadlines(t *testing.T) {
+	d := newDeadlines()
+	svc, _ := newService(t, d)
+	crashThrough(t, svc, d.Fake, "p1", Requested, Accepted, Dispatched)
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"UnresolvedPermissions", "SessionStatusMap"} {
+		d.wantWindow(t, name, 9*time.Second, 10*time.Second) // RecoveryTimeout, not ProviderTimeout
+	}
+}

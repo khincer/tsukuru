@@ -387,7 +387,7 @@ type perm struct {
 // single goroutine and holds no lock.
 type tracker struct {
 	pending map[string]string // permission id -> session id
-	busy    map[string]bool   // session id -> busy; a present key means a status was seen
+	busy    map[string]bool   // session id -> true while busy; idle deletes the key, so it never grows
 }
 
 func newTracker() *tracker {
@@ -436,11 +436,13 @@ func (t *tracker) frame(typ string, props json.RawMessage) *provider.Event {
 		if p.SessionID == "" || (p.Status.Type != "busy" && p.Status.Type != "idle") { // retry is ignored
 			return nil
 		}
-		isBusy := p.Status.Type == "busy"
-		if prev, seen := t.busy[p.SessionID]; seen && prev == isBusy {
+		if p.Status.Type == "idle" {
+			delete(t.busy, p.SessionID) // a repeated idle is emitted again; advance ignores it
+		} else if t.busy[p.SessionID] {
 			return nil
+		} else {
+			t.busy[p.SessionID] = true
 		}
-		t.busy[p.SessionID] = isBusy
 		return ev(p.SessionID, "")
 	case provider.SessionError:
 		if p.SessionID == "" {
@@ -489,9 +491,12 @@ func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }) 
 		for _, sid := range sortedKeys(sids) {
 			s := status[sid].Type
 			isBusy := s == "busy" || s == "retry"
-			prev, seen := t.busy[sid]
-			if isBusy == want && (seen && prev != want || !seen && want) {
-				t.busy[sid] = want
+			if isBusy == want && t.busy[sid] != want {
+				if want {
+					t.busy[sid] = true
+				} else {
+					delete(t.busy, sid)
+				}
 				typ := map[bool]string{true: "busy", false: "idle"}[want]
 				synth(provider.SessionStatus, sid, "", map[string]any{"sessionID": sid, "status": map[string]string{"type": typ}})
 			}

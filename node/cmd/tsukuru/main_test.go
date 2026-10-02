@@ -1234,3 +1234,31 @@ func call2(url, token string) {
 		res.Body.Close()
 	}
 }
+
+// The server's timing defaults are pinned here: nothing else observes them. Read and
+// Write timeouts stay zero because WS connections are hijacked and long-lived.
+func TestNewHTTPServerDefaults(t *testing.T) {
+	type key struct{}
+	base := context.WithValue(context.Background(), key{}, "base")
+	h := http.NewServeMux()
+	srv := newHTTPServer(h, base)
+	if srv.Handler != h {
+		t.Error("Handler is not the one passed")
+	}
+	for _, c := range []struct {
+		name      string
+		got, want time.Duration
+	}{
+		{"ReadHeaderTimeout", srv.ReadHeaderTimeout, 10 * time.Second},
+		{"IdleTimeout", srv.IdleTimeout, 120 * time.Second},
+		{"ReadTimeout", srv.ReadTimeout, 0},
+		{"WriteTimeout", srv.WriteTimeout, 0},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
+		}
+	}
+	if srv.BaseContext == nil || srv.BaseContext(nil) != base {
+		t.Error("BaseContext does not return the base context")
+	}
+}

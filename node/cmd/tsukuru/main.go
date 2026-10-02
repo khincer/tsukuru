@@ -134,6 +134,16 @@ func newToken(supplied string) (tok string, generated bool, err error) {
 	return base64.RawURLEncoding.EncodeToString(b), true, nil
 }
 
+// newHTTPServer is the http.Server run serves on. Every request context derives from
+// base, so cancelling it reaches the handlers. There is no Read/WriteTimeout: WS
+// connections are hijacked and live as long as the client does.
+func newHTTPServer(h http.Handler, base context.Context) *http.Server {
+	return &http.Server{
+		Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return base },
+	}
+}
+
 // run is the Node. It returns 0 after a clean shutdown, 2 for a configuration
 // refused before anything was opened, and 1 for any runtime failure. Cancelling ctx
 // is the shutdown signal.
@@ -209,10 +219,7 @@ func run(ctx context.Context, stderr io.Writer) int {
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
 	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: config.AllowedOrigins(), Web: webFS(web), Log: log}, svc, st, p)
-	srv := &http.Server{
-		Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, // no Read/WriteTimeout: WS is hijacked
-		BaseContext: func(net.Listener) context.Context { return root },
-	}
+	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
 	url := "http://" + l.Addr().String() + "/"
