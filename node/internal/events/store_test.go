@@ -273,11 +273,11 @@ func TestPending(t *testing.T) {
 	asked(t, s, "p1", "s1", `{"v":2}`) // dedupe: newest asked wins
 	asked(t, s, "p2", "s1", `{}`)
 	put(t, s, "provider.permission.replied", "s1", "", `{"session_id":"s1","permission_id":"p2"}`) // replied: excluded
-	for i, st := range []string{"SUCCEEDED", "REJECTED", "FAILED", "CANCELLED"} {
+	for i, st := range []string{"SUCCEEDED", "REJECTED"} {
 		pid := "t" + st
 		asked(t, s, pid, "s2", `{}`)
 		transition(t, s, "c"+strconv.Itoa(i), pid, "s2", "REQUESTED")
-		transition(t, s, "c"+strconv.Itoa(i), pid, "s2", st) // terminal command: excluded
+		transition(t, s, "c"+strconv.Itoa(i), pid, "s2", st) // settled command: excluded
 	}
 	asked(t, s, "p3", "s3", `{}`)
 	transition(t, s, "open1", "p3", "s3", "REQUESTED")
@@ -309,6 +309,38 @@ func TestPending(t *testing.T) {
 	}
 	if got[0].AskedSeq != 2 {
 		t.Fatalf("p1 AskedSeq %d, want 2 (newest asked)", got[0].AskedSeq)
+	}
+}
+
+// A FAILED or CANCELLED command settles nothing (Service.resolved), so its permission
+// stays retryable and must stay listed, carrying the failed command's state.
+func TestPendingRetryable(t *testing.T) {
+	s := open(t, ":memory:")
+	for i, st := range []string{"FAILED", "CANCELLED"} {
+		pid := "r" + st
+		asked(t, s, pid, "s1", `{}`)
+		transition(t, s, "c"+strconv.Itoa(i), pid, "s1", "REQUESTED")
+		transition(t, s, "c"+strconv.Itoa(i), pid, "s1", st)
+	}
+	// failed, retried, then succeeded: settled again, so gone
+	asked(t, s, "rs", "s1", `{}`)
+	transition(t, s, "x1", "rs", "s1", "FAILED")
+	transition(t, s, "x2", "rs", "s1", "SUCCEEDED")
+	// failed, then replied (the provider did get the answer): not retryable
+	asked(t, s, "rr", "s1", `{}`)
+	transition(t, s, "y1", "rr", "s1", "FAILED")
+	put(t, s, "provider.permission.replied", "s1", "", `{"session_id":"s1","permission_id":"rr"}`)
+	_, got, err := s.Pending(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []string
+	for _, a := range got {
+		rows = append(rows, a.PermissionID+"/"+a.CommandID+"/"+a.CommandState)
+	}
+	want := []string{"rFAILED/c0/FAILED", "rCANCELLED/c1/CANCELLED"}
+	if !reflect.DeepEqual(rows, want) {
+		t.Fatalf("pending: got %v want %v", rows, want)
 	}
 }
 

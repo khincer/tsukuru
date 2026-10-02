@@ -442,7 +442,8 @@ func TestE2EAbortCancelsOpenCommand(t *testing.T) {
 	if fs[4].Reason != "aborted" {
 		t.Fatalf("CANCELLED reason %q, want aborted", fs[4].Reason)
 	}
-	if _, apps := n.approvals(t); len(apps) != 0 { // hidden: its latest command is terminal
+	// CANCELLED with no recorded reply settles nothing: still listed, so it can be retried
+	if _, apps := n.approvals(t); len(apps) != 1 || apps[0].PermissionID != "p1" || apps[0].CommandState != "CANCELLED" {
 		t.Fatalf("approvals after the abort: %+v", apps)
 	}
 	if got := r.trail(); !reflect.DeepEqual(got[len(got)-4:], want[4:]) {

@@ -287,11 +287,10 @@ type Approval struct {
 }
 
 // Pending returns the permissions asked but not replied, one per id (newest
-// asked), whose latest command is not terminal, plus the log position asOf it
-// was computed at. Excluding terminal ones is a visibility rule for this list
-// only: such a permission is still retryable through the reply endpoint
-// (POST /approvals/{pid}/reply), and surfacing it here is deferred. The log is
-// append-only, so bounding every query by seq<=asOf makes the snapshot exact
+// asked), whose latest command did not settle it, plus the log position asOf it
+// was computed at. SUCCEEDED and REJECTED settle a permission; FAILED and CANCELLED
+// do not (Service.resolved), so those stay listed with the failed command's state
+// and the human can retry. The log is append-only, so bounding every query by seq<=asOf makes the snapshot exact
 // without a tx.
 func (s *Store) Pending(ctx context.Context) (asOf int64, out []Approval, err error) {
 	if asOf, err = s.Head(ctx); err != nil {
@@ -306,7 +305,7 @@ FROM a LEFT JOIN events c ON c.seq=(SELECT max(seq) FROM events
 WHERE a.seq=(SELECT max(seq) FROM a x WHERE x.pid=a.pid)
 AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='provider.permission.replied' AND r.seq<=?1
   AND json_extract(r.payload,'$.permission_id')=a.pid)
-AND COALESCE(json_extract(c.payload,'$.state'),'') NOT IN ('SUCCEEDED','REJECTED','FAILED','CANCELLED')
+AND COALESCE(json_extract(c.payload,'$.state'),'') NOT IN ('SUCCEEDED','REJECTED')
 ORDER BY a.seq`, asOf)
 	if err != nil {
 		return 0, nil, err
