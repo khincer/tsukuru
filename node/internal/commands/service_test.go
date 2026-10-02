@@ -1538,6 +1538,43 @@ func TestIngestErrorFailsAllOpen(t *testing.T) {
 	}
 }
 
+// session.error skips an open command with no legal edge to FAILED (REQUESTED, ACCEPTED)
+// instead of failing the whole Ingest: the legal command still fails and the provider
+// row is still written, all in one commit and one Changed wake.
+func TestIngestErrorSkipsCommandsWithoutFailedEdge(t *testing.T) {
+	errEv := provider.Event{Type: provider.SessionError, SessionID: "s1",
+		Raw: []byte(`{"error":{"data":{"message":"boom"}}}`)}
+	for _, tc := range []struct {
+		name   string
+		chain  []State
+		legalA bool // seed the EXECUTING command first
+	}{
+		{"accepted older", []State{Requested, Accepted}, false},
+		{"accepted newer", []State{Requested, Accepted}, true},
+		{"requested older", []State{Requested}, false},
+		{"requested newer", []State{Requested}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st := newService(t, fake.New())
+			var legal, stuck string
+			if tc.legalA {
+				legal = seedCmd(t, svc, "s1", "pL", toExec...)
+				stuck = seedCmd(t, svc, "s1", "pS", tc.chain...)
+			} else {
+				stuck = seedCmd(t, svc, "s1", "pS", tc.chain...)
+				legal = seedCmd(t, svc, "s1", "pL", toExec...)
+			}
+			before := latestPayload(t, st, stuck)
+			wantRows(t, ingestDelta(t, svc, st, errEv), "provider.session.error", "command.transitioned:FAILED")
+			wantState(t, st, legal, Failed)
+			if got := latestPayload(t, st, stuck); got != before {
+				t.Fatalf("the skipped command changed: %+v, was %+v", got, before)
+			}
+			wantState(t, st, stuck, tc.chain[len(tc.chain)-1])
+		})
+	}
+}
+
 // replied moves only the command that holds its permission id; a foreign one moves nothing.
 func TestIngestRepliedMatchesByPermissionID(t *testing.T) {
 	svc, st := newService(t, fake.New())

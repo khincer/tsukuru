@@ -201,6 +201,12 @@ func (s *Service) advance(ctx context.Context, tx *sql.Tx, c *cmd, ev provider.E
 		}
 	}
 	if ev.Type == provider.SessionError {
+		// A command with no edge to FAILED (REQUESTED, ACCEPTED) is skipped, not an error:
+		// one such command must not roll back the whole Ingest or stop Run. The other
+		// events need no such guard, they only act on ACKNOWLEDGED/EXECUTING.
+		if !Can(c.State, Failed) {
+			return nil
+		}
 		var e struct {
 			Error struct{ Data struct{ Message string } }
 		}
