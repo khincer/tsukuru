@@ -34,6 +34,10 @@ type Config struct {
 	MaxConns     int           // concurrent WS connections; 0 means 16
 	WriteTimeout time.Duration // per WS message; 0 means 10s
 	PingInterval time.Duration // WS keepalive period and pong wait; 0 means 25s
+
+	// What GET /node reports: the persisted node id, the build version and the process start.
+	NodeID, Version string
+	StartedAt       time.Time
 }
 
 func (c Config) String() string {

@@ -1277,7 +1277,7 @@ func TestPathsDefined(t *testing.T) {
 	want := map[string]string{
 		"/api/v1/approvals": "get", "/api/v1/approvals/{permission_id}/reply": "post", "/api/v1/sessions": "get",
 		"/api/v1/events": "get", "/api/v1/sessions/{session_id}/prompt": "post", "/api/v1/sessions/{session_id}/abort": "post",
-		"/api/v1/ws": "get", "/api/v1/commands/{command_id}": "get",
+		"/api/v1/ws": "get", "/api/v1/commands/{command_id}": "get", "/api/v1/node": "get",
 	}
 	for p, m := range want {
 		item, _ := paths[p].(map[string]any)

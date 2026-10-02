@@ -1578,3 +1578,42 @@ func TestLeaseLostDuringStartupExits1(t *testing.T) {
 		t.Errorf("startup aborted without naming the lost lease:\n%s", n.out)
 	}
 }
+
+// nodeInfo reads GET /node from a running Node.
+func nodeInfo(t *testing.T, n *node) map[string]string {
+	t.Helper()
+	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	code, body := call(t, "GET", base+"/api/v1/node", tok, "")
+	var m map[string]string
+	if code != 200 || json.Unmarshal([]byte(body), &m) != nil {
+		t.Fatalf("GET /node: %d %q", code, body)
+	}
+	return m
+}
+
+func TestVersionDefaultsDev(t *testing.T) {
+	if m := nodeInfo(t, start(t, nil)); m["version"] != "dev" || m["node_id"] == "" || len(m) != 3 {
+		t.Errorf("node info = %v", m)
+	}
+}
+
+func TestVersionInjected(t *testing.T) {
+	old := version
+	t.Cleanup(func() { version = old })
+	version = "1.2.3"
+	if m := nodeInfo(t, start(t, nil)); m["version"] != "1.2.3" {
+		t.Errorf("version = %q, want 1.2.3", m["version"])
+	}
+}
+
+// the id served is the persisted one, and it survives a restart
+func TestNodeIDServedIsPersisted(t *testing.T) {
+	db := dbFile(t)
+	a := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	first := nodeInfo(t, a)["node_id"]
+	a.cancel()
+	a.exit()
+	if again := nodeInfo(t, start(t, map[string]string{"TSUKURU_DB_PATH": db}))["node_id"]; first == "" || again != first {
+		t.Errorf("node_id %q after restart, want %q", again, first)
+	}
+}

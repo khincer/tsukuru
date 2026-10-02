@@ -39,6 +39,9 @@ var shutdownTimeout = 35 * time.Second
 // events.LeaseTTL. It is a variable so a test can shorten it.
 var heartbeatEvery = 5 * time.Second
 
+// version is the build version, set with -ldflags "-X main.version=1.2.3".
+var version = "dev"
+
 // newProvider builds the provider TSUKURU_PROVIDER selects. It is a variable so a
 // test can substitute one that observes the startup order.
 var newProvider = func() (provider.Provider, error) {
@@ -183,6 +186,7 @@ func keepLease(ctx context.Context, st *events.Store, instance string, every tim
 // (nothing was recovered or printed), and 1 for any runtime failure, including a lease
 // lost while running. Cancelling ctx is the shutdown signal.
 func run(ctx context.Context, stderr io.Writer) int {
+	startedAt := time.Now()
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	refuse := func(err error) int { log.Error("config", "err", err); return 2 }
 	fail := func(what string, err error) int { log.Error(what, "err", err); return 1 }
@@ -267,6 +271,11 @@ func run(ctx context.Context, stderr io.Writer) int {
 			}
 		}
 	}()
+	// Read now, not when serving: a shutdown signal during recovery must not turn into a failure here.
+	nodeID, err := st.NodeID(ctx)
+	if err != nil {
+		return fail("node id", err)
+	}
 	// A lease lost while starting cancels root, which aborts Connect or recovery: report the
 	// lost lease, not the cancellation it caused.
 	lost := func() (int, bool) {
@@ -306,7 +315,8 @@ func run(ctx context.Context, stderr io.Writer) int {
 	// 5. Serve. The Port is the one actually bound: Host and Origin are checked against it.
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
-	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, Web: webFS(web), Log: log}, svc, st, p)
+	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, Web: webFS(web), Log: log,
+		NodeID: nodeID, Version: version, StartedAt: startedAt}, svc, st, p)
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()

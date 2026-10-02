@@ -158,6 +158,16 @@ paths:
         '422': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
+  /api/v1/node:
+    get:
+      operationId: getNode
+      summary: This Node's identity, build version and process start time
+      security: [{bearer: []}]
+      responses:
+        '200': {description: The node identity, content: {application/json: {schema: {$ref: '#/components/schemas/NodeInfo'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
   /api/v1/ws:
     get:
       operationId: streamEvents
@@ -214,6 +224,14 @@ components:
                 unsupported_media_type, payload_too_large, unknown_permission, unknown_command, idempotency_key_reused, provider_error,
                 too_many_connections, internal]
             message: {type: string, minLength: 1}
+    NodeInfo:
+      type: object
+      additionalProperties: false
+      required: [node_id, version, started_at]
+      properties:
+        node_id: {type: string, minLength: 1}
+        version: {type: string, minLength: 1}
+        started_at: {type: string, format: date-time}
     Approval:
       type: object
       additionalProperties: false
