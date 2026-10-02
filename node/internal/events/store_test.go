@@ -167,6 +167,88 @@ func TestReadNLimit(t *testing.T) {
 	}
 }
 
+// TestByCorrelation: rows of one correlation id, whatever their type, ascending, after
+// afterSeq (exclusive), at most limit (<= 0 unbounded); an unknown id is empty, not nil.
+func TestByCorrelation(t *testing.T) {
+	s := open(t, ":memory:")
+	put(t, s, "x", "", "", `{}`)                          // 1 NULL correlation
+	put(t, s, "command.transitioned", "", "cmd-c", `{}`)  // 2
+	put(t, s, "command.transitioned", "", "cmd-o", `{}`)  // 3 another command
+	put(t, s, "node.prompt", "", "op-1", `{}`)            // 4 op id, shares it with 6
+	put(t, s, "node.note", "", "cmd-c", `{}`)             // 5 any type counts
+	put(t, s, "node.error", "", "op-1", `{}`)             // 6
+	put(t, s, "command.transitioned", "", "cmd-c", `{}`)  // 7
+	put(t, s, "command.transitioned", "", "cmd-cc", `{}`) // 8 prefix lookalike
+	for _, c := range []struct {
+		name  string
+		corr  string
+		after int64
+		limit int
+		want  []int64
+	}{
+		{"ascending, all types", "cmd-c", 0, 0, []int64{2, 5, 7}},
+		{"after is exclusive and limit caps", "cmd-c", 2, 1, []int64{5}},
+		{"after a middle row", "cmd-c", 5, 0, []int64{7}},
+		{"limit caps from the start", "cmd-c", 0, 2, []int64{2, 5}},
+		{"negative limit is unbounded", "cmd-c", 0, -1, []int64{2, 5, 7}},
+		{"after the last row", "cmd-c", 7, 0, []int64{}},
+		{"op id", "op-1", 0, 0, []int64{4, 6}},
+		{"exact match, not a prefix", "cmd-cc", 0, 0, []int64{8}},
+		{"unknown id", "cmd-zz", 0, 0, []int64{}},
+		{"empty id never matches NULL", "", 0, 0, []int64{}},
+	} {
+		got, err := s.ByCorrelation(ctx, c.corr, c.after, c.limit)
+		if err != nil || got == nil || !reflect.DeepEqual(seqs(got), c.want) {
+			t.Fatalf("%s: got %v %v, want %v", c.name, seqs(got), err, c.want)
+		}
+		for _, e := range got {
+			if e.CorrelationID != c.corr {
+				t.Fatalf("%s: row %d has correlation %q", c.name, e.Seq, e.CorrelationID)
+			}
+		}
+	}
+}
+
+// plan returns the detail column of EXPLAIN QUERY PLAN for q.
+func plan(t *testing.T, s *Store, q string, args ...any) []string {
+	t.Helper()
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+q, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestByCorrelationPlan: the lookup walks ix_corr; no scan of any kind (an aliased scan
+// reads "SCAN x") and the index order serves ORDER BY (no temp b-tree).
+func TestByCorrelationPlan(t *testing.T) {
+	got := plan(t, open(t, ":memory:"), qByCorr, "cmd-c", 0, -1)
+	t.Logf("plan: %q", got)
+	indexed := false
+	for _, d := range got {
+		indexed = indexed || strings.Contains(d, "USING INDEX ix_corr")
+		if strings.HasPrefix(d, "SCAN") || strings.Contains(d, "TEMP B-TREE") {
+			t.Errorf("unexpected plan step: %q", d)
+		}
+	}
+	if !indexed {
+		t.Fatalf("plan does not use ix_corr: %q", got)
+	}
+}
+
 func TestHead(t *testing.T) {
 	s := open(t, ":memory:")
 	if h, err := s.Head(ctx); err != nil || h != 0 {

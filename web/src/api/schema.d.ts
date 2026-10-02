@@ -64,7 +64,7 @@ export interface paths {
         };
         /**
          * A page of the event log, seq > from_seq ascending
-         * @description A from_seq past the log head is not an error here: it returns 200 with an empty page. The WebSocket endpoint answers 400 for the same value instead.
+         * @description A from_seq past the log head is not an error here: it returns 200 with an empty page. The WebSocket endpoint answers 400 for the same value instead. With correlation_id the page holds only the rows of that command id or op- id; a page can end short, and its last seq need not equal as_of_seq. An unknown id is an empty page.
          */
         get: operations["listEvents"];
         put?: never;
@@ -422,6 +422,8 @@ export interface operations {
                 from_seq?: number;
                 /** @description Values above 1000 are capped */
                 limit?: number;
+                /** @description Only the rows with this correlation id (a command id or an op- id); an empty value is a 400 */
+                correlation_id?: string;
             };
             header?: never;
             path?: never;

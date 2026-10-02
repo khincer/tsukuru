@@ -172,6 +172,22 @@ func (s *Store) ReadN(ctx context.Context, fromSeq int64, limit int) ([]Event, e
 	return scanRows(rows)
 }
 
+const qByCorr = `SELECT ` + cols + ` FROM events WHERE correlation_id=? AND seq>? ORDER BY seq LIMIT ?`
+
+// ByCorrelation returns the rows of one correlation id (a command id or an op- id) with
+// seq > afterSeq, ascending, whatever their type, via ix_corr. limit <= 0 is unbounded as
+// in ReadN; never a nil slice.
+func (s *Store) ByCorrelation(ctx context.Context, corr string, afterSeq int64, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = -1
+	}
+	rows, err := s.db.QueryContext(ctx, qByCorr, corr, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows)
+}
+
 // scanRows decodes the cols projection and closes rows; never a nil slice.
 func scanRows(rows *sql.Rows) ([]Event, error) {
 	defer rows.Close()

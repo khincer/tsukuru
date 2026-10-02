@@ -198,6 +198,10 @@ func TestStatusCodes(t *testing.T) {
 		{path: "/events?limit=abc", status: 400, code: "bad_request"},
 		{path: "/events?limit=0", status: 400, code: "bad_request"},
 		{path: "/events?limit=-5", status: 400, code: "bad_request"},
+		{path: "/events?correlation_id=cmd-x", status: 200, resp: "EventsResponse"},
+		{path: "/events?correlation_id=", status: 400, code: "bad_request"},
+		{path: "/events?correlation_id=cmd-x&from_seq=abc", status: 400, code: "bad_request"},
+		{path: "/events?correlation_id=cmd-x&limit=0", status: 400, code: "bad_request"}, // (added) limit rules unchanged
 		{path: "/sessions", status: 200, resp: "SessionsResponse"},
 		{path: "/sessions", setup: sessionsFail, status: 502, code: "provider_error"},
 		{path: "/ws?from_seq=abc", status: 400, code: "bad_request"},
@@ -526,6 +530,107 @@ func TestEventsAsOfSeqUnderAppends(t *testing.T) {
 			from = last
 		}
 	}
+}
+
+// seedCorr appends n schema-valid events, the i-th (1-based) carrying the correlation id corr(i).
+func (g *rig) seedCorr(n int, corr func(i int) string) {
+	g.t.Helper()
+	for i := 1; i <= n; i++ {
+		e := events.Event{TS: "t", Type: "node.abort", SessionID: "s1", CorrelationID: corr(i), Payload: []byte(`{"session_id":"s1"}`)}
+		if _, err := g.st.Append(ctx, nil, e); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+}
+
+func TestEventsByCorrelation(t *testing.T) {
+	// get validates the 200 body as an EventsResponse and checks the token never appears
+	get := func(g *rig, q string) (b eventsBody, raw string) {
+		t.Helper()
+		rec := g.call("GET", "/events?"+q, "")
+		g.want(rec, 200, "EventsResponse")
+		decode(t, rec, &b)
+		if strings.Contains(rec.Body.String(), tok) {
+			t.Fatalf("the body carries the token: %q", rec.Body)
+		}
+		return b, rec.Body.String()
+	}
+	of := func(g *rig, corr string) (out []int64) { // the seqs of the log rows of one correlation id
+		for _, e := range g.log() {
+			if e.CorrelationID == corr {
+				out = append(out, e.Seq)
+			}
+		}
+		return out
+	}
+	t.Run("command id", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"), asked("per_2", "s1"))
+		c1 := g.reply("per_1", "once").CommandID
+		g.ingest(sessStatus("s1", "busy"), replied("per_1", "s1")) // interleaved, one of them the SUCCEEDED trigger
+		c2 := g.reply("per_2", "once").CommandID
+		g.ingest(replied("per_2", "s1"))
+		want, log := of(g, c1), g.log()
+		b, _ := get(g, "correlation_id="+c1)
+		if head := log[len(log)-1].Seq; len(want) < 2 || len(want) >= len(log) || !slices.Equal(seqs(b.Events), want) || b.AsOf != head || b.AsOf <= want[len(want)-1] {
+			t.Fatalf("seqs %v as_of %d, want %v as_of the log head (not the last returned seq)", seqs(b.Events), b.AsOf, want)
+		}
+		for _, e := range b.Events {
+			if e.CorrelationID != c1 || e.Type != "command.transitioned" {
+				t.Fatalf("a row of another correlation leaked: %+v", e)
+			}
+		}
+		if b2, _ := get(g, "correlation_id="+c2); !slices.Equal(seqs(b2.Events), of(g, c2)) {
+			t.Fatalf("second command: seqs %v, want %v", seqs(b2.Events), of(g, c2))
+		}
+	})
+	t.Run("op id", func(t *testing.T) {
+		g := newRig(t)
+		g.want(g.call("POST", "/sessions/s1/prompt", `{"text":"ok"}`), 202, "")
+		g.f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+		g.wantErr(g.call("POST", "/sessions/s2/prompt", `{"text":"x"}`), 502, "provider_error")
+		op := g.log()[1].CorrelationID // the failed prompt's node.prompt; its node.error shares the id
+		b, _ := get(g, "correlation_id="+op)
+		if len(b.Events) != 2 || b.Events[0].Type != "node.prompt" || b.Events[1].Type != "node.error" || !slices.Equal(seqs(b.Events), []int64{2, 3}) || b.AsOf != 3 {
+			t.Fatalf("%+v as_of %d, want node.prompt then node.error", b.Events, b.AsOf)
+		}
+	})
+	t.Run("from_seq and limit", func(t *testing.T) {
+		g := newRig(t)
+		g.seedCorr(9, func(i int) string {
+			if slices.Contains([]int{3, 5, 8, 9}, i) {
+				return "cmd-c"
+			}
+			return ""
+		})
+		for q, want := range map[string][]int64{
+			"from_seq=3&limit=2": {5, 8}, // from_seq exclusive, the filter before the page
+			"limit=3":            {3, 5, 8},
+			"from_seq=9":         nil,
+		} {
+			if b, _ := get(g, "correlation_id=cmd-c&"+q); !slices.Equal(seqs(b.Events), want) || b.AsOf != 9 {
+				t.Errorf("?%s: seqs %v as_of %d, want %v as_of 9", q, seqs(b.Events), b.AsOf, want)
+			}
+		}
+	})
+	t.Run("default and cap", func(t *testing.T) {
+		g := newRig(t)
+		g.seedCorr(1001, func(int) string { return "cmd-big" })
+		for q, n := range map[string]int{"": 500, "&limit=5000": 1000, "&limit=1000": 1000, "&limit=1": 1} {
+			if b, _ := get(g, "correlation_id=cmd-big"+q); len(b.Events) != n || b.AsOf != 1001 {
+				t.Errorf("?%s: %d events as_of %d, want %d as_of 1001", q, len(b.Events), b.AsOf, n)
+			}
+		}
+	})
+	t.Run("unknown id is an empty page", func(t *testing.T) {
+		g := newRig(t)
+		g.seed(3)
+		for _, id := range []string{"cmd-0000000000000000", "op-0000000000000000", "x"} {
+			if b, raw := get(g, "correlation_id="+id); len(b.Events) != 0 || b.AsOf != 3 || !strings.Contains(raw, `"events":[]`) {
+				t.Errorf("%s: %s, want 200 with an empty non-null events array and as_of_seq 3", id, raw)
+			}
+		}
+	})
 }
 
 type sessionsBody struct {
@@ -958,6 +1063,25 @@ func TestPathsDefined(t *testing.T) {
 			}
 		}
 	}
+}
+
+// the correlation_id filter is part of the contract: an optional, non-empty string query parameter
+func TestEventsCorrelationParamDocumented(t *testing.T) {
+	paths, _ := schematest.Doc(t)["paths"].(map[string]any)
+	get, _ := paths["/api/v1/events"].(map[string]any)["get"].(map[string]any)
+	params, _ := get["parameters"].([]any)
+	for _, p := range params {
+		m, _ := p.(map[string]any)
+		if m["name"] != "correlation_id" {
+			continue
+		}
+		s, _ := m["schema"].(map[string]any)
+		if m["in"] != "query" || m["required"] == true || s["type"] != "string" || s["minLength"] != 1 { // YAML ints decode as int
+			t.Fatalf("correlation_id: want an optional query string with minLength 1, got %v", m)
+		}
+		return
+	}
+	t.Fatal("listEvents does not document the correlation_id query parameter")
 }
 
 func TestNewHandlersDefaults(t *testing.T) {

@@ -219,11 +219,21 @@ func (h *handlers) eventsPage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	from, err := intParam(q, "from_seq", 0, 0)
 	limit, err2 := intParam(q, "limit", defaultLimit, 1) // 0 would mean unbounded to the store
-	if err = errors.Join(err, err2); err != nil {
+	var err3 error
+	if q.Has("correlation_id") && q.Get("correlation_id") == "" {
+		err3 = errors.New("correlation_id must not be empty")
+	}
+	if err = errors.Join(err, err2, err3); err != nil {
 		writeErr(w, 400, "bad_request", err.Error())
 		return
 	}
-	evs, err := h.st.ReadN(r.Context(), from, int(min(limit, maxLimit)))
+	var evs []events.Event
+	n := int(min(limit, maxLimit))
+	if q.Has("correlation_id") { // same paging and cap as the unfiltered page
+		evs, err = h.st.ByCorrelation(r.Context(), q.Get("correlation_id"), from, n)
+	} else {
+		evs, err = h.st.ReadN(r.Context(), from, n)
+	}
 	if err != nil {
 		h.fail(w, r, err)
 		return
