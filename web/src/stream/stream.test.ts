@@ -3,7 +3,7 @@ import { api, ApiError } from '../api/client'
 import type { components } from '../api/schema'
 import { json, stubFetch } from '../test/fetch'
 import { lastSocket, stubTimer, stubWebSocket } from '../test/mockws'
-import { getToken, setToken } from '../token/token'
+import { getToken, setCredential, setToken } from '../token/token'
 import { backoff, openStream, wsUrl, type StreamOptions, type StreamStatus } from './stream'
 
 type Event = components['schemas']['Event']
@@ -309,6 +309,43 @@ describe('the handshake probe', () => {
     expect(h.calls.onReset).toBe(0)
     expect(h.statuses.at(-1)).toBe('reconnecting')
     expect(h.timer.pending()).toBe(1)
+  })
+
+  it('a 1008 close probes at once, with no backoff timer', async () => {
+    const p = deferredProbe()
+    const h = harness({ probe: p.probe })
+    h.ws().open()
+    h.ws().remoteClose(1008)
+
+    expect(p.calls).toEqual([0])
+    expect(h.timer.delays).toEqual([])
+    p.ok(0) // the log is fine: the ordinary backoff retry resumes
+    await settled()
+    expect(h.statuses.at(-1)).toBe('reconnecting')
+    expect(h.timer.pending()).toBe(1)
+  })
+
+  it('a 1008 whose probe is 401 is unauthorized and the client clears the store', async () => {
+    setCredential({ credential: 'K', id: 'd1' })
+    const h = harness({ probe: api.probe, token: 'K' })
+    stubFetch(json(401, { error: { code: 'unauthorized', message: 'revoked' } }))
+    h.ws().remoteClose(1008)
+    await settled()
+
+    expect(h.statuses.at(-1)).toBe('unauthorized')
+    expect(h.calls.onUnauthorized).toBe(1)
+    expect(h.timer.pending()).toBe(0)
+    expect(getToken()).toBeNull()
+  })
+
+  it('a non-1008 close does not probe before the third failure; the credential rides the subprotocol only', () => {
+    const p = deferredProbe()
+    const h = harness({ probe: p.probe, token: 'K' })
+    h.ws().remoteClose(1006)
+    expect(p.calls).toEqual([])
+    expect(h.timer.delays).toEqual([1000])
+    expect(h.ws().protocols).toEqual(['tsukuru.v1', 'bearer.K'])
+    expect(h.url(0)).not.toContain('K')
   })
 
   it('never probes while the socket keeps opening, however often it drops', () => {

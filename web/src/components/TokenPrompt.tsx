@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react'
 
-// The gate shown when there is no token: nothing else in the app runs, so no request and no socket
-// is ever made without one. The value is a password field, verified by the Node before it is stored.
+// The gate shown when nothing is held: no code, no credential and no token. Nothing else in the app
+// runs, so no request and no socket is ever made without one. The value is a password field, and it
+// may be a pairing link, a bare pairing code or a TSUKURU_TOKEN — the Node decides which.
 export function TokenPrompt(props: {
   notice?: string | undefined
   onSubmit: (token: string) => Promise<void>
@@ -14,7 +15,7 @@ export function TokenPrompt(props: {
     e.preventDefault()
     const trimmed = value.trim()
     if (!trimmed) {
-      setProblem('The token cannot be empty.')
+      setProblem('Nothing to paste.')
       return
     }
     setProblem(null)
@@ -29,14 +30,17 @@ export function TokenPrompt(props: {
   return (
     <form className="gate" onSubmit={submit}>
       <h1 className="wordmark">Tsukuru</h1>
-      <p className="lede">Paste the token the Node printed. It is kept in this tab only.</p>
+      <p className="lede">
+        Open the pairing link the Node printed, paste its code, or paste a TSUKURU_TOKEN. A pasted
+        token is kept in this tab only.
+      </p>
       {props.notice ? (
         <p className="notice" role="alert">
           {props.notice}
         </p>
       ) : null}
       <label className="label" htmlFor="session-token">
-        Session token
+        Paste the pairing link, the pairing code, or a TSUKURU_TOKEN
       </label>
       <input
         id="session-token"

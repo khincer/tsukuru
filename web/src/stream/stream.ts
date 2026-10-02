@@ -70,7 +70,7 @@ export function openStream(o: StreamOptions): { stop(): void } {
       onStatus('live')
     }
     ws.onmessage = (e) => onFrame(e.data)
-    ws.onclose = () => onDrop()
+    ws.onclose = (e) => onDrop(e.code)
   }
 
   function onFrame(data: string): void {
@@ -91,11 +91,12 @@ export function openStream(o: StreamOptions): { stop(): void } {
 
   // A drop after a live socket is one failure, not the start of a streak: the log is fine, the
   // connection was not. Only failures that never opened accumulate towards a probe.
-  function onDrop(): void {
+  // 1008 is the Node's policy close (a revoked device): ask REST now instead of after three failures.
+  function onDrop(code: number): void {
     if (stopped) return
     fails = opened ? 1 : fails + 1
     opened = false
-    if (fails % PROBE_AFTER === 0) void runProbe()
+    if (code === 1008 || fails % PROBE_AFTER === 0) void runProbe()
     else retry()
   }
 
