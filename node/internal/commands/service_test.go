@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,15 +44,30 @@ func auditLog(t *testing.T, st *events.Store) {
 	}
 }
 
-// auditProblems lists the rows that break the invariant: provider telemetry carries no ids,
-// and a command row cites an earlier row.
+// auditProblems lists the rows that break the invariant: provider telemetry carries no ids, a
+// command row cites an earlier row, node.prompt / node.abort open an operation (an op- id, no
+// cause) and a node.error closes one (the same op id, citing the node.prompt / node.abort row).
 func auditProblems(st *events.Store) (out []string) {
 	evs, err := st.Read(ctx, 0)
 	if err != nil { // ponytail: a store the test closed cannot be read back, so it goes unaudited
 		return nil
 	}
+	bySeq := map[int64]events.Event{}
+	for _, e := range evs {
+		bySeq[e.Seq] = e
+	}
 	for _, e := range evs {
 		switch {
+		case e.Type == "node.prompt" || e.Type == "node.abort":
+			if !opIDRe.MatchString(e.CorrelationID) || e.CausationID != 0 {
+				out = append(out, fmt.Sprintf("seq %d %s corr=%q cause=%d, want an op- id and no cause", e.Seq, e.Type, e.CorrelationID, e.CausationID))
+			}
+		case e.Type == "node.error":
+			op := bySeq[e.CausationID]
+			if !opIDRe.MatchString(e.CorrelationID) || e.CausationID <= 0 || e.CausationID >= e.Seq ||
+				(op.Type != "node.prompt" && op.Type != "node.abort") || op.CorrelationID != e.CorrelationID {
+				out = append(out, fmt.Sprintf("seq %d node.error corr=%q cites %d (%s), want an op- id and the node.prompt / node.abort row of that op", e.Seq, e.CorrelationID, e.CausationID, op.Type))
+			}
 		case strings.HasPrefix(e.Type, "provider."):
 			if e.CorrelationID != "" || e.CausationID != 0 {
 				out = append(out, fmt.Sprintf("seq %d %s carries ids corr=%q cause=%d", e.Seq, e.Type, e.CorrelationID, e.CausationID))
@@ -270,15 +286,31 @@ func TestAuditFindsBrokenRows(t *testing.T) {
 	row(transitioned, "c1", 8, Acknowledged)           // 13 ok
 	rowR(transitioned, "c1", 0, Cancelled, "aborted")  // 14 no cause: Abort's rows are held to the rule too
 	rowR(transitioned, "c1", 13, Cancelled, "aborted") // 15 ok
+	const opA, opB = "op-0123456789abcdef", "op-aaaaaaaaaaaaaaaa"
+	row("node.prompt", opA, 0, "")                   // 16 ok
+	row("node.prompt", "", 0, "")                    // 17 no op id
+	row("node.prompt", opA, 3, "")                   // 18 an operation has no cause
+	row("node.abort", "op-xyz", 0, "")               // 19 malformed op id
+	row("node.abort", "op-0123456789ABCDEF", 0, "")  // 20 op id is lowercase hex
+	row("node.abort", opB, 0, "")                    // 21 ok
+	row("node.error", opA, 16, "")                   // 22 ok: cites its node.prompt
+	row("node.error", opA, 0, "")                    // 23 no cause
+	row("node.error", opA, 24, "")                   // 24 cites itself
+	row("node.error", "op-bbbbbbbbbbbbbbbb", 16, "") // 25 cites the node.prompt of another op
+	row("node.error", "", 16, "")                    // 26 no op id
+	row("node.error", opA, 22, "")                   // 27 cites a node.error, not an operation
+	row("node.error", opB, 21, "")                   // 28 ok: cites its node.abort
+	row("node.error", opB, 30, "")                   // 29 cites a later row
 	got := auditProblems(st)
-	wantSeqs := []string{"seq 2 ", "seq 3 ", "seq 5 ", "seq 6 ", "seq 7 ", "seq 9 ", "seq 10 ", "seq 11 ", "seq 12 ", "seq 14 "}
+	wantSeqs := []string{"seq 2 ", "seq 3 ", "seq 5 ", "seq 6 ", "seq 7 ", "seq 9 ", "seq 10 ", "seq 11 ", "seq 12 ", "seq 14 ",
+		"seq 17 ", "seq 18 ", "seq 19 ", "seq 20 ", "seq 23 ", "seq 24 ", "seq 25 ", "seq 26 ", "seq 27 ", "seq 29 "}
 	for i, seq := range wantSeqs {
 		if i >= len(got) || !strings.HasPrefix(got[i], seq) {
-			t.Fatalf("problems %q, want exactly rows 2, 3, 5, 6, 7, 9, 10, 11, 12, 14", got)
+			t.Fatalf("problems %q, want exactly rows %s", got, wantSeqs)
 		}
 	}
 	if len(got) != len(wantSeqs) {
-		t.Fatalf("problems %q, want exactly rows 2, 3, 5, 6, 7, 9, 10, 11, 12, 14", got)
+		t.Fatalf("problems %q, want exactly rows %s", got, wantSeqs)
 	}
 }
 
@@ -508,6 +540,100 @@ func TestPromptProviderError(t *testing.T) {
 	}
 }
 
+// opIDRe is the operation id of a node.prompt / node.abort row and of the node.error it leads to.
+var opIDRe = regexp.MustCompile(`^op-[0-9a-f]{16}$`)
+
+// rowsOf returns the rows of one type, in seq order.
+func rowsOf(t *testing.T, st *events.Store, typ string) (out []events.Event) {
+	t.Helper()
+	evs, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Type == typ {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// byCorr is the lookup ix_corr serves, as a filter over the whole log: every row of one
+// correlation id, in ascending seq. (There is no Store.ByCorrelation until p1-command-trace.)
+func byCorr(t *testing.T, st *events.Store, corr string) (out []events.Event) {
+	t.Helper()
+	evs, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.CorrelationID == corr {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// Each Prompt gets its own operation id, stored as the correlation id of its node.prompt row,
+// which has no cause and an unchanged payload.
+func TestPromptOpID(t *testing.T) {
+	f := fake.New()
+	f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, nil }
+	svc, st := newService(t, f)
+	for _, text := range []string{"one", "two"} {
+		if err := svc.Prompt(ctx, "s1", text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := rowsOf(t, st, "node.prompt")
+	if len(rows) != 2 {
+		t.Fatalf("%d node.prompt rows, want 2", len(rows))
+	}
+	for i, r := range rows {
+		if !opIDRe.MatchString(r.CorrelationID) || r.CausationID != 0 {
+			t.Fatalf("node.prompt seq %d corr %q cause %d, want an op- id and NULL cause", r.Seq, r.CorrelationID, r.CausationID)
+		}
+		if want := fmt.Sprintf(`{"session_id":"s1","text":%q}`, []string{"one", "two"}[i]); string(r.Payload) != want {
+			t.Fatalf("payload %s, want %s unchanged", r.Payload, want)
+		}
+	}
+	if rows[0].CorrelationID == rows[1].CorrelationID {
+		t.Fatalf("two prompts share the op id %q", rows[0].CorrelationID)
+	}
+}
+
+// A failed SendPrompt records node.error under the SAME op id as its node.prompt, citing it; the
+// next prompt starts a new operation. A lookup by that id returns both rows in ascending seq.
+func TestPromptFailureSharesOpID(t *testing.T) {
+	f := fake.New()
+	f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+	svc, st := newService(t, f)
+	for range 2 {
+		if err := svc.Prompt(ctx, "s1", "hi"); !errors.Is(err, ErrProvider) {
+			t.Fatalf("got %v, want ErrProvider", err)
+		}
+	}
+	prompts, errs := rowsOf(t, st, "node.prompt"), rowsOf(t, st, "node.error")
+	if len(prompts) != 2 || len(errs) != 2 {
+		t.Fatalf("%d node.prompt and %d node.error rows, want 2 and 2", len(prompts), len(errs))
+	}
+	for i, p := range prompts {
+		e := errs[i]
+		if !opIDRe.MatchString(e.CorrelationID) || e.CorrelationID != p.CorrelationID {
+			t.Fatalf("node.error corr %q, want the node.prompt op id %q", e.CorrelationID, p.CorrelationID)
+		}
+		if e.CausationID != p.Seq {
+			t.Fatalf("node.error cites seq %d, want the node.prompt row, seq %d", e.CausationID, p.Seq)
+		}
+		if got := byCorr(t, st, p.CorrelationID); len(got) != 2 || got[0].Seq != p.Seq || got[1].Seq != e.Seq {
+			t.Fatalf("rows of %s: %+v, want node.prompt seq %d then node.error seq %d", p.CorrelationID, got, p.Seq, e.Seq)
+		}
+	}
+	if prompts[0].CorrelationID == prompts[1].CorrelationID {
+		t.Fatalf("two failing prompts share the op id %q", prompts[0].CorrelationID)
+	}
+}
+
 // Prompt holds mu across SendPrompt, so an Ingest racing it appends nothing until
 // the provider call returns, and node.prompt always precedes the provider events.
 func TestPromptHoldsMu(t *testing.T) {
@@ -626,6 +752,63 @@ func TestAbortOrder(t *testing.T) {
 	}
 	if got := payloads(t, st2, "node.error"); len(got) != 1 || got[0] != `{"message":"boom","op":"abort","session_id":"s1"}` {
 		t.Fatalf("node.error payload %v", got)
+	}
+}
+
+// Each Abort gets its own operation id on its node.abort row (NULL cause, payload unchanged); the
+// CANCELLED rows it writes keep the command id as their correlation.
+func TestAbortOpID(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	id := ackCommand(t, svc, f)
+	for range 2 { // the first cancels the open command, the second has none
+		if err := svc.Abort(ctx, "s1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := rowsOf(t, st, "node.abort")
+	if len(rows) != 2 {
+		t.Fatalf("%d node.abort rows, want 2", len(rows))
+	}
+	for _, r := range rows {
+		if !opIDRe.MatchString(r.CorrelationID) || r.CausationID != 0 || string(r.Payload) != `{"session_id":"s1"}` {
+			t.Fatalf("node.abort seq %d corr %q cause %d payload %s, want an op- id, NULL cause and the unchanged payload", r.Seq, r.CorrelationID, r.CausationID, r.Payload)
+		}
+	}
+	if rows[0].CorrelationID == rows[1].CorrelationID {
+		t.Fatalf("two aborts share the op id %q", rows[0].CorrelationID)
+	}
+	if got := byCorr(t, st, rows[0].CorrelationID); len(got) != 1 {
+		t.Fatalf("rows of %s: %+v, want only its node.abort (CANCELLED keeps the command id)", rows[0].CorrelationID, got)
+	}
+	if last, _, _ := st.Latest(ctx, id); last.CorrelationID != id || last.CausationID != rows[0].Seq {
+		t.Fatalf("CANCELLED corr %q cites %d, want %q citing the node.abort row, seq %d", last.CorrelationID, last.CausationID, id, rows[0].Seq)
+	}
+}
+
+// A provider Abort failure after the commit records node.error under the op id of that node.abort
+// row, citing it (not the CANCELLED row written after it).
+func TestAbortProviderFailureSharesOpID(t *testing.T) {
+	f := fake.New()
+	boom := errors.New("boom")
+	svc, st := newService(t, abortProbe{Fake: f, err: boom})
+	ackCommand(t, svc, f)
+	if err := svc.Abort(ctx, "s1"); !errors.Is(err, ErrProvider) || !errors.Is(err, boom) {
+		t.Fatalf("got %v, want ErrProvider wrapping boom", err)
+	}
+	aborts, errs := rowsOf(t, st, "node.abort"), rowsOf(t, st, "node.error")
+	if len(aborts) != 1 || len(errs) != 1 {
+		t.Fatalf("%d node.abort and %d node.error rows, want 1 and 1", len(aborts), len(errs))
+	}
+	a, e := aborts[0], errs[0]
+	if !opIDRe.MatchString(e.CorrelationID) || e.CorrelationID != a.CorrelationID {
+		t.Fatalf("node.error corr %q, want the node.abort op id %q", e.CorrelationID, a.CorrelationID)
+	}
+	if e.CausationID != a.Seq {
+		t.Fatalf("node.error cites seq %d, want the node.abort row, seq %d", e.CausationID, a.Seq)
+	}
+	if got := byCorr(t, st, a.CorrelationID); len(got) != 2 || got[0].Seq != a.Seq || got[1].Seq != e.Seq {
+		t.Fatalf("rows of %s: %+v, want node.abort seq %d then node.error seq %d", a.CorrelationID, got, a.Seq, e.Seq)
 	}
 }
 

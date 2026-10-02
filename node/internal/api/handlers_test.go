@@ -586,12 +586,21 @@ func TestPromptRecorded(t *testing.T) {
 	if len(evs) != 1 || evs[0].Type != "node.prompt" || json.Unmarshal(evs[0].Payload, &p) != nil || p.Text != text || p.Session_id != "s1" {
 		t.Fatalf("log %+v", evs)
 	}
+	opID := regexp.MustCompile(`^op-[0-9a-f]{16}$`)
+	if wire := g.page("from_seq=0").Events; len(wire) != 1 || !opID.MatchString(wire[0].CorrelationID) || wire[0].CausationID != 0 {
+		t.Fatalf("/events shows %+v, want node.prompt with an op- correlation_id and no causation_id", wire)
+	}
 	g.f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
 	g.wantErr(g.call("POST", "/sessions/s2/prompt", `{"text":"x"}`), 502, "provider_error")
-	if evs := g.log(); len(evs) != 3 || evs[2].Type != "node.error" || !strings.Contains(string(evs[2].Payload), `"op":"prompt"`) {
+	evs = g.log()
+	if len(evs) != 3 || evs[2].Type != "node.error" || !strings.Contains(string(evs[2].Payload), `"op":"prompt"`) {
 		t.Fatalf("a failed prompt must record node.error: %+v", evs)
 	}
-	g.want(g.call("GET", "/events", ""), 200, "EventsResponse")
+	wire := g.page("from_seq=0").Events // the failed prompt's node.prompt and its node.error share one op id
+	if len(wire) != 3 || !opID.MatchString(wire[1].CorrelationID) || wire[2].CorrelationID != wire[1].CorrelationID ||
+		wire[2].CausationID != wire[1].Seq || wire[1].CorrelationID == wire[0].CorrelationID {
+		t.Fatalf("/events shows %+v, want node.error sharing the failed prompt's op id and citing it", wire)
+	}
 }
 
 func TestAbort(t *testing.T) {
@@ -612,6 +621,11 @@ func TestAbort(t *testing.T) {
 		if evs[n-3].Type != "node.abort" || evs[n-3].SessionID != "s2" || evs[n-2].Type != "node.abort" || evs[n-2].SessionID != "s1" || evs[n-1].Type != "command.transitioned" || evs[n-1].CausationID != evs[n-2].Seq {
 			t.Fatalf("log tail %+v", evs[n-3:])
 		}
+		// each node.abort has its own op id and no cause; the CANCELLED row keeps the command id
+		if op := regexp.MustCompile(`^op-[0-9a-f]{16}$`); !op.MatchString(evs[n-3].CorrelationID) || !op.MatchString(evs[n-2].CorrelationID) ||
+			evs[n-3].CorrelationID == evs[n-2].CorrelationID || evs[n-3].CausationID != 0 || evs[n-2].CausationID != 0 || evs[n-1].CorrelationID != r.CommandID {
+			t.Fatalf("ids on the log tail %+v", evs[n-3:])
+		}
 		calls := g.f.Calls
 		if len(calls) != 3 || calls[1] != (fake.Call{Method: "Abort", SessionID: "s2"}) || calls[2] != (fake.Call{Method: "Abort", SessionID: "s1"}) {
 			t.Fatalf("calls %+v", calls)
@@ -629,6 +643,11 @@ func TestAbort(t *testing.T) {
 		g.wantErr(g.call("POST", "/sessions/s1/abort", `{}`), 502, "provider_error")
 		if evs := g.log(); len(evs) != 2 || evs[1].Type != "node.error" || !strings.Contains(string(evs[1].Payload), `"op":"abort"`) {
 			t.Fatalf("log %+v", evs)
+		}
+		wire := g.page("from_seq=0").Events // the node.error shares the node.abort's op id and cites it
+		if len(wire) != 2 || !regexp.MustCompile(`^op-[0-9a-f]{16}$`).MatchString(wire[0].CorrelationID) ||
+			wire[1].CorrelationID != wire[0].CorrelationID || wire[1].CausationID != wire[0].Seq {
+			t.Fatalf("/events shows %+v, want node.error sharing the node.abort's op id and citing it", wire)
 		}
 	})
 }

@@ -257,11 +257,19 @@ func (s *Service) openCmds(ctx context.Context, session string) ([]*cmd, error) 
 	return cs, nil
 }
 
-// nodeEvent appends a node.* event of the session.
-func (s *Service) nodeEvent(ctx context.Context, typ, session string, p map[string]string) error {
+// newID returns prefix and 16 lowercase hex characters (8 crypto-random bytes): "cmd-" names a
+// command, "op-" a Prompt or Abort call.
+func newID(prefix string) string {
+	var b [8]byte
+	rand.Read(b[:])
+	return prefix + hex.EncodeToString(b[:])
+}
+
+// nodeEvent appends a node.* event of the session under the operation id op, citing the row
+// cause (0 stores NULL), and returns its seq.
+func (s *Service) nodeEvent(ctx context.Context, typ, session, op string, cause int64, p map[string]string) (int64, error) {
 	p["session_id"] = session
-	_, err := s.append(ctx, nil, typ, session, "", 0, p)
-	return err
+	return s.append(ctx, nil, typ, session, op, cause, p)
 }
 
 // RunRecovery reconciles every command stranded at DISPATCHED against provider truth
@@ -385,26 +393,31 @@ func (s *Service) callProvider(ctx context.Context, f func(context.Context) erro
 	return f(c)
 }
 
-// providerFailed records a failed provider call as node.error and returns it as ErrProvider.
-func (s *Service) providerFailed(ctx context.Context, op, session string, cause error) error {
-	if err := s.nodeEvent(ctx, "node.error", session, map[string]string{"op": op, "message": cause.Error()}); err != nil {
-		return err
+// providerFailed records a failed provider call (opName is "prompt" or "abort") as node.error
+// under the call's operation id opID, citing the node.prompt / node.abort row cause, and returns
+// err as ErrProvider.
+func (s *Service) providerFailed(ctx context.Context, opName, session, opID string, cause int64, err error) error {
+	if _, werr := s.nodeEvent(ctx, "node.error", session, opID, cause, map[string]string{"op": opName, "message": err.Error()}); werr != nil {
+		return werr
 	}
-	return fmt.Errorf("%w: %w", ErrProvider, cause)
+	return fmt.Errorf("%w: %w", ErrProvider, err)
 }
 
 // Prompt records the prompt text verbatim as node.prompt, then sends it to the
 // provider; provider events that follow therefore come after node.prompt. mu is held
-// across SendPrompt. No command is created. A provider failure is recorded as
-// node.error and returned as ErrProvider.
+// across SendPrompt. No command is created. The call gets one operation id ("op-..."), the
+// correlation id of node.prompt (which cites nothing) and of the node.error a provider failure
+// is recorded as, which cites the node.prompt row; the failure is returned as ErrProvider.
 func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.nodeEvent(ctx, "node.prompt", sessionID, map[string]string{"text": text}); err != nil {
+	op := newID("op-")
+	p, err := s.nodeEvent(ctx, "node.prompt", sessionID, op, 0, map[string]string{"text": text})
+	if err != nil {
 		return err
 	}
 	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.SendPrompt(c, sessionID, text) }); err != nil {
-		return s.providerFailed(ctx, "prompt", sessionID, err)
+		return s.providerFailed(ctx, "prompt", sessionID, op, p, err)
 	}
 	return nil
 }
@@ -413,8 +426,10 @@ func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
 // "aborted"), each CANCELLED row citing node.abort, in one transaction, then calls the
 // provider abort, all under mu. The provider call stays outside the transaction so no
 // tx is held open across provider HTTP. The events the provider emits afterwards arrive
-// through Ingest and change no command. A provider failure is recorded as node.error and
-// returned as ErrProvider.
+// through Ingest and change no command. The call gets one operation id ("op-..."), the
+// correlation id of node.abort (which cites nothing; the CANCELLED rows keep their command id)
+// and of the node.error a provider failure is recorded as, which cites the node.abort row; the
+// failure is returned as ErrProvider.
 func (s *Service) Abort(ctx context.Context, sessionID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -429,7 +444,8 @@ func (s *Service) Abort(ctx context.Context, sessionID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	a, err := s.append(ctx, tx, "node.abort", sessionID, "", 0, map[string]string{"session_id": sessionID})
+	op := newID("op-")
+	a, err := s.append(ctx, tx, "node.abort", sessionID, op, 0, map[string]string{"session_id": sessionID})
 	if err != nil {
 		return err
 	}
@@ -447,7 +463,7 @@ func (s *Service) Abort(ctx context.Context, sessionID string) error {
 		return err
 	}
 	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.Abort(c, sessionID) }); err != nil {
-		return s.providerFailed(ctx, "abort", sessionID, err)
+		return s.providerFailed(ctx, "abort", sessionID, op, a, err)
 	}
 	return nil
 }
@@ -473,9 +489,7 @@ func (s *Service) Approve(ctx context.Context, permissionID string, r provider.R
 	if err != nil {
 		return "", err
 	}
-	var b [8]byte
-	rand.Read(b[:])
-	c := &cmd{payload: payload{CommandID: "cmd-" + hex.EncodeToString(b[:]), Kind: kind, PermissionID: permissionID, Reply: r}, session: asked.SessionID}
+	c := &cmd{payload: payload{CommandID: newID("cmd-"), Kind: kind, PermissionID: permissionID, Reply: r}, session: asked.SessionID}
 
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
