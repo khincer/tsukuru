@@ -631,10 +631,12 @@ func TestE2ESecurity(t *testing.T) {
 // receiving every event, in order, including those appended after the drop. The events go
 // straight through the store: the fake would panic past its 64 buffered events. The library
 // drops the socket when a write deadline passes, so the slow client sees a read error, not a
-// close frame.
+// close frame. The write timeout is far above any scheduling stall of the test's own reader
+// (the fast client pauses 500ms mid-stream and must survive it): a tight timeout dropped the
+// fast client too, under -race, whenever its reader fell behind by more than the timeout.
 func TestE2ESlowConsumer(t *testing.T) {
 	r := newRig(t)
-	n := serve(t, r, func(c *api.Config) { c.WriteTimeout = 200 * time.Millisecond })
+	n := serve(t, r, func(c *api.Config) { c.WriteTimeout = 2 * time.Second })
 	slow := n.mustDial(t, 0) // never reads
 	fast := n.mustDial(t, 0)
 	const total = 1000
@@ -655,6 +657,9 @@ func TestE2ESlowConsumer(t *testing.T) {
 	}()
 	for i := 0; i < total; i++ {
 		fast.next()
+		if i == 900 {
+			time.Sleep(500 * time.Millisecond) // a reader hiccup (GC, -race, a loaded CI) must not look like a slow consumer
+		}
 	}
 	if err := <-appended; err != nil {
 		t.Fatal(err)
