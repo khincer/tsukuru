@@ -16,14 +16,18 @@ cd ../node
 TSUKURU_PROVIDER=fake TSUKURU_WEB_DIR=../web/dist go run ./cmd/tsukuru
 ```
 
-The Node prints the URL to open, token included:
+The Node prints the URL to open and a one-time pairing link:
 
 ```
 tsukuru: web: serving C:\Users\you\tsukuru\web\dist
-tsukuru: open http://127.0.0.1:50067/#token=GxUeVpCMqcntV...
+tsukuru: open http://127.0.0.1:50067/
+tsukuru: pair http://127.0.0.1:50067/#code=q2M7hK1tYbR9xW0cE4pL6nF8jA3s
 ```
 
-Open it, pick `ses_demo`, send a prompt, then Approve the operation it asks for.
+Open the pair link. The code is single-use and dies with the Node process; the browser
+exchanges it for a revocable credential it keeps in `localStorage`, so a reload lands
+straight back in the app, and **Sign out** in the bar revokes that credential on the
+Node. Then pick `ses_demo`, send a prompt, and Approve the operation it asks for.
 `fake` answers without a real agent; drop `TSUKURU_PROVIDER` to drive OpenCode
 instead. Node as `web/package.json` `engines` asks (22.22.2+, 24.15+ or 26+), and in
 PowerShell set the two variables with `$env:NAME = 'value'` before the command rather
@@ -38,7 +42,8 @@ cd node && TSUKURU_ALLOWED_ORIGINS=http://localhost:5173 go run ./cmd/tsukuru
 
 The proxy carries both the REST calls and the WebSocket, so the Node runs on its own
 and needs the dev origin allowlisted: it refuses an Origin that is neither loopback
-nor listed, and prints the base URL without a token to paste into the form.
+nor listed. The Vite page has no pairing fragment to exchange, so paste the printed
+pair link into the prompt.
 
 ## TSUKURU_WEB_DIR
 
@@ -63,12 +68,15 @@ cd web  && npm test && npm run typecheck && npm run build && npm run test:dist
 
 ## Security
 
-- The session token is kept in `sessionStorage`. It leaves the URL fragment once, on
-  arrival, and is never written back.
-- The URL the Node prints carries `#token=`, so it stays in browser history until you
-  clear it. Set `TSUKURU_TOKEN` (`[A-Za-z0-9_-]{32,}`) to paste the token in yourself.
+- The pairing code is single-use, is stripped from the URL before the app makes any
+  request, and afterwards lives only in that one exchange body.
+- The credential the exchange returns is kept in `localStorage` and sent in the
+  `Authorization` header, with the WebSocket in a subprotocol. Nothing rewrites it
+  back into a URL.
+- `TSUKURU_TOKEN` (`[A-Za-z0-9_-]{32,}`) is an optional admin break-glass: a static
+  token the Node never prints, and which a browser keeps per tab in `sessionStorage`.
 - Static files are public: a browser has to be able to download the client. Every API
-  call needs the token in the `Authorization` header, and the WebSocket in a
+  call needs the credential in the `Authorization` header, and the WebSocket in a
   subprotocol.
 
 [design.md](design.md) has the visual language; [AGENTS.md](AGENTS.md) has the working

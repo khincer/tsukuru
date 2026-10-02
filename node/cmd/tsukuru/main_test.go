@@ -54,17 +54,23 @@ func (s *syncBuf) String() string {
 	return s.b.String()
 }
 
+// fixedToken is the static token every test node runs with: a known 32-char value, so
+// "the token never reached stderr" is a real assertion and never a vacuous one. The Node
+// mints nothing, so a test that wants no token overrides it with "".
+const fixedToken = "aB_-aB_-aB_-aB_-aB_-aB_-aB_-aB_-"
+
 // node is one run() on its own goroutine; the test cancels its ctx the way a signal would.
 type node struct {
 	t      *testing.T
 	out    *syncBuf
+	tok    string // TSUKURU_TOKEN this run was given, read back for url()'s shim
 	cancel context.CancelFunc
 	done   chan struct{}
 	code   int
 }
 
 // start configures the process environment (fake provider, random loopback port,
-// fresh DB path, no token) with overrides on top, and runs the node.
+// fresh DB path, the fixed static token) with overrides on top, and runs the node.
 func start(t *testing.T, env map[string]string) *node {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -78,7 +84,7 @@ func start(t *testing.T, env map[string]string) *node {
 func startOn(t *testing.T, env map[string]string, ctx context.Context, cancel context.CancelFunc) *node {
 	t.Helper()
 	all := map[string]string{
-		"TSUKURU_PROVIDER": "fake", "TSUKURU_ADDR": "127.0.0.1:0", "TSUKURU_TOKEN": "",
+		"TSUKURU_PROVIDER": "fake", "TSUKURU_ADDR": "127.0.0.1:0", "TSUKURU_TOKEN": fixedToken,
 		"TSUKURU_ALLOWED_ORIGINS": "", "TSUKURU_DB_PATH": filepath.Join(t.TempDir(), "sub", "tsukuru.db"),
 		"TSUKURU_WEB_DIR": "",
 	}
@@ -86,7 +92,7 @@ func startOn(t *testing.T, env map[string]string, ctx context.Context, cancel co
 	for k, v := range all {
 		t.Setenv(k, v)
 	}
-	n := &node{t: t, out: &syncBuf{}, cancel: cancel, done: make(chan struct{})}
+	n := &node{t: t, out: &syncBuf{}, tok: all["TSUKURU_TOKEN"], cancel: cancel, done: make(chan struct{})}
 	go func() { n.code = run(ctx, n.out); close(n.done) }()
 	t.Cleanup(func() {
 		cancel()
@@ -119,12 +125,19 @@ func eventually(t *testing.T, ok func() bool) {
 	}
 }
 
-// url waits for the startup line and returns the URL it printed.
-func (n *node) url() string {
+// open waits for the startup line and returns the URL it printed, verbatim: the Node puts
+// no token there any more.
+func (n *node) open() string {
 	var m []string
 	eventually(n.t, func() bool { m = urlRe.FindStringSubmatch(n.out.String()); return m != nil })
 	return m[1]
 }
+
+// url is open() plus the "#token="<token> tail the older call sites cut, so their
+// `strings.Cut(n.url(), "/#token=")` keeps yielding the token this run authenticates with.
+// The Node never prints it; the test hands it over from its own environment. Deliberate
+// debt (design 13): migrate those sites to open()/tok when they next need an edit.
+func (n *node) url() string { return n.open() + "#token=" + n.tok }
 
 // callRes is call with the response headers kept, for the ones a test has to read.
 func callRes(t *testing.T, method, url, token, body string) (int, http.Header, string) {
@@ -198,10 +211,7 @@ func approvals(t *testing.T, base, token string) (ids []string) {
 
 func TestRunFake(t *testing.T) {
 	n := start(t, nil)
-	base, tok, ok := strings.Cut(n.url(), "/#token=")
-	if !ok {
-		t.Fatalf("startup URL %q has no #token=", n.url())
-	}
+	base, tok := strings.TrimSuffix(n.open(), "/"), n.tok
 	api := base + "/api/v1"
 	if code, _ := call(t, "GET", api+"/approvals", "", ""); code != 401 {
 		t.Errorf("no token: status %d, want 401", code)
@@ -217,8 +227,8 @@ func TestRunFake(t *testing.T) {
 	if ids := approvals(t, base, tok); ids[0] != "s1" {
 		t.Errorf("approval session %q, want s1", ids[0])
 	}
-	if c := strings.Count(n.out.String(), tok); c != 1 {
-		t.Errorf("token appears %d times on stderr, want 1 (the startup URL only)", c)
+	if c := strings.Count(n.out.String(), tok); c != 0 {
+		t.Errorf("token appears %d times on stderr, want 0 (a token is never printed)", c)
 	}
 	n.cancel()
 	if code := n.exit(); code != 0 {
@@ -229,24 +239,58 @@ func TestRunFake(t *testing.T) {
 	}
 }
 
-func TestRunGeneratesFreshToken(t *testing.T) {
-	seen := map[string]bool{}
-	for range 2 {
-		_, tok, ok := strings.Cut(start(t, nil).url(), "#token=")
-		if !ok || !regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`).MatchString(tok) {
-			t.Fatalf("token %q: want 43 base64url chars", tok)
+// secretRe is what a minted token looked like on stderr: a base64url run long enough that
+// no path, port or code can match it.
+var secretRe = regexp.MustCompile(`[A-Za-z0-9_-]{32,}`)
+
+// TestNoGeneratedToken: with no TSUKURU_TOKEN the Node mints nothing, so the pairing code
+// is the only way in. N1, N2, N3.
+func TestNoGeneratedToken(t *testing.T) {
+	t.Run("does not print TSUKURU_TOKEN on startup", func(t *testing.T) {
+		n := start(t, map[string]string{"TSUKURU_TOKEN": ""})
+		u := n.open()
+		if !strings.HasSuffix(u, "/") || strings.ContainsAny(u, "#") {
+			t.Errorf("open line %q must end at the path, with no fragment", u)
 		}
-		seen[tok] = true
-	}
-	if len(seen) != 2 {
-		t.Error("two runs printed the same token")
-	}
+		base, code := n.pair() // the code line is still printed, so pairing works
+		if base+"/" != u {
+			t.Errorf("pair base %q and open line %q name different hosts", base, u)
+		}
+		if s := n.out.String(); strings.Contains(s, "token=") {
+			t.Errorf("a token reached stderr:\n%s", s)
+		}
+		if m := secretRe.FindString(n.out.String()); m != "" {
+			t.Errorf("stderr carries a %d-char secret-looking value %q:\n%s", len(m), m, n.out)
+		}
+		api := base + "/api/v1"
+		if sc, body := call(t, "GET", api+"/node", "", ""); sc != 401 || !strings.Contains(body, "unauthorized") {
+			t.Errorf("no Authorization: %d %q, want 401 unauthorized", sc, body)
+		}
+		// An explicitly empty bearer must not authenticate either.
+		req, _ := http.NewRequest("GET", api+"/node", nil)
+		req.Header.Set("Authorization", "Bearer ")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 401 {
+			t.Errorf(`"Bearer " with no token: %d, want 401`, res.StatusCode)
+		}
+		st, _, cred := exchange(t, base, code)
+		if st != 201 {
+			t.Fatalf("exchange: %d, want 201", st)
+		}
+		if c, _ := call(t, "GET", api+"/node", cred, ""); c != 200 {
+			t.Errorf("credential without a static token: %d, want 200", c)
+		}
+	})
 }
 
 func TestRunEnvTokenNotPrinted(t *testing.T) {
 	tok := strings.Repeat("aB_-", 8) // exactly 32 chars: the shortest accepted
 	n := start(t, map[string]string{"TSUKURU_TOKEN": tok})
-	u := n.url()
+	u := n.open()
 	if !strings.HasSuffix(u, "/") || strings.Contains(u, "#") {
 		t.Errorf("URL %q must end at the path with no fragment", u)
 	}
