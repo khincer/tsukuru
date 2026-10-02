@@ -185,6 +185,24 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
+  /api/v1/auth/exchange:
+    post:
+      operationId: exchangeCode
+      summary: Trade the single-use pairing code printed at Node start for a per-device credential
+      description: >-
+        The only operation that needs no bearer. Host and Origin are still enforced. A wrong or already-used
+        code is 401 invalid_code, identically; a malformed or oversize (over 1 KiB) body or an invalid name
+        is 400 and does not consume the code. The credential is shown once and never stored in clear.
+      security: []
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ExchangeRequest'}}}
+      responses:
+        '201': {description: The credential, shown once, content: {application/json: {schema: {$ref: '#/components/schemas/ExchangeResult'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     bearer: {type: http, scheme: bearer}
@@ -222,8 +240,23 @@ components:
               type: string
               enum: [bad_request, unauthorized, host_forbidden, origin_forbidden, not_found, method_not_allowed,
                 unsupported_media_type, payload_too_large, unknown_permission, unknown_command, idempotency_key_reused, provider_error,
-                too_many_connections, internal]
+                too_many_connections, invalid_code, internal]
             message: {type: string, minLength: 1}
+    ExchangeRequest:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: {type: string, minLength: 1}
+        name: {type: string, maxLength: 64}
+    ExchangeResult:
+      type: object
+      additionalProperties: false
+      required: [id, name, credential]
+      properties:
+        id: {type: string, minLength: 1}
+        name: {type: string, minLength: 1}
+        credential: {type: string, minLength: 1}
     NodeInfo:
       type: object
       additionalProperties: false

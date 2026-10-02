@@ -1278,12 +1278,13 @@ func TestPathsDefined(t *testing.T) {
 		"/api/v1/approvals": "get", "/api/v1/approvals/{permission_id}/reply": "post", "/api/v1/sessions": "get",
 		"/api/v1/events": "get", "/api/v1/sessions/{session_id}/prompt": "post", "/api/v1/sessions/{session_id}/abort": "post",
 		"/api/v1/ws": "get", "/api/v1/commands/{command_id}": "get", "/api/v1/node": "get",
+		"/api/v1/auth/exchange": "post",
 	}
 	for p, m := range want {
 		item, _ := paths[p].(map[string]any)
 		op, _ := item[m].(map[string]any)
 		resp, _ := op["responses"].(map[string]any)
-		if len(item) != 1 || op == nil || op["security"] == nil || resp["401"] == nil || resp["403"] == nil || resp["200"] == nil && resp["202"] == nil && resp["204"] == nil && resp["101"] == nil || p == "/api/v1/ws" && resp["503"] == nil || strings.HasPrefix(p, "/api/v1/commands/") && resp["404"] == nil {
+		if len(item) != 1 || op == nil || op["security"] == nil || resp["401"] == nil || resp["403"] == nil || resp["200"] == nil && resp["201"] == nil && resp["202"] == nil && resp["204"] == nil && resp["101"] == nil || p == "/api/v1/ws" && resp["503"] == nil || strings.HasPrefix(p, "/api/v1/commands/") && resp["404"] == nil {
 			t.Errorf("%s: want exactly %s with security, 401, 403 and a success response; got %v", p, m, item)
 		}
 	}
@@ -1295,6 +1296,9 @@ func TestPathsDefined(t *testing.T) {
 	g := newRig(t)
 	param := regexp.MustCompile(`\{[^}]+\}`)
 	for p, item := range paths {
+		if p == "/api/v1/auth/exchange" {
+			continue // routed only with a Creds registry; TestRouteSweepOnlyExchangeIsPublic covers it
+		}
 		for m := range item.(map[string]any) {
 			rec := g.call(strings.ToUpper(m), strings.TrimPrefix(param.ReplaceAllString(p, "x"), "/api/v1"), "")
 			if b := rec.Body.String(); strings.Contains(b, `"not_found"`) || strings.Contains(b, `"method_not_allowed"`) {
