@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-01 against `origin/main` (`e37032b`).
+Last reviewed: 2026-10-02 against `origin/main` (`8edd994`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +9,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `e37032b`, PRs #1–#5 merged |
+| `origin/main` | `8edd994`, PRs #1–#10 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
-| Go tests (`go test -count=1 ./...`, 10 packages) | pass (reviewed locally) |
-| Web tests (Vitest, 12 files, 174 tests) | pass (reviewed locally) |
+| Go tests (`go test -count=1 ./...`, 10 packages) | pass |
+| Web tests (Vitest, 179 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -58,6 +58,21 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   there is no `Service.Cancel` (`Abort` is the cancel); the non-loopback bind moves to
   Phase 2.
 
+### Phase 1, slice 6 — `p1-command-ledger` (shipped as three changes, PRs #8–#10)
+
+- `p1-ledger-ids` (#8): every row carries a correlation id (the command id, or an
+  `op-…` id for `node.prompt` / `node.abort` / `node.error`) and a `causation_id` (the
+  seq of the row it reacts to); each `CANCELLED` row cites its `node.abort`.
+- `p1-command-trace` (#9): `GET /api/v1/commands/{command_id}` returns the command view,
+  its events and what caused them (404 `unknown_command`); `/events?correlation_id=`.
+- `p1-idempotency` (#10): an optional `Idempotency-Key` header on approval replies,
+  prompt and abort. A replay writes nothing and answers `Idempotency-Replayed: true`;
+  a key reused for a different request is 422 `idempotency_key_reused`. Migration 003
+  adds the unique index. The web client sends a fresh `crypto.randomUUID()` per action.
+- Carried to Phase 2: keys are scoped per Node, not per principal (a token holder can
+  tell whether a key exists); clients must never derive keys from user data (the log
+  cannot redact them); `randomUUID` needs a secure context off loopback.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -69,13 +84,15 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
    report, and the tasks ledger (`sdd/p0-web-ui/tasks`) is stale. Run verify against the
    spec, then archive. The runtime ledger still holds one interrupted attempt for
    `p0-web-ui`.
-2. **Sync local `main`.** Local `main` is at `26f3dd1`; `origin/main` is `e37032b`.
+2. ~~Sync local `main`~~ — done.
 3. ~~Phantom modified files~~ — resolved. The contents were byte-identical to `HEAD`;
    git only held stale index metadata, and `git add -u` cleared it.
 4. **Prune merged branches** (`feat/p0-*`, `feat/p1-*`, `fix/*`, `chore/*`).
 5. **Never verified live (user-owned):** a browser pass against a real OpenCode, and the
    gated `TSUKURU_OPENCODE_LIVE=1` smoke test. Both are needed to settle the unknowns
    listed under Risks.
+6. **CI runners.** `actions/checkout@v4` and `actions/setup-go@v5` run on the
+   deprecated Node 20 runtime; bump them. `ubuntu-latest` moves to 26 on 2026-10-19.
 
 ## Remaining work
 
@@ -90,7 +107,7 @@ Order is by dependency. Each row becomes one SDD change.
 |---|---|---|---|
 | 1 | ~~`p1-hardening`~~ | shipped (see Done) | — |
 | 1b | `p1-resync-errors` | a `session.error` missed during an SSE disconnect resyncs as success, and startup recovery has the same blind spot; the only candidate signal is `GET /session/{id}/message` `info.error`, whose shape was never verified live — run the live smoke first | split out of hardening: needs real OpenCode evidence |
-| 2 | `p1-command-ledger` | full command lifecycle persistence, idempotency keys, correlation/causation ids on every event, command/result tracing | the base for read models, replay and remote clients |
+| 2 | ~~`p1-command-ledger`~~ | shipped (see Done) | — |
 | 3 | `p1-projects` | populate `project_id` (today always NULL; the correct source is the per-frame project in OpenCode `/global/event`), project-first organisation in API and UI | needs the ledger's ids; unlocks Phase 2 navigation |
 | 4 | `p1-identity-auth` | machine identity, real authentication replacing the static token, session persistence, process tracking | prerequisite for any remote access |
 | 5 | `p1-git` | git status, changed files and diff in the Node; a Changes view in the web client | independent of 2–4, can move earlier if wanted |
@@ -156,5 +173,8 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p0-opencode-adapter` | #593 |
 | `p0-node-api` | #611 |
 | `p1-atomic-recovery` | #661 |
-| `p1-hardening` | proposal #664, spec #665, design #666, tasks #667, verify #675 (archive report follows the PR merge) |
+| `p1-hardening` | proposal #664, spec #665, design #666, tasks #667, verify #675 |
+| `p1-ledger-ids` | `sdd/p1-ledger-ids/archive-report` |
+| `p1-command-trace` | #700 |
+| `p1-idempotency` | `sdd/p1-idempotency/archive-report` |
 | `p0-web-ui` | none yet (proposal #612, spec #613, design #614, tasks #615) |
