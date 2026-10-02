@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -98,6 +99,15 @@ func (h *handlers) ws(w http.ResponseWriter, r *http.Request) {
 	c.SetReadLimit(wsReadLimit)
 	ctx, cancel := context.WithCancel(r.Context()) // ends with the request (shutdown) or with the connection
 	defer cancel()
+	var rev atomic.Bool                      // set when this socket's credential is revoked
+	if id := credID(r.Context()); id != "" { // the static token has no id and is never revoked
+		stop, gone := h.creds.watch(id, func() { rev.Store(true); cancel() })
+		defer stop()
+		if gone {
+			rev.Store(true)
+			cancel()
+		}
+	}
 	// The only reader: it answers pings, pongs and close frames, and a data frame ends
 	// the connection (over the read limit the library closes it with 1009, otherwise 1008).
 	// It is not c.CloseRead: that helper's own Close waits 15s for its goroutine to end
@@ -123,6 +133,8 @@ func (h *handlers) ws(w http.ResponseWriter, r *http.Request) {
 		return werr
 	})
 	switch {
+	case rev.Load():
+		c.Close(websocket.StatusPolicyViolation, "revoked")
 	case r.Context().Err() != nil: // shutdown: the base context is the root
 		c.Close(websocket.StatusGoingAway, "shutting down")
 	case errors.Is(werr, context.DeadlineExceeded):
