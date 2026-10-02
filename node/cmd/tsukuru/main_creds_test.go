@@ -44,9 +44,8 @@ func headSeq(t *testing.T, path string) (n int64) {
 func TestPairLineAndExchange(t *testing.T) {
 	n := start(t, nil)
 	base, code := n.pair()
-	openBase, tok, ok := strings.Cut(n.url(), "/#token=")
-	if !ok || openBase != base {
-		t.Fatalf("open line %q lost its #token= or differs from the pair base %q", n.url(), base)
+	if open := n.open(); open != base+"/" {
+		t.Fatalf("open line %q differs from the pair base %q", open, base)
 	}
 	if st, _, cred := exchange(t, base, code); st != 201 {
 		t.Fatalf("exchange: %d", st)
@@ -56,8 +55,8 @@ func TestPairLineAndExchange(t *testing.T) {
 	if st, body, _ := exchange(t, base, code); st != 401 || !strings.Contains(body, "invalid_code") {
 		t.Errorf("reuse: %d %q, want 401 invalid_code", st, body)
 	}
-	if c, _ := call(t, "GET", base+"/api/v1/node", tok, ""); c != 200 {
-		t.Errorf("generated token: %d, want 200", c)
+	if c, _ := call(t, "GET", base+"/api/v1/node", n.tok, ""); c != 200 {
+		t.Errorf("static token: %d, want 200", c)
 	}
 }
 

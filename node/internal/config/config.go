@@ -36,7 +36,8 @@ func Addr() string { return env("TSUKURU_ADDR", "127.0.0.1:7878") }
 // Provider returns TSUKURU_PROVIDER, defaulting to opencode ("fake" selects the fake).
 func Provider() string { return env("TSUKURU_PROVIDER", "opencode") }
 
-// Token returns TSUKURU_TOKEN; empty means the Node generates one.
+// Token returns TSUKURU_TOKEN; empty means there is no static token, and pairing is the
+// only way in. The Node mints none.
 func Token() string { return os.Getenv("TSUKURU_TOKEN") }
 
 // AllowedOrigins returns the TSUKURU_ALLOWED_ORIGINS comma list, trimmed, empties dropped.

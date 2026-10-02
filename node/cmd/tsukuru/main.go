@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -127,18 +125,17 @@ func loopbackAddr(addr string) error {
 	return nil
 }
 
-// newToken validates the supplied token, or generates 32 random bytes (base64url).
-// Errors never echo the token.
-func newToken(supplied string) (tok string, generated bool, err error) {
-	if supplied != "" {
-		if !tokenRe.MatchString(supplied) {
-			return "", false, errors.New("TSUKURU_TOKEN must match " + tokenRe.String())
-		}
-		return supplied, false, nil
+// newToken validates the supplied token. An unset TSUKURU_TOKEN is the absence of one, not
+// an absence to fill: the Node mints no token, so a client gets in with the pairing code
+// (or with a credential that code handed it). Errors never echo the token.
+func newToken(supplied string) (string, error) {
+	if supplied == "" {
+		return "", nil
 	}
-	b := make([]byte, 32)
-	rand.Read(b)
-	return base64.RawURLEncoding.EncodeToString(b), true, nil
+	if !tokenRe.MatchString(supplied) {
+		return "", errors.New("TSUKURU_TOKEN must match " + tokenRe.String())
+	}
+	return supplied, nil
 }
 
 // newHTTPServer is the http.Server run serves on. Every request context derives from
@@ -196,7 +193,7 @@ func run(ctx context.Context, stderr io.Writer) int {
 	if err := loopbackAddr(addr); err != nil {
 		return refuse(err)
 	}
-	tok, generated, err := newToken(config.Token())
+	tok, err := newToken(config.Token())
 	if err != nil {
 		return refuse(err)
 	}
@@ -326,11 +323,9 @@ func run(ctx context.Context, stderr io.Writer) int {
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
-	url := "http://" + l.Addr().String() + "/"
-	if generated {
-		url += "#token=" + tok // the only place a token is ever printed
-	}
-	fmt.Fprintln(stderr, "tsukuru: open", url)
+	// No token is printed, in any mode: a static TSUKURU_TOKEN stays in the operator's
+	// shell and the pairing code below is the only secret that ever reaches a terminal.
+	fmt.Fprintln(stderr, "tsukuru: open http://"+l.Addr().String()+"/")
 	fmt.Fprintln(stderr, "tsukuru: pair http://"+l.Addr().String()+"/#code="+creds.Code()) // the only place the code is ever printed
 
 	code, runDone := 0, false

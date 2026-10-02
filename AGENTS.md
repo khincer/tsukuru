@@ -44,8 +44,9 @@ Web (`workdir: web`):
 - **All files LF**, never CRLF. Check:
   `rg -l "\r" web node .github --glob "!node_modules" --glob "!dist"` prints nothing.
 - **Security invariants — do not weaken:**
-  - the session token lives only in the `Authorization` header and the WS subprotocol —
-    never in a URL, a log, the DOM, or an error message;
+  - a credential, a token and a pairing code live only in the `Authorization` header,
+    the WS subprotocol and the one-time exchange body — never in a URL after the
+    fragment is stripped, a log, the DOM, or an error message;
   - no `console.*` in non-test `web/src` (token-leak surface);
   - no `dangerouslySetInnerHTML` / `innerHTML` — render everything as text;
   - the API is loopback-only and always token-protected; static assets are public.
