@@ -300,19 +300,34 @@ ORDER BY seq`)
 	return scanRows(rows)
 }
 
+const qOpenCommands = `SELECT ` + cols + ` FROM events e
+WHERE type='command.transitioned' AND session_id=?
+AND seq=(SELECT max(seq) FROM events WHERE type='command.transitioned' AND correlation_id=e.correlation_id)
+AND json_extract(payload,'$.state') NOT IN ('SUCCEEDED','REJECTED','CANCELLED','FAILED')
+ORDER BY seq`
+
 // OpenCommands returns the newest transition of every command of sessionID whose own
 // newest state is non-terminal, ordered by that row's seq; never a nil slice. One query,
 // no per-command Latest. Must be called outside a transaction.
 func (s *Store) OpenCommands(ctx context.Context, sessionID string) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+cols+` FROM events e
-WHERE type='command.transitioned' AND session_id=?
-AND seq=(SELECT max(seq) FROM events WHERE type='command.transitioned' AND correlation_id=e.correlation_id)
-AND json_extract(payload,'$.state') NOT IN ('SUCCEEDED','REJECTED','CANCELLED','FAILED')
-ORDER BY seq`, sessionID)
+	rows, err := s.db.QueryContext(ctx, qOpenCommands, sessionID)
 	if err != nil {
 		return nil, err
 	}
 	return scanRows(rows)
+}
+
+const qSessionProject = `SELECT project_id FROM events WHERE session_id=? AND project_id IS NOT NULL ORDER BY seq DESC LIMIT 1`
+
+// SessionProject returns the project_id of the newest row of sessionID that has one ("" with a
+// nil error when none), via ix_session. Must be called outside a transaction.
+func (s *Store) SessionProject(ctx context.Context, sessionID string) (string, error) {
+	var p string
+	err := s.db.QueryRowContext(ctx, qSessionProject, sessionID).Scan(&p)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return p, err
 }
 
 // FindNonTerminalCommand returns a command carrying permissionID whose own newest

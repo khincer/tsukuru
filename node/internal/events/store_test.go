@@ -640,8 +640,8 @@ func TestPendingEmpty(t *testing.T) {
 
 // --- migration evolution (spec: event-log / Migration evolution) ------------
 
-// schemaVersion is the user_version this release converges to: 001, 002 and 003.
-const schemaVersion = 3
+// schemaVersion is the user_version this release converges to: 001, 002, 003 and 004.
+const schemaVersion = 4
 
 // v1db builds the database the previous release left behind: only 001 applied,
 // user_version 1, holding a permission whose newest command is FAILED. It goes
@@ -709,7 +709,7 @@ func hasObject(t *testing.T, s *Store, name string) bool {
 
 func dumpSchema(ss []string) string { return strings.Join(ss, "\n") }
 
-// TestExistingDatabaseUpgrades: migrate discovers 002 and 003 on its own. Nothing in
+// TestExistingDatabaseUpgrades: migrate discovers 002, 003 and 004 on its own. Nothing in
 // migrate() knows about them; it only reads migrations/*.sql above user_version.
 func TestExistingDatabaseUpgrades(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.db")
@@ -717,7 +717,7 @@ func TestExistingDatabaseUpgrades(t *testing.T) {
 
 	s := open(t, path)
 	if v := userVersion(t, s); v != schemaVersion {
-		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 and 003", v, schemaVersion)
+		t.Fatalf("user_version = %d, want %d: migrate did not discover 002, 003 and 004", v, schemaVersion)
 	}
 	if hasObject(t, s, "ux_perm_resolved") {
 		t.Fatal("ux_perm_resolved survived the upgrade")
@@ -830,8 +830,8 @@ func TestUpgradeFromV2WithRows(t *testing.T) {
 	}
 
 	s := open(t, path)
-	if v := userVersion(t, s); v != 3 {
-		t.Fatalf("user_version = %d after the upgrade, want 3", v)
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d after the upgrade, want %d", v, schemaVersion)
 	}
 	if !hasObject(t, s, "ux_idem_key") {
 		t.Fatal("003 did not run: ux_idem_key missing")
@@ -855,13 +855,14 @@ func TestUpgradeFromV2WithRows(t *testing.T) {
 	}
 }
 
-// TestOldMigrationsUnchanged is spec scenario "Files untouched": 001 and 002 are already
+// TestOldMigrationsUnchanged is spec scenario "Files untouched": 001, 002 and 003 are already
 // applied to existing databases, so their bytes are frozen. The constants are the sha256 of
 // the files as of release 209c5fb (git show, raw bytes).
 func TestOldMigrationsUnchanged(t *testing.T) {
 	for f, want := range map[string]string{
 		"001_init.sql":                "14327a4e5341ee20606a1cd9afefbf5937a32fac6d517ca88450093d3367a6c8",
 		"002_scope_perm_resolved.sql": "bf4b2cab7fa6a1358684b03ffe39776085644406c87fa75df59f661fdfb5b4dd",
+		"003_idempotency_key.sql":     "e82cd72cba9491966c7f0f4406be5b8c43a67664f17e57395f5fe59eef819b11",
 	} {
 		body, err := migrations.ReadFile("migrations/" + f)
 		if err != nil {
@@ -1205,5 +1206,134 @@ func TestIdempotencyIndexShape(t *testing.T) {
 	err := open(t, ":memory:").db.QueryRow(`SELECT "unique", partial FROM pragma_index_list('events') WHERE name='ux_idem_key'`).Scan(&unique, &partial)
 	if err != nil || unique != 1 || partial != 1 {
 		t.Fatalf("ux_idem_key unique=%d partial=%d err=%v, want a unique partial index", unique, partial, err)
+	}
+}
+
+// v3db builds the database the release before 004 leaves behind: 001, 002 and 003 applied,
+// user_version 3, holding unstamped rows, a stamped one and a keyed prompt.
+func v3db(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var qs []string
+	for _, f := range []string{"001_init.sql", "002_scope_perm_resolved.sql", "003_idempotency_key.sql"} {
+		body, err := migrations.ReadFile("migrations/" + f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qs = append(qs, string(body))
+	}
+	qs = append(qs,
+		`INSERT INTO events(ts,type,session_id,correlation_id,payload) VALUES('t1','node.prompt','s1','op-0000000000000001','{"text":"hi"}')`,
+		`INSERT INTO events(ts,type,project_id,session_id,payload) VALUES('t2','provider.permission.asked','p','s1','{"permission_id":"per_1"}')`,
+		`INSERT INTO events(ts,type,session_id,correlation_id,payload) VALUES('t3','node.prompt','s1','op-0000000000000002','{"text":"keyed","idempotency_key":"k0"}')`,
+		`PRAGMA user_version = 3`)
+	for _, q := range qs {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestUpgradeFromV3WithRows is spec scenarios "Upgrade with rows", "Only 004 is new" and
+// "Old rows untouched": a v3 database with rows gains 004 and nothing else.
+func TestUpgradeFromV3WithRows(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "v3.db")
+	v3db(t, path)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := rawRows(t, raw)
+	raw.Close()
+	if len(before) != 3 {
+		t.Fatalf("fixture has %d rows, want 3", len(before))
+	}
+
+	s := open(t, path)
+	if v := userVersion(t, s); v != 4 {
+		t.Fatalf("user_version = %d after the upgrade, want 4", v)
+	}
+	if !hasObject(t, s, "ix_session") {
+		t.Fatal("004 did not run: ix_session missing")
+	}
+	if after := rawRows(t, s.db); !reflect.DeepEqual(before, after) {
+		t.Fatalf("existing rows changed:\nbefore %q\nafter  %q", before, after)
+	}
+	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "node.prompt", SessionID: "s1", ProjectID: "A", Payload: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.SessionProject(ctx, "s1"); err != nil || got != "A" {
+		t.Fatalf("SessionProject = %q, %v, want A", got, err)
+	}
+	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "node.prompt", Payload: []byte(`{"idempotency_key":"k0"}`)}); !errors.Is(err, ErrUnique) {
+		t.Fatalf("duplicate key on an upgraded database: %v, want ErrUnique", err)
+	}
+
+	fresh := open(t, filepath.Join(dir, "new.db"))
+	for i := 0; i < 2; i++ { // so both databases carry sqlite_sequence
+		put(t, fresh, "x", "", "", `{}`)
+	}
+	if a, b := schemaOf(t, fresh), schemaOf(t, s); !reflect.DeepEqual(a, b) {
+		t.Fatalf("fresh and upgraded schemas differ:\nfresh:\n%s\n\nupgraded:\n%s", dumpSchema(a), dumpSchema(b))
+	}
+}
+
+func putP(t *testing.T, s *Store, sid, project string) {
+	t.Helper()
+	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "x", ProjectID: project, SessionID: sid, Payload: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSessionProject: newest non-null project of the session wins (A seq 3, NULL seq 5,
+// B seq 7 -> B); an unknown or never-stamped session is "" without error.
+func TestSessionProject(t *testing.T) {
+	s := open(t, ":memory:")
+	putP(t, s, "other", "Z") // 1
+	putP(t, s, "s1", "")     // 2
+	putP(t, s, "s1", "A")    // 3
+	putP(t, s, "null", "")   // 4
+	putP(t, s, "s1", "")     // 5
+	putP(t, s, "other", "Y") // 6
+	putP(t, s, "s1", "B")    // 7
+	putP(t, s, "s1", "")     // 8
+	for sid, want := range map[string]string{"s1": "B", "other": "Y", "null": "", "missing": ""} {
+		if got, err := s.SessionProject(ctx, sid); err != nil || got != want {
+			t.Errorf("SessionProject(%q) = %q, %v, want %q", sid, got, err, want)
+		}
+	}
+}
+
+// TestSessionProjectPlan: the lookup is a SEARCH on ix_session; no scan, no temp b-tree.
+func TestSessionProjectPlan(t *testing.T) {
+	got := plan(t, open(t, ":memory:"), qSessionProject, "s1")
+	t.Logf("plan: %q", got)
+	indexed := false
+	for _, d := range got {
+		indexed = indexed || (strings.HasPrefix(d, "SEARCH") && strings.Contains(d, "ix_session"))
+		if strings.HasPrefix(d, "SCAN") || strings.Contains(d, "TEMP B-TREE") {
+			t.Errorf("unexpected plan step: %q", d)
+		}
+	}
+	if !indexed {
+		t.Fatalf("plan is not a SEARCH on ix_session: %q", got)
+	}
+}
+
+// TestOpenCommandsPlan: the session_id equality is a SEARCH on ix_session, not a table scan.
+func TestOpenCommandsPlan(t *testing.T) {
+	got := plan(t, open(t, ":memory:"), qOpenCommands, "s1")
+	t.Logf("plan: %q", got)
+	indexed := false
+	for _, d := range got {
+		indexed = indexed || (strings.HasPrefix(d, "SEARCH") && strings.Contains(d, "ix_session"))
+	}
+	if !indexed {
+		t.Fatalf("plan does not SEARCH ix_session: %q", got)
 	}
 }

@@ -1161,3 +1161,29 @@ func TestE2EIdempotentPromptAbort(t *testing.T) {
 		}
 	})
 }
+
+// A session the provider lists stamps its rows end to end (provider row, then the node.prompt that
+// follows it); a session no row of which has a project stays NULL (absent on the wire).
+func TestE2EProjectsOnEvents(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		want := "prj_stub"
+		if _, ok := r.b.(fakeBackend); ok {
+			want = "prj_fake"
+		}
+		n := serve(t, r, nil)
+		ws := n.mustDial(t, 0)
+		r.b.Seed("s1")
+		r.b.Ask("s1", "p1")
+		fs := ws.until(typed("provider.permission.asked"))
+		if got := fs[len(fs)-1].ProjectID; got != want {
+			t.Fatalf("asked project_id %q, want %q", got, want)
+		}
+		if err := r.svc.Prompt(ctx, "s9", "hi"); err != nil { // no row of s9 has a project
+			t.Fatal(err)
+		}
+		fs = ws.until(typed("node.prompt"))
+		if got := fs[len(fs)-1].ProjectID; got != "" {
+			t.Fatalf("first node.prompt of an unknown session project_id %q, want absent", got)
+		}
+	})
+}
