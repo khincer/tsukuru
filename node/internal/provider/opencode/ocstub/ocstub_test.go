@@ -202,3 +202,26 @@ func TestPromptsCounted(t *testing.T) {
 		t.Fatalf("prompts %d, want 2", s.Prompts())
 	}
 }
+
+func TestAddSessionInAndListings(t *testing.T) {
+	s := New("")
+	defer s.Close()
+	s.AddSession("plain")
+	s.AddSessionIn("in", "prj_x")
+	if s.Listings() != 0 {
+		t.Fatalf("listings %d before any GET", s.Listings())
+	}
+	do(t, s, "POST", "/session", `{}`, "") // not a listing
+	_, body, _ := do(t, s, "GET", "/session", "", "")
+	var list []struct{ ID, ProjectID string }
+	if err := json.Unmarshal([]byte(body), &list); err != nil || len(list) < 2 {
+		t.Fatalf("list %s (%v)", body, err)
+	}
+	if list[0].ID != "plain" || list[0].ProjectID != "prj_stub" || list[1].ID != "in" || list[1].ProjectID != "prj_x" {
+		t.Fatalf("list %+v", list)
+	}
+	do(t, s, "GET", "/session", "", "")
+	if s.Listings() != 2 {
+		t.Fatalf("listings %d, want 2", s.Listings())
+	}
+}

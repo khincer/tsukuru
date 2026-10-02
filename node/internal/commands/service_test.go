@@ -551,7 +551,7 @@ func TestPromptRecorded(t *testing.T) {
 	}
 	evs, _ := st.Read(ctx, 0)
 	if evs[0].SessionID != "s1" || evs[0].ProjectID != "" {
-		t.Fatalf("session %q project %q; want s1 and no project (NULL in P0)", evs[0].SessionID, evs[0].ProjectID)
+		t.Fatalf("session %q project %q; want s1 and no project (first row: no provider row to resolve a project from yet)", evs[0].SessionID, evs[0].ProjectID)
 	}
 	if want := []fake.Call{{Method: "SendPrompt", SessionID: "s1", Text: text}}; !reflect.DeepEqual(f.Calls, want) {
 		t.Fatalf("calls %+v", f.Calls)
@@ -3375,6 +3375,7 @@ func TestNoStoreReadInsideTx(t *testing.T) {
 			"store read":        {txBody(`s.store.FindByIdempotencyKey(ctx, "k")`), "s.store.FindByIdempotencyKey inside a transaction"},
 			"replay":            {txBody(`s.replay(ctx, "k", "t", nil)`), "s.replay inside a transaction"},
 			"resolved":          {txBody(`s.resolved(ctx, "p")`), "s.resolved inside a transaction"},
+			"session project":   {txBody(`s.store.SessionProject(ctx, "s")`), "s.store.SessionProject inside a transaction"},
 			"in a func literal": {txBody(`func() { s.openCmds(ctx, "s") }()`), "s.openCmds inside a transaction"},
 			"in a helper body":  {"package commands\nfunc (s *Service) step() { s.store.Latest(ctx) }\n", "step (line 2): s.store.Latest inside a tx-taking helper"},
 			"begin, no commit":  {"package commands\nfunc (s *Service) Run() { tx, _ := s.store.Begin(ctx); _ = tx }\n", "Begin without a Commit"},
@@ -3741,5 +3742,185 @@ func TestReplayWritesNothingPromptAbort(t *testing.T) {
 				t.Fatalf("provider calls %+v, want none after the setup's", f.Calls)
 			}
 		})
+	}
+}
+
+// --- project attribution (p1-projects, B2) ---------------------------------
+
+func askIn(t *testing.T, svc *Service, sid, pid, project string) {
+	t.Helper()
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: sid, PermissionID: pid, ProjectID: project}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// projectsOf is the project_id of every row of corr, in order, "" for NULL.
+func projectsOf(t *testing.T, st *events.Store, corr string) (out []string) {
+	t.Helper()
+	for _, e := range byCorr(t, st, corr) {
+		out = append(out, e.ProjectID)
+	}
+	return out
+}
+
+func wantAll(t *testing.T, got []string, n int, project string) {
+	t.Helper()
+	if !reflect.DeepEqual(got, repeat(n, project)) {
+		t.Fatalf("project_id of the command rows = %q, want %d x %q", got, n, project)
+	}
+}
+
+func TestProviderRowsStamped(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	askIn(t, svc, "s1", "p1", "A")
+	askIn(t, svc, "s1", "p2", "")
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.SessionStatus, SessionID: "s1", ProjectID: "B", Raw: []byte(`{"status":{"type":"busy"}}`)}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range rowsOf(t, st, "provider.permission.asked") {
+		got = append(got, e.ProjectID)
+	}
+	for _, e := range rowsOf(t, st, "provider.session.status") {
+		got = append(got, e.ProjectID)
+	}
+	if want := []string{"A", "", "B"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("provider row projects = %q, want %q", got, want)
+	}
+}
+
+// A command keeps the project of its own asked row: a later event stamped otherwise (or a
+// NULL asked row met by a stamped one) never changes it.
+func TestCommandChainInheritsProject(t *testing.T) {
+	svc, st := newService(t, quiet())
+	askIn(t, svc, "s1", "p1", "A")
+	id, _ := approveKeyed(t, svc, "", "p1", provider.Once)
+	for _, typ := range []string{"busy", "idle"} {
+		ev := statusEvent("s1", typ)
+		ev.ProjectID = "B"
+		if err := svc.Ingest(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantState(t, st, id, Succeeded)
+	wantAll(t, projectsOf(t, st, id), 6, "A") // REQUESTED ACCEPTED DISPATCHED ACKNOWLEDGED EXECUTING SUCCEEDED
+}
+
+func TestUnstampedAskedAllNull(t *testing.T) {
+	svc, st := newService(t, quiet())
+	askIn(t, svc, "s1", "p1", "")
+	id, _ := approveKeyed(t, svc, "", "p1", provider.Once)
+	ev := statusEvent("s1", "busy")
+	ev.ProjectID = "B"
+	if err := svc.Ingest(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+	wantAll(t, projectsOf(t, st, id), 5, "")
+}
+
+func TestRecoveryAndAbortProject(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	f.Ask("s1", "p1")
+	askIn(t, svc, "s1", "p1", "A")
+	askIn(t, svc, "s2", "p2", "B")
+	stepAll(t, svc, &cmd{payload: payload{CommandID: "cmd-p1", Kind: kind, PermissionID: "p1", Reply: provider.Once}, session: "s1", project: "A"}, toAck[:3])
+	stepAll(t, svc, &cmd{payload: payload{CommandID: "cmd-p2", Kind: kind, PermissionID: "p2", Reply: provider.Once}, session: "s2", project: "B"}, toAck)
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Abort(ctx, "s2"); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, st, "cmd-p1", Failed)
+	wantState(t, st, "cmd-p2", Cancelled)
+	wantAll(t, projectsOf(t, st, "cmd-p1"), 4, "A") // REQUESTED ACCEPTED DISPATCHED FAILED
+	wantAll(t, projectsOf(t, st, "cmd-p2"), 5, "B") // ... ACKNOWLEDGED CANCELLED
+}
+
+// --- node rows resolve their project from the log (p1-projects, B3) ---------
+
+// firstProject is the project_id of the single row of typ.
+func firstProject(t *testing.T, st *events.Store, typ string) string {
+	t.Helper()
+	rs := rowsOf(t, st, typ)
+	if len(rs) != 1 {
+		t.Fatalf("%d %s rows, want 1", len(rs), typ)
+	}
+	return rs[0].ProjectID
+}
+
+func TestPromptAfterProviderRowStamped(t *testing.T) {
+	svc, st := newService(t, quiet())
+	askIn(t, svc, "s1", "p1", "A")
+	if err := svc.Prompt(ctx, "s1", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if got := firstProject(t, st, "node.prompt"); got != "A" {
+		t.Fatalf("node.prompt project = %q, want A", got)
+	}
+}
+
+func TestSessionProjectNewestWins(t *testing.T) {
+	svc, st := newService(t, quiet())
+	askIn(t, svc, "s1", "p1", "A")
+	askIn(t, svc, "s1", "p2", "B")
+	askIn(t, svc, "s1", "p3", "")  // newer NULL row: skipped
+	askIn(t, svc, "s2", "p4", "C") // another session: never read
+	if err := svc.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := firstProject(t, st, "node.abort"); got != "B" {
+		t.Fatalf("node.abort project = %q, want B", got)
+	}
+}
+
+func TestNodeErrorSameProject(t *testing.T) {
+	f := fake.New()
+	f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+	svc, st := newService(t, f)
+	askIn(t, svc, "s1", "p1", "A")
+	if err := svc.Prompt(ctx, "s1", "hi"); !errors.Is(err, ErrProvider) {
+		t.Fatalf("got %v, want ErrProvider", err)
+	}
+	if p, e := firstProject(t, st, "node.prompt"), firstProject(t, st, "node.error"); p != "A" || e != "A" {
+		t.Fatalf("node.prompt %q node.error %q, want both A", p, e)
+	}
+}
+
+func TestPromptUnknownSessionNull(t *testing.T) {
+	svc, st := newService(t, quiet())
+	askIn(t, svc, "s1", "p1", "A") // another session has a project
+	if err := svc.Prompt(ctx, "s_new", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if got := firstProject(t, st, "node.prompt"); got != "" {
+		t.Fatalf("node.prompt project = %q, want NULL", got)
+	}
+}
+
+// Rows written before the first stamped event keep NULL (append-only); only later rows get a project.
+func TestOldRowsUntouched(t *testing.T) {
+	svc, st := newService(t, quiet())
+	askIn(t, svc, "s1", "p1", "")
+	before, _ := st.Read(ctx, 0)
+	askIn(t, svc, "s1", "p2", "A")
+	if err := svc.Prompt(ctx, "s1", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := st.Read(ctx, 0)
+	if !reflect.DeepEqual(after[:len(before)], before) {
+		t.Fatalf("old rows changed: %+v -> %+v", before, after[:len(before)])
+	}
+	if got := firstProject(t, st, "node.prompt"); got != "A" {
+		t.Fatalf("node.prompt project = %q, want A", got)
+	}
+}
+
+func TestSessionProjectErrorReturned(t *testing.T) {
+	svc, st := newService(t, quiet())
+	st.Close()
+	if err := svc.Prompt(ctx, "s1", "hi"); err == nil || errors.Is(err, ErrProvider) {
+		t.Fatalf("got %v, want an infra error", err)
 	}
 }

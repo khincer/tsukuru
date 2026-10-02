@@ -18,6 +18,7 @@ const (
 // Event is a normalized provider event. PermissionID is the asked id / replied requestID.
 type Event struct {
 	Type, SessionID, PermissionID string
+	ProjectID                     string // set by the adapter; "" = unknown
 	Raw                           json.RawMessage
 }
 

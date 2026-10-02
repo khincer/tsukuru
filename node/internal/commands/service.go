@@ -122,18 +122,21 @@ type payload struct {
 type cmd struct {
 	payload
 	session string
+	// project is the project_id of the command's own previous (or stranded, or asked) row, in
+	// memory only. Every row step writes carries it; "" stores NULL.
+	project string
 	lastSeq int64
 }
 
 // append writes one row and returns its seq, which is valid inside tx before it commits.
 // cause is the seq of the row this one reacts to; 0 stores NULL.
-func (s *Service) append(ctx context.Context, tx *sql.Tx, typ, session, corr string, cause int64, p any) (int64, error) {
+func (s *Service) append(ctx context.Context, tx *sql.Tx, typ, project, session, corr string, cause int64, p any) (int64, error) {
 	b, err := json.Marshal(p)
 	if err != nil {
 		return 0, err
 	}
 	return s.store.Append(ctx, tx, events.Event{TS: s.clock().UTC().Format(time.RFC3339Nano),
-		Type: typ, SessionID: session, CorrelationID: corr, CausationID: cause, Payload: b})
+		Type: typ, ProjectID: project, SessionID: session, CorrelationID: corr, CausationID: cause, Payload: b})
 }
 
 // step moves c to `to` citing the row `cause`, refusing illegal transitions without
@@ -149,7 +152,7 @@ func (s *Service) step(ctx context.Context, tx *sql.Tx, c *cmd, to State, cause 
 	if mod != nil {
 		mod(&p)
 	}
-	seq, err := s.append(ctx, tx, transitioned, c.session, c.CommandID, cause, p)
+	seq, err := s.append(ctx, tx, transitioned, c.project, c.session, c.CommandID, cause, p)
 	if err != nil {
 		return err
 	}
@@ -177,7 +180,7 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		Raw          json.RawMessage `json:"raw,omitempty"`
 	}{ev.SessionID, ev.PermissionID, ev.Raw}
 	if ev.Type == provider.PermissionAsked { // a request moves no command
-		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", 0, p)
+		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p)
 		return err
 	}
 	// The open commands are resolved before the transaction opens: the store holds one
@@ -187,7 +190,7 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		return err
 	}
 	if len(cs) == 0 { // no command to keep atomic with
-		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", 0, p)
+		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p)
 		return err
 	}
 	tx, err := s.store.Begin(ctx)
@@ -195,7 +198,7 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		return err
 	}
 	defer tx.Rollback()
-	e, err := s.append(ctx, tx, "provider."+ev.Type, ev.SessionID, "", 0, p)
+	e, err := s.append(ctx, tx, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p)
 	if err != nil {
 		return err
 	}
@@ -257,7 +260,7 @@ func (s *Service) openCmds(ctx context.Context, session string) ([]*cmd, error) 
 	}
 	cs := make([]*cmd, len(rows))
 	for i, r := range rows {
-		cs[i] = &cmd{session: session}
+		cs[i] = &cmd{session: session, project: r.ProjectID}
 		if err := json.Unmarshal(r.Payload, &cs[i].payload); err != nil {
 			return nil, err
 		}
@@ -275,9 +278,9 @@ func newID(prefix string) string {
 
 // nodeEvent appends a node.* event of the session under the operation id op, citing the row
 // cause (0 stores NULL), and returns its seq.
-func (s *Service) nodeEvent(ctx context.Context, typ, session, op string, cause int64, p map[string]string) (int64, error) {
+func (s *Service) nodeEvent(ctx context.Context, typ, project, session, op string, cause int64, p map[string]string) (int64, error) {
 	p["session_id"] = session
-	return s.append(ctx, nil, typ, session, op, cause, p)
+	return s.append(ctx, nil, typ, project, session, op, cause, p)
 }
 
 // RunRecovery reconciles every command stranded at DISPATCHED against provider truth
@@ -328,7 +331,7 @@ func (s *Service) recover(ctx context.Context, ev events.Event, unresolved []str
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
 		return err
 	}
-	c := &cmd{payload: p, session: ev.SessionID}
+	c := &cmd{payload: p, session: ev.SessionID, project: ev.ProjectID}
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
 		return err
@@ -404,8 +407,8 @@ func (s *Service) callProvider(ctx context.Context, f func(context.Context) erro
 // providerFailed records a failed provider call (opName is "prompt" or "abort") as node.error
 // under the call's operation id opID, citing the node.prompt / node.abort row cause, and returns
 // err as ErrProvider.
-func (s *Service) providerFailed(ctx context.Context, opName, session, opID string, cause int64, err error) error {
-	if _, werr := s.nodeEvent(ctx, "node.error", session, opID, cause, map[string]string{"op": opName, "message": err.Error()}); werr != nil {
+func (s *Service) providerFailed(ctx context.Context, opName, project, session, opID string, cause int64, err error) error {
+	if _, werr := s.nodeEvent(ctx, "node.error", project, session, opID, cause, map[string]string{"op": opName, "message": err.Error()}); werr != nil {
 		return werr
 	}
 	return fmt.Errorf("%w: %w", ErrProvider, err)
@@ -461,17 +464,22 @@ func (s *Service) PromptKeyed(ctx context.Context, key, sessionID, text string) 
 	if replayed {
 		return origin.CorrelationID, true, s.opOutcome(ctx, origin)
 	}
+	// Resolved before any write and never inside a transaction (one connection).
+	proj, err := s.store.SessionProject(ctx, sessionID)
+	if err != nil {
+		return "", false, err
+	}
 	op = newID("op-")
 	m := map[string]string{"text": text}
 	if key != "" { // "" is a real value in ux_idem_key
 		m["idempotency_key"] = key
 	}
-	p, err := s.nodeEvent(ctx, "node.prompt", sessionID, op, 0, m)
+	p, err := s.nodeEvent(ctx, "node.prompt", proj, sessionID, op, 0, m)
 	if err != nil {
 		return "", false, err
 	}
 	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.SendPrompt(c, sessionID, text) }); err != nil {
-		return op, false, s.providerFailed(ctx, "prompt", sessionID, op, p, err)
+		return op, false, s.providerFailed(ctx, "prompt", proj, sessionID, op, p, err)
 	}
 	return op, false, nil
 }
@@ -512,6 +520,10 @@ func (s *Service) AbortKeyed(ctx context.Context, key, sessionID string) (op str
 	if err != nil {
 		return "", false, err
 	}
+	proj, err := s.store.SessionProject(ctx, sessionID)
+	if err != nil {
+		return "", false, err
+	}
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
 		return "", false, err
@@ -522,7 +534,7 @@ func (s *Service) AbortKeyed(ctx context.Context, key, sessionID string) (op str
 	if key != "" { // "" is a real value in ux_idem_key
 		m["idempotency_key"] = key
 	}
-	a, err := s.append(ctx, tx, "node.abort", sessionID, op, 0, m)
+	a, err := s.append(ctx, tx, "node.abort", proj, sessionID, op, 0, m)
 	if err != nil {
 		return "", false, err
 	}
@@ -540,7 +552,7 @@ func (s *Service) AbortKeyed(ctx context.Context, key, sessionID string) (op str
 		return "", false, err
 	}
 	if err := s.callProvider(ctx, func(c context.Context) error { return s.prov.Abort(c, sessionID) }); err != nil {
-		return op, false, s.providerFailed(ctx, "abort", sessionID, op, a, err)
+		return op, false, s.providerFailed(ctx, "abort", proj, sessionID, op, a, err)
 	}
 	return op, false, nil
 }
@@ -605,7 +617,7 @@ func (s *Service) ApproveKeyed(ctx context.Context, key, permissionID string, r 
 	if err != nil {
 		return "", false, err
 	}
-	c := &cmd{payload: payload{CommandID: newID("cmd-"), Kind: kind, PermissionID: permissionID, Reply: r}, session: asked.SessionID}
+	c := &cmd{payload: payload{CommandID: newID("cmd-"), Kind: kind, PermissionID: permissionID, Reply: r}, session: asked.SessionID, project: asked.ProjectID}
 	// An empty key is a real value in ux_idem_key; omitempty on the field keeps keyless rows free of it.
 	withKey := func(p *payload) { p.IdempotencyKey = key }
 

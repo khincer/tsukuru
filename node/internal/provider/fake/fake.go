@@ -71,6 +71,9 @@ func (f *Fake) emit(ev provider.Event) {
 	if f.closed {
 		return
 	}
+	if i := slices.IndexFunc(f.sessions, func(s provider.Session) bool { return s.ID == ev.SessionID }); i >= 0 && ev.ProjectID == "" {
+		ev.ProjectID = f.sessions[i].ProjectID
+	}
 	if ev.Type == provider.SessionStatus && ev.SessionID != "" {
 		var s struct {
 			Status struct{ Type string }

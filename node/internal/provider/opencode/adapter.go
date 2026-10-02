@@ -253,8 +253,11 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 			return ctx.Err() == nil
 		}
 		watchdog.Reset(a.idle)
-		if ev := tr.data(data); ev != nil && !send(ctx, ch, *ev) {
-			return false
+		if ev := tr.data(data); ev != nil {
+			a.stamp(ctx, tr, ev)
+			if !send(ctx, ch, *ev) {
+				return false
+			}
 		}
 	}
 }
@@ -270,7 +273,37 @@ func (a *Adapter) resync(ctx context.Context, tr *tracker) ([]provider.Event, er
 	if err != nil {
 		return nil, err
 	}
-	return tr.resync(perms, status), nil
+	// Best effort: attribution never fails a reconnect. A list that works starts a new
+	// epoch (replaces the map); one that fails keeps the old map.
+	if ss, err := a.c.Sessions(ctx); err == nil {
+		tr.projects = make(map[string]string, len(ss))
+		for _, s := range ss {
+			tr.projects[s.ID] = s.ProjectID
+		}
+	}
+	evs := tr.resync(perms, status)
+	for i := range evs {
+		evs[i].ProjectID = tr.projects[evs[i].SessionID] // cache only: the list was just read
+	}
+	return evs, nil
+}
+
+// stamp sets ev.ProjectID from the cache. A miss refetches GET /session once (bounded
+// by restTimeout) and caches the answer, absent or failed as "": an unknown session
+// costs one request per epoch and its events are delivered unstamped, never dropped.
+func (a *Adapter) stamp(ctx context.Context, tr *tracker, ev *provider.Event) {
+	if ev.SessionID == "" {
+		return
+	}
+	if _, ok := tr.projects[ev.SessionID]; !ok {
+		if ss, err := a.c.Sessions(ctx); err == nil {
+			for _, s := range ss {
+				tr.projects[s.ID] = s.ProjectID
+			}
+		}
+		tr.projects[ev.SessionID] = tr.projects[ev.SessionID] // negative when still absent
+	}
+	ev.ProjectID = tr.projects[ev.SessionID]
 }
 
 const (
@@ -388,10 +421,14 @@ type perm struct {
 type tracker struct {
 	pending map[string]string // permission id -> session id
 	busy    map[string]bool   // session id -> true while busy; idle deletes the key, so it never grows
+
+	// projects is the session -> project cache of the current attach epoch. It is
+	// read and replaced only by the pump goroutine (attach runs before it starts).
+	projects map[string]string
 }
 
 func newTracker() *tracker {
-	return &tracker{pending: map[string]string{}, busy: map[string]bool{}}
+	return &tracker{pending: map[string]string{}, busy: map[string]bool{}, projects: map[string]string{}}
 }
 
 // data decodes one SSE frame and feeds it to frame.

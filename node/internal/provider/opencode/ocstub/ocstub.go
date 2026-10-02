@@ -4,6 +4,7 @@
 package ocstub
 
 import (
+	"cmp"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -28,18 +29,21 @@ type Stub struct {
 	pending    map[string]string // permission id -> session id
 	busy       map[string]bool
 	subs       map[chan string]bool
-	subCount   int           // /event subscriptions accepted so far
-	dropping   bool          // /event answers 503 while DropStream's callback runs
-	drop       chan struct{} // closed (and replaced) by DropStream to end every open stream
-	sessions   []string      // raw POST /session bodies
-	ids        []string      // session ids GET /session lists, in first-seen order
-	prompts    int           // prompt_async calls
+	subCount   int               // /event subscriptions accepted so far
+	dropping   bool              // /event answers 503 while DropStream's callback runs
+	drop       chan struct{}     // closed (and replaced) by DropStream to end every open stream
+	sessions   []string          // raw POST /session bodies
+	ids        []string          // session ids GET /session lists, in first-seen order
+	prompts    int               // prompt_async calls
+	projects   map[string]string // session id -> project (default prj_stub)
+	listings   int               // GET /session calls
+	failList   int               // 0 = GET /session works
 }
 
 // New starts a stub. An empty password disables auth.
 func New(password string) *Stub {
 	s := &Stub{pw: password, done: make(chan struct{}), version: "1.18.33", healthy: true,
-		pending: map[string]string{}, busy: map[string]bool{}, subs: map[chan string]bool{}, drop: make(chan struct{})}
+		pending: map[string]string{}, busy: map[string]bool{}, projects: map[string]string{}, subs: map[chan string]bool{}, drop: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /global/health", s.health)
 	mux.HandleFunc("GET /event", s.event)
@@ -81,6 +85,20 @@ func (s *Stub) Prompts() int { s.mu.Lock(); defer s.mu.Unlock(); return s.prompt
 // AddSession seeds a session that GET /session lists. Sessions first seen through
 // Ask or POST /session are listed too; each id once.
 func (s *Stub) AddSession(sid string) { s.mu.Lock(); defer s.mu.Unlock(); s.know(sid) }
+
+// AddSessionIn seeds a session in the given project.
+func (s *Stub) AddSessionIn(sid, project string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.know(sid)
+	s.projects[sid] = project
+}
+
+// FailSessions makes GET /session answer status (still counted by Listings); 0 restores it.
+func (s *Stub) FailSessions(status int) { s.mu.Lock(); s.failList = status; s.mu.Unlock() }
+
+// Listings counts the GET /session calls so far.
+func (s *Stub) Listings() int { s.mu.Lock(); defer s.mu.Unlock(); return s.listings }
 
 // know lists sid unless it already is (mu held).
 func (s *Stub) know(sid string) {
@@ -264,9 +282,16 @@ func (s *Stub) createSession(w http.ResponseWriter, r *http.Request) {
 // listSessions answers a bare Session[] carrying every field OpenCode 1.18.33 requires.
 func (s *Stub) listSessions(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	s.listings++
+	if s.failList != 0 {
+		status := s.failList
+		s.mu.Unlock()
+		writeJSON(w, status, map[string]string{"_tag": "StubFailure"})
+		return
+	}
 	out := []map[string]any{}
 	for _, id := range s.ids {
-		out = append(out, map[string]any{"id": id, "slug": id, "projectID": "prj_stub", "directory": "/stub",
+		out = append(out, map[string]any{"id": id, "slug": id, "projectID": cmp.Or(s.projects[id], "prj_stub"), "directory": "/stub",
 			"title": "Session " + id, "version": s.version, "time": map[string]int{"created": 1, "updated": 2}})
 	}
 	s.mu.Unlock()
