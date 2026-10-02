@@ -1,0 +1,131 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+const devicesPath = prefix + "/auth/devices"
+
+// addCred stores and caches one more credential (the rig's exchange only gives one).
+func (e *exRig) addCred(name string) (id, cred string) {
+	e.t.Helper()
+	cred = randToken(32)
+	row, err := e.st.CreateCredential(context.Background(), name, hashOf(cred))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.c.mu.Lock()
+	e.c.byHash[row.Hash] = &credEntry{id: row.ID}
+	e.c.mu.Unlock()
+	return row.ID, cred
+}
+
+// pair returns credential A (through the real exchange) as id and bearer header.
+func (e *exRig) pair() (id string, hdr []string) {
+	e.t.Helper()
+	var m map[string]string
+	if err := json.Unmarshal(e.valid("A").Body.Bytes(), &m); err != nil {
+		e.t.Fatal(err)
+	}
+	return m["id"], []string{"Authorization", "Bearer " + m["credential"]}
+}
+
+func bearerOf(c string) []string { return []string{"Authorization", "Bearer " + c} }
+
+func TestListDevices(t *testing.T) {
+	e := newExRig(t)
+	a, ha := e.pair()
+	b, _ := e.addCred("B")
+	if _, err := e.st.RevokeCredential(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		who string
+		hdr []string
+		cur string // the id that must be current; "" for none
+	}{{"credential", ha, a}, {"static", bearerOf(tok), ""}} {
+		rec := e.do("GET", devicesPath, "", c.hdr...)
+		raw := rec.Body.String()
+		if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/json" || !strings.HasPrefix(raw, "[") {
+			t.Fatalf("%s: %d %q", c.who, rec.Code, raw)
+		}
+		var rows []map[string]any
+		if err := json.Unmarshal([]byte(raw), &rows); err != nil || len(rows) != 2 {
+			t.Fatalf("%s: %v %q", c.who, err, raw)
+		}
+		for _, r := range rows {
+			if len(r) != 6 {
+				t.Fatalf("%s: keys %v, want exactly id,name,created_at,last_used_at,revoked_at,current", c.who, r)
+			}
+			for _, k := range []string{"id", "name", "created_at", "last_used_at", "revoked_at", "current"} {
+				if _, ok := r[k]; !ok {
+					t.Fatalf("%s: missing %s in %v", c.who, k, r)
+				}
+			}
+			id := r["id"].(string)
+			if r["current"] != (id == c.cur) {
+				t.Errorf("%s: current on %s = %v", c.who, id, r["current"])
+			}
+			if (id == b) != (r["revoked_at"] != nil) {
+				t.Errorf("%s: revoked_at on %s = %v", c.who, id, r["revoked_at"])
+			}
+		}
+		if strings.Contains(raw, "hash") || strings.Contains(raw, ha[1][len("Bearer "):]) {
+			t.Errorf("%s: secret in %q", c.who, raw)
+		}
+	}
+}
+
+func TestRevokeDevice(t *testing.T) {
+	e := newExRig(t)
+	a, ha := e.pair()
+	b, cb := e.addCred("B")
+	head := func() int64 { s, _ := e.st.Head(context.Background()); return s }
+	h0 := head()
+	del := func(id string, kv []string) int { return e.do("DELETE", devicesPath+"/"+id, "", kv...).Code }
+
+	if got := del(b, ha); got != 204 {
+		t.Fatalf("revoke B: %d", got)
+	}
+	if got := e.do("GET", prefix+"/node", "", bearerOf(cb)...).Code; got != 401 {
+		t.Fatalf("B after revoke: %d", got)
+	}
+	if got := e.do("GET", prefix+"/node", "", ha...).Code; got != 200 {
+		t.Fatalf("A after revoking B: %d", got)
+	}
+	if got := del(b, ha); got != 204 {
+		t.Fatalf("repeat revoke: %d", got)
+	}
+	if rec := e.do("DELETE", devicesPath+"/nope", "", ha...); rec.Code != 404 || envelope(t, rec) != "not_found" {
+		t.Fatalf("unknown id: %d", rec.Code)
+	}
+	if rows, _ := e.st.ListCredentials(context.Background()); len(rows) != 2 || rows[0].RevokedAt == nil && rows[1].RevokedAt == nil {
+		t.Fatalf("revoke must keep the row and set revoked_at: %+v", rows)
+	}
+	if head() != h0 {
+		t.Fatalf("head moved %d -> %d", h0, head())
+	}
+	if got := del(a, ha); got != 204 { // self revoke
+		t.Fatalf("self revoke: %d", got)
+	}
+	for _, p := range []string{"/node", "/approvals", "/auth/devices"} {
+		if got := e.do("GET", prefix+p, "", ha...).Code; got != 401 {
+			t.Errorf("A after self revoke on %s: %d", p, got)
+		}
+	}
+}
+
+func TestRevokeDBFailureKeepsTheCredential(t *testing.T) {
+	e := newExRig(t)
+	a, ha := e.pair()
+	e.st.Close()
+	if rec := e.do("DELETE", devicesPath+"/"+a, "", ha...); rec.Code != 500 || envelope(t, rec) != "internal" {
+		t.Fatalf("revoke on a dead store: %d", rec.Code)
+	}
+	if got := e.do("GET", prefix+"/node", "", ha...).Code; got != 200 {
+		t.Fatalf("credential after a failed revoke: %d, want 200 (DB first)", got)
+	}
+}

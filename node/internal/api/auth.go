@@ -104,6 +104,23 @@ func (c *Creds) touch(ctx context.Context, e *credEntry) {
 	}
 }
 
+// revoke marks the credential revoked in the DB first (a failed write must not leave a
+// memory-only revoke that comes back on restart), then drops it from the cache. found is
+// false for an unknown id; an already-revoked id is found and unchanged.
+func (c *Creds) revoke(ctx context.Context, id string) (found bool, err error) {
+	if found, err = c.st.RevokeCredential(ctx, id); err != nil || !found {
+		return found, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for h, e := range c.byHash { // ponytail: linear scan, a Node has a handful of devices
+		if e.id == id {
+			delete(c.byHash, h)
+		}
+	}
+	return true, nil
+}
+
 // exchange trades the bootstrap code for a new credential. A wrong or used code gives
 // ok=false; only a successful insert consumes the code, so neither a wrong code nor a
 // store error burns it.
