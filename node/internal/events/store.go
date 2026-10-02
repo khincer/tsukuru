@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"modernc.org/sqlite"
 )
@@ -41,8 +42,9 @@ type Event struct {
 
 type Store struct {
 	db      *sql.DB
-	mu      sync.Mutex    // guards changed
-	changed chan struct{} // closed and replaced after every commit
+	mu      sync.Mutex       // guards changed
+	changed chan struct{}    // closed and replaced after every commit
+	now     func() time.Time // lease clock; tests replace it
 }
 
 // Open opens (and migrates) the database at path.
@@ -52,8 +54,17 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // serializes writers; the approval race relies on it
-	s := &Store{db: db, changed: make(chan struct{})}
+	s := &Store{db: db, changed: make(chan struct{}), now: time.Now}
+	// busy_timeout: two Nodes on one file wait for each other's write instead of failing at once.
+	if _, err := db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.ensureNode(); err != nil {
 		db.Close()
 		return nil, err
 	}
