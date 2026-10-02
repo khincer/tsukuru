@@ -4,6 +4,7 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,10 @@ type Config struct {
 	// What GET /node reports: the persisted node id, the build version and the process start.
 	NodeID, Version string
 	StartedAt       time.Time
+
+	// Creds adds per-device credentials to the static token; nil accepts the static token only.
+	// It is never rendered by String, GoString or LogValue.
+	Creds *Creds
 }
 
 func (c Config) String() string {
@@ -61,7 +66,7 @@ func newServer(c Config, mux http.Handler) *Server {
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Server{h: logReq(c.Log, hostOK(c.Port, originOK(c, web(c, auth(c.Token, canonical(mux))))))}
+	return &Server{h: logReq(c.Log, hostOK(c.Port, originOK(c, web(c, auth(c.Token, c.Creds, canonical(mux))))))}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.h.ServeHTTP(w, r) }
@@ -186,18 +191,26 @@ func originOK(c Config, next http.Handler) http.Handler {
 	})
 }
 
-// auth compares the presented token in constant time. The Authorization header
-// wins; the WS subprotocol "bearer.<token>" is the fallback. The query is never read.
-func auth(token string, next http.Handler) http.Handler {
+// auth accepts the static token (constant-time compare) or an active stored credential,
+// whose id then travels in the request context. The Authorization header wins; the WS
+// subprotocol "bearer.<token>" is the fallback. The query is never read.
+func auth(token string, cr *Creds, next http.Handler) http.Handler {
 	want := []byte(token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := presented(r)
-		if len(want) == 0 || subtle.ConstantTimeCompare([]byte(got), want) != 1 {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeErr(w, 401, "unauthorized", "missing or invalid token")
+		if len(want) > 0 && subtle.ConstantTimeCompare([]byte(got), want) == 1 {
+			next.ServeHTTP(w, r)
 			return
 		}
-		next.ServeHTTP(w, r)
+		if cr != nil {
+			if e, ok := cr.lookup(got); ok {
+				cr.touch(r.Context(), e)
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), credKey{}, e.id)))
+				return
+			}
+		}
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeErr(w, 401, "unauthorized", "missing or invalid token")
 	})
 }
 
