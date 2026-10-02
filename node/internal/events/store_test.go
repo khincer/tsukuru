@@ -640,8 +640,8 @@ func TestPendingEmpty(t *testing.T) {
 
 // --- migration evolution (spec: event-log / Migration evolution) ------------
 
-// schemaVersion is the user_version this release converges to: 001 to 005.
-const schemaVersion = 5
+// schemaVersion is the user_version this release converges to: 001 to 006.
+const schemaVersion = 6
 
 // v1db builds the database the previous release left behind: only 001 applied,
 // user_version 1, holding a permission whose newest command is FAILED. It goes
@@ -717,7 +717,7 @@ func TestExistingDatabaseUpgrades(t *testing.T) {
 
 	s := open(t, path)
 	if v := userVersion(t, s); v != schemaVersion {
-		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 to 005", v, schemaVersion)
+		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 to 006", v, schemaVersion)
 	}
 	if hasObject(t, s, "ux_perm_resolved") {
 		t.Fatal("ux_perm_resolved survived the upgrade")
@@ -864,6 +864,7 @@ func TestOldMigrationsUnchanged(t *testing.T) {
 		"002_scope_perm_resolved.sql": "bf4b2cab7fa6a1358684b03ffe39776085644406c87fa75df59f661fdfb5b4dd",
 		"003_idempotency_key.sql":     "e82cd72cba9491966c7f0f4406be5b8c43a67664f17e57395f5fe59eef819b11",
 		"004_session_index.sql":       "e58ffb577e40da9bc40f039e1740b76bbf732a2a7ce8fca89e47bf670dbddd93",
+		"005_node.sql":                "3ed3105a646178666d4c4a414421220727c3c1d850d56c52d0935d3ab9b1ba2b",
 	} {
 		body, err := migrations.ReadFile("migrations/" + f)
 		if err != nil {
@@ -1301,8 +1302,8 @@ func TestUpgradeFromV4WithRows(t *testing.T) {
 	raw.Close()
 
 	s := open(t, path)
-	if v := userVersion(t, s); v != 5 {
-		t.Fatalf("user_version = %d, want 5", v)
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", v, schemaVersion)
 	}
 	id, err := s.NodeID(ctx)
 	if err != nil || id == "" {
@@ -1322,6 +1323,69 @@ func TestUpgradeFromV4WithRows(t *testing.T) {
 	put(t, fresh, "x", "", "", `{}`)
 	if a, b := schemaOf(t, fresh), schemaOf(t, s); !reflect.DeepEqual(a, b) {
 		t.Fatalf("fresh and upgraded schemas differ:\n%s\n\n%s", dumpSchema(a), dumpSchema(b))
+	}
+}
+
+// TestUpgradeFromV5WithRows: a v5 database with events and a node row gains 006 only; rows and
+// node_id stay, appends work, and a fresh database converges to the same schema.
+func TestUpgradeFromV5WithRows(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "v5.db")
+	v3db(t, path)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var qs []string
+	for _, f := range []string{"004_session_index.sql", "005_node.sql"} {
+		body, err := migrations.ReadFile("migrations/" + f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qs = append(qs, string(body))
+	}
+	qs = append(qs, `INSERT INTO node(id,node_id,created_at) VALUES(1,'node-v5','t')`, `PRAGMA user_version = 5`)
+	for _, q := range qs {
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := rawRows(t, raw)
+	raw.Close()
+
+	s := open(t, path)
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", v, schemaVersion)
+	}
+	if id, err := s.NodeID(ctx); err != nil || id != "node-v5" {
+		t.Fatalf("NodeID = %q, %v, want node-v5", id, err)
+	}
+	if after := rawRows(t, s.db); !reflect.DeepEqual(before, after) {
+		t.Fatalf("rows changed:\nbefore %q\nafter  %q", before, after)
+	}
+	put(t, s, "x", "", "", `{}`)
+	fresh := open(t, filepath.Join(dir, "new.db"))
+	put(t, fresh, "x", "", "", `{}`)
+	put(t, fresh, "x", "", "", `{}`)
+	if a, b := schemaOf(t, fresh), schemaOf(t, s); !reflect.DeepEqual(a, b) {
+		t.Fatalf("fresh and upgraded schemas differ:\n%s\n\n%s", dumpSchema(a), dumpSchema(b))
+	}
+}
+
+// TestCredentialTableTriggers: events stays append-only; credential rows are updatable.
+func TestCredentialTableTriggers(t *testing.T) {
+	s := open(t, ":memory:")
+	put(t, s, "x", "", "", `{}`)
+	for _, q := range []string{`UPDATE events SET type='y'`, `DELETE FROM events`} {
+		if _, err := s.db.Exec(q); err == nil {
+			t.Errorf("%s was accepted", q)
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO credential(id,name,hash,created_at) VALUES('i','n','h',1)`); err != nil {
+		t.Fatalf("credential INSERT: %v", err)
+	}
+	if _, err := s.db.Exec(`UPDATE credential SET last_used_at=2 WHERE id='i'`); err != nil {
+		t.Fatalf("credential UPDATE: %v", err)
 	}
 }
 

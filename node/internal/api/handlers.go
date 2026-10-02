@@ -13,8 +13,10 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
@@ -33,6 +35,8 @@ type handlers struct {
 	st  *events.Store
 	p   provider.Provider
 	log *slog.Logger
+
+	creds *Creds // nil: static token only, no exchange route
 
 	nodeID, version string
 	started         time.Time // process start, fixed at construction
@@ -60,6 +64,9 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "GET", prefix+"/commands/{command_id}", h.command)
 	route(m, "POST", prefix+"/sessions/{session_id}/prompt", h.prompt)
 	route(m, "POST", prefix+"/sessions/{session_id}/abort", h.abort)
+	if h.creds != nil { // the carve-out in auth exists only together with this route
+		route(m, "POST", prefix+"/auth/exchange", h.exchange)
+	}
 	s := newServer(c, m)
 	h.wg = &s.wg
 	return s
@@ -68,7 +75,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 // newHandlers applies the WS defaults: 16 connections, a 10s write timeout and a 25s
 // ping. It is separate from New because the Server does not expose the handlers.
 func newHandlers(c Config, svc *commands.Service, st *events.Store, p provider.Provider) *handlers {
-	return &handlers{svc: svc, st: st, p: p, log: c.Log,
+	return &handlers{svc: svc, st: st, p: p, log: c.Log, creds: c.Creds,
 		nodeID: c.NodeID, version: c.Version, started: c.StartedAt,
 		sem:          make(chan struct{}, cmp.Or(c.MaxConns, 16)),
 		origins:      originPatterns(c),
@@ -79,6 +86,51 @@ func newHandlers(c Config, svc *commands.Service, st *events.Store, p provider.P
 // node reports who this Node is: three fields and nothing else (never the pid or the lease).
 func (h *handlers) node(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"node_id": h.nodeID, "version": h.version, "started_at": h.started.UTC().Format(time.RFC3339)})
+}
+
+// exchange trades the bootstrap code for a device credential. It decodes its own body (1 KiB, 400
+// on any defect) instead of readJSON, and no refused request touches the code.
+func (h *handlers) exchange(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Code string  `json:"code"`
+		Name *string `json:"name"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10))
+	d.DisallowUnknownFields()
+	err := d.Decode(&b)
+	if err == nil {
+		if _, err = d.Token(); err == io.EOF {
+			err = nil
+		} else if err == nil {
+			err = errors.New("trailing data after the JSON value")
+		}
+	}
+	name := "Browser"
+	if b.Name != nil {
+		name = strings.TrimSpace(*b.Name)
+		if n := utf8.RuneCountInString(name); n < 1 || n > 64 {
+			err = errors.New("name must be 1 to 64 characters")
+		}
+	}
+	if err != nil {
+		writeErr(w, 400, "bad_request", "invalid request body")
+		return
+	}
+	id, cred, ok, err := h.creds.exchange(r.Context(), b.Code, name)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if !ok { // wrong and already-used codes are the same response
+		writeErr(w, 401, "invalid_code", "invalid pairing code")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 201, struct {
+		ID         string `json:"id"`
+		Name       string `json:"name"`
+		Credential string `json:"credential"`
+	}{id, name, cred})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

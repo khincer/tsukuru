@@ -276,6 +276,12 @@ func run(ctx context.Context, stderr io.Writer) int {
 	if err != nil {
 		return fail("node id", err)
 	}
+	// After the lease: this Node is the only writer, so the in-memory credential cache is
+	// authoritative, and a refused (exit 3) Node never mints or prints a code.
+	creds, err := api.NewCreds(ctx, st, log)
+	if err != nil {
+		return fail("credentials", err)
+	}
 	// A lease lost while starting cancels root, which aborts Connect or recovery: report the
 	// lost lease, not the cancellation it caused.
 	lost := func() (int, bool) {
@@ -316,7 +322,7 @@ func run(ctx context.Context, stderr io.Writer) int {
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
 	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, Web: webFS(web), Log: log,
-		NodeID: nodeID, Version: version, StartedAt: startedAt}, svc, st, p)
+		NodeID: nodeID, Version: version, StartedAt: startedAt, Creds: creds}, svc, st, p)
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
@@ -325,6 +331,7 @@ func run(ctx context.Context, stderr io.Writer) int {
 		url += "#token=" + tok // the only place a token is ever printed
 	}
 	fmt.Fprintln(stderr, "tsukuru: open", url)
+	fmt.Fprintln(stderr, "tsukuru: pair http://"+l.Addr().String()+"/#code="+creds.Code()) // the only place the code is ever printed
 
 	code, runDone := 0, false
 	select {
