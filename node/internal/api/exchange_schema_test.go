@@ -1,6 +1,8 @@
 package api
 
 import (
+	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -66,5 +68,85 @@ func TestExchangeResponseValidates(t *testing.T) {
 	}
 	if err := schematest.Valid(t, "ExchangeRequest", []byte(`{"code":""}`)); err == nil {
 		t.Error("ExchangeRequest accepted an empty code")
+	}
+}
+
+// the device operations are documented with bearer security; Device has no hash
+func TestDevicesDocumented(t *testing.T) {
+	doc := schematest.Doc(t)
+	paths, _ := doc["paths"].(map[string]any)
+	for _, c := range []struct {
+		path, method, id string
+		codes            []string
+	}{
+		{"/api/v1/auth/devices", "get", "listDevices", []string{"200", "401", "403", "500"}},
+		{"/api/v1/auth/devices/{id}", "delete", "revokeDevice", []string{"204", "401", "403", "404", "500"}},
+	} {
+		item, _ := paths[c.path].(map[string]any)
+		op, _ := item[c.method].(map[string]any)
+		if op["operationId"] != c.id {
+			t.Fatalf("%s %s: operationId = %v, want %s", c.method, c.path, op["operationId"], c.id)
+		}
+		if sec, _ := op["security"].([]any); len(sec) != 1 || sec[0].(map[string]any)["bearer"] == nil {
+			t.Errorf("%s security = %v, want bearer", c.id, op["security"])
+		}
+		resp, _ := op["responses"].(map[string]any)
+		for _, code := range c.codes {
+			if resp[code] == nil {
+				t.Errorf("%s has no %s response", c.id, code)
+			}
+		}
+	}
+	dev, _ := doc["components"].(map[string]any)["schemas"].(map[string]any)["Device"].(map[string]any)
+	props, _ := dev["properties"].(map[string]any)
+	if dev["additionalProperties"] != false || len(dev["required"].([]any)) != 6 || len(props) != 6 || props["hash"] != nil {
+		t.Errorf("Device = %v, want 6 required properties, no hash, additionalProperties false", dev)
+	}
+}
+
+// the live list validates element by element; an extra field does not
+func TestDevicesResponseValidates(t *testing.T) {
+	e := newExRig(t)
+	_, hdr := e.pair()
+	b, _ := e.addCred("B")
+	if _, err := e.st.RevokeCredential(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.do("GET", devicesPath, "", hdr...)
+	var rows []json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil || len(rows) != 2 {
+		t.Fatalf("list: %d %v %s", rec.Code, err, rec.Body)
+	}
+	for _, r := range rows {
+		if err := schematest.Valid(t, "Device", r); err != nil {
+			t.Fatalf("live device does not validate: %v\n%s", err, r)
+		}
+	}
+	extra := strings.Replace(string(rows[0]), "{", `{"hash":"x",`, 1)
+	if schematest.Valid(t, "Device", []byte(extra)) == nil {
+		t.Error("Device accepted an extra field")
+	}
+}
+
+// every documented /auth operation is routed once a Creds registry is present
+func TestAuthPathsRouted(t *testing.T) {
+	e := newExRig(t)
+	_, hdr := e.pair()
+	param := regexp.MustCompile(`\{[^}]+\}`)
+	n := 0
+	for p, item := range schematest.Doc(t)["paths"].(map[string]any) {
+		if !strings.HasPrefix(p, "/api/v1/auth/") || p == "/api/v1/auth/exchange" {
+			continue
+		}
+		for m := range item.(map[string]any) {
+			n++
+			rec := e.do(strings.ToUpper(m), param.ReplaceAllString(p, "x"), "", hdr...)
+			if strings.Contains(rec.Body.String(), "no such route") || rec.Code == 405 {
+				t.Errorf("%s %s is documented but not routed: %d %s", m, p, rec.Code, rec.Body)
+			}
+		}
+	}
+	if n != 2 {
+		t.Errorf("checked %d device operations, want 2", n)
 	}
 }

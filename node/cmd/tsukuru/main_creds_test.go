@@ -88,6 +88,55 @@ func TestRestartKeepsCredentialAndRenewsCode(t *testing.T) {
 	}
 }
 
+func TestRevokeSurvivesRestart(t *testing.T) {
+	path := dbFile(t)
+	a := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	baseA, codeA := a.pair()
+	_, bodyKeep, keep := exchange(t, baseA, codeA)
+	if c, _ := call(t, "GET", baseA+"/api/v1/node", keep, ""); c != 200 {
+		t.Fatalf("credential: %d", c)
+	}
+	// each Node start issues one code, so the second device pairs with the next Node
+	var kept struct{ ID string }
+	if err := json.Unmarshal([]byte(bodyKeep), &kept); err != nil {
+		t.Fatal(err)
+	}
+	a.cancel()
+	if c := a.exit(); c != 0 {
+		t.Fatalf("A exit %d", c)
+	}
+
+	b := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	baseB, codeB := b.pair()
+	_, bodyGone, gone := exchange(t, baseB, codeB)
+	var goneID struct{ ID string }
+	if err := json.Unmarshal([]byte(bodyGone), &goneID); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := call(t, "DELETE", baseB+"/api/v1/auth/devices/"+goneID.ID, keep, ""); c != 204 {
+		t.Fatalf("revoke: %d, want 204", c)
+	}
+	if c, _ := call(t, "GET", baseB+"/api/v1/node", gone, ""); c != 401 {
+		t.Fatalf("revoked, same run: %d, want 401", c)
+	}
+	b.cancel()
+	if c := b.exit(); c != 0 {
+		t.Fatalf("B exit %d", c)
+	}
+
+	c := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	baseC, _ := c.pair()
+	if st, _ := call(t, "GET", baseC+"/api/v1/node", gone, ""); st != 401 {
+		t.Errorf("revoked credential after restart: %d, want 401", st)
+	}
+	if st, _ := call(t, "GET", baseC+"/api/v1/node", keep, ""); st != 200 {
+		t.Errorf("surviving credential after restart: %d, want 200", st)
+	}
+	if st, body := call(t, "GET", baseC+"/api/v1/auth/devices", keep, ""); st != 200 || !strings.Contains(body, goneID.ID) || !strings.Contains(body, kept.ID) {
+		t.Errorf("devices after restart: %d %s", st, body)
+	}
+}
+
 func TestRefusedNodePrintsNoPairLine(t *testing.T) {
 	path := dbFile(t)
 	a := start(t, map[string]string{"TSUKURU_DB_PATH": path})
