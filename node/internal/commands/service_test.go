@@ -1336,6 +1336,25 @@ func TestApproveRetriesAfterFailed(t *testing.T) {
 	}
 }
 
+// A FAILED permission is discoverable: it is listed as pending with the failed command's
+// state, and approving it again runs a fresh command.
+func TestFailedPermissionIsListedThenRetried(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched, Failed)
+	_, got, err := st.Pending(ctx)
+	if err != nil || len(got) != 1 || got[0].PermissionID != "p1" || got[0].CommandState != string(Failed) {
+		t.Fatalf("pending %+v err %v, want p1 listed with command FAILED", got, err)
+	}
+	id, err := svc.Approve(ctx, "p1", provider.Once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, got, _ = st.Pending(ctx); len(got) != 1 || got[0].CommandID != id {
+		t.Fatalf("pending %+v, want p1 now carrying the retry command %s", got, id)
+	}
+}
+
 // A CANCELLED newest command whose provider call never landed does not block a retry.
 func TestApproveRetriesAfterCancelled(t *testing.T) {
 	f := fake.New()

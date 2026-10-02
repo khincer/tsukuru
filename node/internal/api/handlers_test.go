@@ -349,15 +349,15 @@ func TestApprovals(t *testing.T) {
 			t.Fatalf("%+v", b)
 		}
 	})
-	t.Run("failed command hidden", func(t *testing.T) {
+	t.Run("failed command stays listed for retry", func(t *testing.T) {
 		g := newRig(t)
 		g.f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
 		g.ingest(asked("per_1", "s1"), asked("per_2", "s1"))
 		if r := g.reply("per_1", "once"); r.State != "FAILED" {
 			t.Fatalf("reply %+v, want 200 FAILED", r)
 		}
-		if b := g.approvals(); !slices.Equal(ids(b.Approvals), []string{"per_2"}) {
-			t.Fatalf("a FAILED command must hide its approval: %v", ids(b.Approvals))
+		if b := g.approvals(); !slices.Equal(ids(b.Approvals), []string{"per_1", "per_2"}) || b.Approvals[0].CommandState != "FAILED" {
+			t.Fatalf("a FAILED command must keep its approval retryable: %+v", b.Approvals)
 		}
 	})
 	t.Run("open command shown with its state", func(t *testing.T) {
@@ -852,8 +852,8 @@ func TestPostTimeout(t *testing.T) {
 		if !strings.Contains(string(last.Payload), `"state":"FAILED"`) || !strings.Contains(string(last.Payload), `"error_code":"provider_error"`) {
 			t.Fatalf("latest transition %s, want FAILED provider_error (not stranded in DISPATCHED)", last.Payload)
 		}
-		if a := g.approvals(); len(a.Approvals) != 0 {
-			t.Fatalf("a FAILED command must hide its approval: %+v", a)
+		if a := g.approvals(); len(a.Approvals) != 1 || a.Approvals[0].CommandState != "FAILED" {
+			t.Fatalf("a FAILED command must keep its approval retryable: %+v", a)
 		}
 	})
 }
