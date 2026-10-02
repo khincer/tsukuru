@@ -197,6 +197,12 @@ func originOK(c Config, next http.Handler) http.Handler {
 func auth(token string, cr *Creds, next http.Handler) http.Handler {
 	want := []byte(token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The one public route: exact method and path equality (never a prefix), reached only
+		// after hostOK and originOK, and only when credentials are enabled.
+		if cr != nil && r.Method == http.MethodPost && r.URL.Path == prefix+"/auth/exchange" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		got := presented(r)
 		if len(want) > 0 && subtle.ConstantTimeCompare([]byte(got), want) == 1 {
 			next.ServeHTTP(w, r)
