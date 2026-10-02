@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"net"
@@ -16,10 +17,12 @@ import (
 	"sync"
 	"testing"
 	"time"
+	_ "unsafe" // for go:linkname
 
 	"github.com/coder/websocket"
 	"go.yaml.in/yaml/v3"
 
+	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
@@ -62,6 +65,16 @@ type node struct {
 // fresh DB path, no token) with overrides on top, and runs the node.
 func start(t *testing.T, env map[string]string) *node {
 	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	return startOn(t, env, ctx, cancel)
+}
+
+// startOn is start on a context the test made, so a test that has to act from inside
+// run() can reach that run's cancellation. The per-command recovery hook is the one thing
+// that needs it: a signal sent from the test goroutine lands whenever it lands, which is
+// not "between two commits".
+func startOn(t *testing.T, env map[string]string, ctx context.Context, cancel context.CancelFunc) *node {
+	t.Helper()
 	all := map[string]string{
 		"TSUKURU_PROVIDER": "fake", "TSUKURU_ADDR": "127.0.0.1:0", "TSUKURU_TOKEN": "",
 		"TSUKURU_ALLOWED_ORIGINS": "", "TSUKURU_DB_PATH": filepath.Join(t.TempDir(), "sub", "tsukuru.db"),
@@ -71,7 +84,6 @@ func start(t *testing.T, env map[string]string) *node {
 	for k, v := range all {
 		t.Setenv(k, v)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	n := &node{t: t, out: &syncBuf{}, cancel: cancel, done: make(chan struct{})}
 	go func() { n.code = run(ctx, n.out); close(n.done) }()
 	t.Cleanup(func() {
@@ -590,6 +602,393 @@ func TestRunConnectBeforeListen(t *testing.T) {
 	}
 	if refused(addr) {
 		t.Error("nothing listens after startup") // the probe must be able to tell the two apart
+	}
+}
+
+// --- startup recovery ---------------------------------------------------------
+
+// stranded writes one permission asked plus a REQUESTED→ACCEPTED→DISPATCHED chain into
+// path: the log a crash between the provider reply and the next event leaves behind. It
+// goes through the real Store.Append, so a fixture the production code could never read
+// is impossible.
+func stranded(t *testing.T, path, session, pid, cmdID string) {
+	t.Helper()
+	st, err := events.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	put := func(e events.Event) {
+		t.Helper()
+		if _, err := st.Append(ctx, nil, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(events.Event{TS: ts, Type: "provider.permission.asked", SessionID: session,
+		Payload: []byte(`{"session_id":"` + session + `","permission_id":"` + pid + `"}`)})
+	for _, state := range []string{"REQUESTED", "ACCEPTED", "DISPATCHED"} {
+		b, err := json.Marshal(map[string]any{"command_id": cmdID, "kind": "reply_permission",
+			"state": state, "permission_id": pid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(events.Event{TS: ts, Type: "command.transitioned", SessionID: session, CorrelationID: cmdID, Payload: b})
+	}
+}
+
+// logLine is one row as logLines and eventLines both report it, so a row read off disk
+// and the same row read through the API compare equal.
+func logLine(t *testing.T, e events.Event) string {
+	t.Helper()
+	if e.Type != "command.transitioned" {
+		return e.Type
+	}
+	var p struct{ State string }
+	if err := json.Unmarshal(e.Payload, &p); err != nil {
+		t.Fatalf("row %d is not a transition payload: %v", e.Seq, err)
+	}
+	return e.CorrelationID + " command.transitioned:" + p.State
+}
+
+// logLines is the whole log on disk. Only safe with no node running: the node holds its
+// own connection, and one connection may be a write at a time.
+func logLines(t *testing.T, path string) []string {
+	t.Helper()
+	st, err := events.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	evs, err := st.Read(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := []string{}
+	for _, e := range evs {
+		out = append(out, logLine(t, e))
+	}
+	return out
+}
+
+// eventLines is logLines read through the real GET /events endpoint.
+func eventLines(t *testing.T, body string) []string {
+	t.Helper()
+	var r struct {
+		Events []events.Event `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(body), &r); err != nil {
+		t.Fatalf("decoding the events page %q: %v", body, err)
+	}
+	out := []string{}
+	for _, e := range r.Events {
+		out = append(out, logLine(t, e))
+	}
+	return out
+}
+
+// gatedTruth holds the truth queries until released, so a test can look at the node while
+// recovery is in flight. It honours ctx, so a cancelled boot is never stuck in here.
+type gatedTruth struct {
+	*fake.Fake
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedTruth) UnresolvedPermissions(ctx context.Context) ([]string, error) {
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return g.Fake.UnresolvedPermissions(ctx)
+}
+
+// awaitingTruth waits for recovery to reach the provider, and reports whether it did.
+func awaitingTruth(t *testing.T, entered chan struct{}) bool {
+	t.Helper()
+	select {
+	case <-entered:
+		return true
+	case <-time.After(5 * time.Second):
+		return false
+	}
+}
+
+// TestRunRecoversBeforeFirstResponse: no client may observe an unrecovered log. While
+// recovery is still waiting on the provider nothing accepts a connection, and the first
+// request a client can make already carries the recovery rows.
+//
+// Deterministic, not a race: the provider gate keeps recovery inside RunRecovery, so the
+// listener's absence is observed while it provably cannot yet exist, and the rows are read
+// on the first request made after the gate opens — never after a retry or a sleep.
+func TestRunRecoversBeforeFirstResponse(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "tsukuru.db")
+	stranded(t, db, "s1", "p1", "cmd-1")
+	addr := freeAddr(t)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	open := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(open)
+	swapProvider(t, func() (provider.Provider, error) {
+		return &gatedTruth{fake.New(), entered, release}, nil
+	})
+
+	n := start(t, map[string]string{"TSUKURU_ADDR": addr, "TSUKURU_DB_PATH": db})
+	if !awaitingTruth(t, entered) {
+		t.Fatalf("recovery never asked the provider for truth; stderr:\n%s", n.out)
+	}
+	if !refused(addr) {
+		t.Fatal("something accepts connections while recovery is still running")
+	}
+	open()
+
+	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	code, body := call(t, "GET", base+"/api/v1/events?from_seq=0", tok, "")
+	if code != 200 {
+		t.Fatalf("the first GET /events answered %d %q", code, body)
+	}
+	want := []string{
+		"provider.permission.asked",
+		"cmd-1 command.transitioned:REQUESTED",
+		"cmd-1 command.transitioned:ACCEPTED",
+		"cmd-1 command.transitioned:DISPATCHED",
+		"cmd-1 command.transitioned:ACKNOWLEDGED",
+		"cmd-1 command.transitioned:EXECUTING",
+		"cmd-1 command.transitioned:SUCCEEDED",
+	}
+	if got := eventLines(t, body); !slices.Equal(got, want) {
+		t.Fatalf("the first response's rows:\n got %v\nwant %v", got, want)
+	}
+}
+
+// connectGated answers truth queries only once Connect has run, like the real adapter:
+// its truth endpoints are HTTP calls and do not answer before the server is up. The fake
+// alone cannot show this, so the ordering recovery depends on is enforced here.
+type connectGated struct {
+	*fake.Fake
+	connected chan struct{}
+	once      sync.Once
+}
+
+func (c *connectGated) Connect(ctx context.Context) (<-chan provider.Event, error) {
+	c.once.Do(func() { close(c.connected) })
+	return c.Fake.Connect(ctx)
+}
+
+func (c *connectGated) UnresolvedPermissions(ctx context.Context) ([]string, error) {
+	select {
+	case <-c.connected:
+	case <-time.After(2 * time.Second): // a bound, not a hang: a Node that asks too early fails fast
+		return nil, errors.New("the provider is not connected")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return c.Fake.UnresolvedPermissions(ctx)
+}
+
+// TestRunRecoversAfterProviderConnect: recovery reconciles against a provider that is
+// already connected. A run that asked before Connect could not answer, so the stranded
+// command would stay stranded while the Node happily served an unrecovered log.
+func TestRunRecoversAfterProviderConnect(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "tsukuru.db")
+	stranded(t, db, "s1", "p1", "cmd-1")
+	g := &connectGated{Fake: fake.New(), connected: make(chan struct{})}
+	swapProvider(t, func() (provider.Provider, error) { return g, nil })
+
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	code, body := call(t, "GET", base+"/api/v1/events?from_seq=0", tok, "")
+	if code != 200 {
+		t.Fatalf("GET /events: %d %q", code, body)
+	}
+	want := []string{
+		"provider.permission.asked",
+		"cmd-1 command.transitioned:REQUESTED",
+		"cmd-1 command.transitioned:ACCEPTED",
+		"cmd-1 command.transitioned:DISPATCHED",
+		"cmd-1 command.transitioned:ACKNOWLEDGED",
+		"cmd-1 command.transitioned:EXECUTING",
+		"cmd-1 command.transitioned:SUCCEEDED",
+	}
+	if got := eventLines(t, body); !slices.Equal(got, want) {
+		t.Fatalf("recovery ran against a provider that was not connected:\n got %v\nwant %v", got, want)
+	}
+}
+
+// TestRunTruthQueryFailureStillServes: recovery trouble caused by the provider must not
+// abort startup. The Node binds, serves, logs the skipped reconciliation, and leaves the
+// stranded command exactly as it was so the next start can retry it.
+func TestRunTruthQueryFailureStillServes(t *testing.T) {
+	const boom = "the truth endpoint is down"
+	for _, tc := range []struct {
+		name   string
+		break_ func(*fake.Fake)
+	}{
+		{"the unresolved-permissions query fails", func(f *fake.Fake) { f.UnresolvedPermissionsErr = errors.New(boom) }},
+		{"the session-status query fails", func(f *fake.Fake) { f.SessionStatusMapErr = errors.New(boom) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := filepath.Join(t.TempDir(), "tsukuru.db")
+			stranded(t, db, "s1", "p1", "cmd-1")
+			f := fake.New()
+			tc.break_(f)
+			swapProvider(t, func() (provider.Provider, error) { return f, nil })
+
+			n := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+			base, tok, _ := strings.Cut(n.url(), "/#token=")
+			if code, _ := call(t, "GET", base+"/api/v1/approvals", tok, ""); code != 200 {
+				t.Fatalf("the Node stopped serving after a failed truth query: %d; stderr:\n%s", code, n.out)
+			}
+			code, body := call(t, "GET", base+"/api/v1/events?from_seq=0", tok, "")
+			if code != 200 {
+				t.Fatalf("GET /events: %d %q", code, body)
+			}
+			want := []string{
+				"provider.permission.asked",
+				"cmd-1 command.transitioned:REQUESTED",
+				"cmd-1 command.transitioned:ACCEPTED",
+				"cmd-1 command.transitioned:DISPATCHED",
+			}
+			if got := eventLines(t, body); !slices.Equal(got, want) {
+				t.Fatalf("the rows after a failed truth query:\n got %v\nwant %v", got, want)
+			}
+			if out := n.out.String(); !strings.Contains(out, "recovery") || !strings.Contains(out, boom) {
+				t.Errorf("the skipped reconciliation was not logged:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestRunRefusedConfigRunsNoRecovery: the store is not opened when the config is refused,
+// so a command already stranded in an existing log gains no recovery row either.
+func TestRunRefusedConfigRunsNoRecovery(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "tsukuru.db")
+	stranded(t, db, "s1", "p1", "cmd-1")
+	before := logLines(t, db)
+
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": db, "TSUKURU_WEB_DIR": t.TempDir()}) // no index.html
+	if code := n.exit(); code != 2 {
+		t.Fatalf("exit %d, want 2; stderr:\n%s", code, n.out)
+	}
+	if got := logLines(t, db); !slices.Equal(got, before) {
+		t.Fatalf("a refused boot ran recovery:\n got %v\nwant the unchanged %v", got, before)
+	}
+	if urlRe.MatchString(n.out.String()) {
+		t.Errorf("a URL was printed:\n%s", n.out)
+	}
+}
+
+// TestRunInterruptedRecoveryCompletesNextBoot: a signal arriving while recovery is still
+// talking to the provider leaves the log exactly as it was — no command gained a partial
+// chain — and the next boot finishes the remainder, adding each command's three rows once.
+//
+// The interruption lands on the truth query, which is the gate a provider can hold. The
+// other required boundary — the signal after the first command is recovered and before the
+// second is — is TestRunSigtermBetweenRecoveryCommits below. Every assertion here is a
+// plain comparison of two reads, with no sleep and no retry.
+func TestRunInterruptedRecoveryCompletesNextBoot(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "tsukuru.db")
+	stranded(t, db, "s1", "p1", "cmd-1")
+	stranded(t, db, "s2", "p2", "cmd-2")
+	before := logLines(t, db)
+
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	open := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(open)
+	swapProvider(t, func() (provider.Provider, error) {
+		return &gatedTruth{fake.New(), entered, release}, nil
+	})
+
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	if !awaitingTruth(t, entered) {
+		t.Fatalf("recovery never asked the provider for truth; stderr:\n%s", n.out)
+	}
+	n.cancel() // what run() receives on SIGTERM
+	if code := n.exit(); code != 0 {
+		t.Fatalf("exit %d after a signal during recovery, want 0; stderr:\n%s", code, n.out)
+	}
+	if got := logLines(t, db); !slices.Equal(got, before) {
+		t.Fatalf("an interrupted recovery left a partial chain:\n got %v\nwant %v", got, before)
+	}
+
+	swapProvider(t, func() (provider.Provider, error) { return fake.New(), nil })
+	n2 := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	base, tok, _ := strings.Cut(n2.url(), "/#token=")
+	code, body := call(t, "GET", base+"/api/v1/events?from_seq=0", tok, "")
+	if code != 200 {
+		t.Fatalf("GET /events after the restart: %d %q", code, body)
+	}
+	want := append(slices.Clone(before),
+		"cmd-1 command.transitioned:ACKNOWLEDGED", "cmd-1 command.transitioned:EXECUTING", "cmd-1 command.transitioned:SUCCEEDED",
+		"cmd-2 command.transitioned:ACKNOWLEDGED", "cmd-2 command.transitioned:EXECUTING", "cmd-2 command.transitioned:SUCCEEDED")
+	if got := eventLines(t, body); !slices.Equal(got, want) {
+		t.Fatalf("the second boot's rows:\n got %v\nwant %v", got, want)
+	}
+}
+
+// setAfterRecoveryCommit reaches the unexported setter for the per-command recovery hook.
+// The hook cannot travel in a commands _test.go file instead: Go never compiles one into
+// the package an importer links against, so a helper declared there is undefined here
+// (verified: "undefined: commands.SetX"). Linkname keeps the seam unexported in
+// commands.Service while still letting this package drive it, and nothing else in the
+// build can reach an unexported field.
+//
+//go:linkname setAfterRecoveryCommit tsukuru/node/internal/commands.setAfterRecoveryCommit
+func setAfterRecoveryCommit(*commands.Service, func())
+
+// TestRunSigtermBetweenRecoveryCommitsCompletesNextBoot: the boundary the spec names — a
+// signal arriving after the first stranded command is recovered and before the second is.
+// Deterministic, not a race: recovery calls the hook after the first command's transaction
+// commits, the hook cancels run()'s own context, and the second command's transaction can
+// then only fail. Nothing is polled, slept or retried, and the order is the log's own:
+// DispatchedCommands returns the commands by seq, so cmd-1 is the one recovered first.
+func TestRunSigtermBetweenRecoveryCommitsCompletesNextBoot(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "tsukuru.db")
+	stranded(t, db, "s1", "p1", "cmd-1")
+	stranded(t, db, "s2", "p2", "cmd-2")
+	before := logLines(t, db)
+
+	// The context the node runs on is the test's, so the hook can signal it from inside
+	// recovery: run() receiving a cancelled context is what a SIGTERM does to it.
+	ctx, cancel := context.WithCancel(context.Background())
+	signal := sync.OnceFunc(cancel) // a signal, not a counter
+	old := newService
+	newService = func(st *events.Store, p provider.Provider) *commands.Service {
+		svc := old(st, p)
+		setAfterRecoveryCommit(svc, signal)
+		return svc
+	}
+	t.Cleanup(func() { newService = old; cancel() })
+
+	n := startOn(t, map[string]string{"TSUKURU_DB_PATH": db}, ctx, cancel)
+	if code := n.exit(); code != 0 {
+		t.Fatalf("exit %d after a signal between two recovery commits, want 0; stderr:\n%s", code, n.out)
+	}
+	// cmd-1 gained its three rows and exactly once; cmd-2 gained nothing at all.
+	after := append(slices.Clone(before),
+		"cmd-1 command.transitioned:ACKNOWLEDGED", "cmd-1 command.transitioned:EXECUTING", "cmd-1 command.transitioned:SUCCEEDED")
+	if got := logLines(t, db); !slices.Equal(got, after) {
+		t.Fatalf("the rows the interrupted run left behind:\n got %v\nwant %v", got, after)
+	}
+
+	// The next start finishes the remainder and does not touch the command that was
+	// already recovered: recovery only scans newest-state-DISPATCHED commands.
+	newService = old
+	n2 := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	base, tok, _ := strings.Cut(n2.url(), "/#token=")
+	code, body := call(t, "GET", base+"/api/v1/events?from_seq=0", tok, "")
+	if code != 200 {
+		t.Fatalf("GET /events after the restart: %d %q", code, body)
+	}
+	want := append(slices.Clone(after),
+		"cmd-2 command.transitioned:ACKNOWLEDGED", "cmd-2 command.transitioned:EXECUTING", "cmd-2 command.transitioned:SUCCEEDED")
+	if got := eventLines(t, body); !slices.Equal(got, want) {
+		t.Fatalf("the second boot's rows:\n got %v\nwant %v", got, want)
 	}
 }
 

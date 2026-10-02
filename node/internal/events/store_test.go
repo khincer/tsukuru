@@ -2,10 +2,12 @@ package events
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -105,19 +107,31 @@ func TestStateQueries(t *testing.T) {
 	}
 }
 
-func TestAppendUniqueSentinel(t *testing.T) {
+// TestSecondAcceptedSamePermissionAllowed is the store half of spec scenario
+// "Existing database upgrades". Migration 002 dropped ux_perm_resolved, so a
+// permission whose newest command ended FAILED or CANCELLED can reach ACCEPTED
+// again. THE DATABASE NO LONGER ENFORCES "at most one approval per permission":
+// two ACCEPTED rows for one permission id are legal, and the exclusivity is an
+// application invariant only once Approve checks FindNonTerminalCommand.
+func TestSecondAcceptedSamePermissionAllowed(t *testing.T) {
 	s := open(t, ":memory:")
-	accept := func() error {
-		p := `{"command_id":"c","state":"ACCEPTED","permission_id":"p1"}`
-		_, err := s.Append(ctx, nil, Event{TS: "t", Type: "command.transitioned", SessionID: "s1", CorrelationID: "c", Payload: []byte(p)})
+	accept := func(cmd string) error {
+		p := `{"command_id":"` + cmd + `","state":"ACCEPTED","permission_id":"p1"}`
+		_, err := s.Append(ctx, nil, Event{TS: "t", Type: "command.transitioned", SessionID: "s1", CorrelationID: cmd, Payload: []byte(p)})
 		return err
 	}
-	if err := accept(); err != nil {
+	if err := accept("c1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := accept(); !errors.Is(err, ErrUnique) {
-		t.Fatalf("duplicate ACCEPTED: got %v, want ErrUnique", err)
+	if err := accept("c2"); err != nil {
+		t.Fatalf("a permission retryable after a terminal command must reach ACCEPTED again: %v", err)
 	}
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM events WHERE json_extract(payload,'$.state')='ACCEPTED'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("%d ACCEPTED rows (%v), want 2", n, err)
+	}
+	// ErrUnique has no index behind it any more, but its mapping must stay
+	// narrow: a CHECK violation is not a unique violation.
 	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "x", Payload: []byte(`not json`)}); err == nil || errors.Is(err, ErrUnique) {
 		t.Fatalf("CHECK failure must not map to ErrUnique, got %v", err)
 	}
@@ -303,6 +317,226 @@ func TestPendingEmpty(t *testing.T) {
 	asOf, got, err := s.Pending(ctx)
 	if err != nil || asOf != 0 || got == nil || len(got) != 0 {
 		t.Fatalf("got %d %v %v", asOf, got, err)
+	}
+}
+
+// --- migration evolution (spec: event-log / Migration evolution) ------------
+
+// schemaVersion is the user_version this release converges to: 001 plus 002.
+const schemaVersion = 2
+
+// v1db builds the database the previous release left behind: only 001 applied,
+// user_version 1, holding a permission whose newest command is FAILED. It goes
+// through database/sql so Store.migrate never runs on it.
+func v1db(t *testing.T, path string) {
+	t.Helper()
+	body, err := migrations.ReadFile("migrations/001_init.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range append([]string{string(body)},
+		`INSERT INTO events(ts,type,correlation_id,payload) VALUES('t','command.transitioned','cmd-v1','{"command_id":"cmd-v1","state":"REQUESTED","permission_id":"p1"}')`,
+		`INSERT INTO events(ts,type,correlation_id,payload) VALUES('t','command.transitioned','cmd-v1','{"command_id":"cmd-v1","state":"FAILED","permission_id":"p1"}')`,
+		`PRAGMA user_version = 1`) {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// schemaOf is every sqlite_master row as one comparable string.
+func schemaOf(t *testing.T, s *Store) []string {
+	t.Helper()
+	rows, err := s.db.Query(`SELECT type||' '||name||' '||COALESCE(sql,'') FROM sqlite_master ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func userVersion(t *testing.T, s *Store) int {
+	t.Helper()
+	var v int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func hasObject(t *testing.T, s *Store, name string) bool {
+	t.Helper()
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name=?`, name).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n > 0
+}
+
+func dumpSchema(ss []string) string { return strings.Join(ss, "\n") }
+
+// TestExistingDatabaseUpgrades: migrate discovers 002 on its own. Nothing in
+// migrate() knows about 002; it only reads migrations/*.sql above user_version.
+func TestExistingDatabaseUpgrades(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	v1db(t, path)
+
+	s := open(t, path)
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d, want %d: migrate did not discover 002", v, schemaVersion)
+	}
+	if hasObject(t, s, "ux_perm_resolved") {
+		t.Fatal("ux_perm_resolved survived the upgrade")
+	}
+	if h, _ := s.Head(ctx); h != 2 {
+		t.Fatalf("upgrade lost rows: head = %d, want 2", h)
+	}
+	if st, _ := s.LatestState(ctx, "cmd-v1"); st != "FAILED" {
+		t.Fatalf("state = %q, want FAILED", st)
+	}
+	// 002 drops one index, never the append-only triggers
+	if _, err := s.db.Exec(`UPDATE events SET type='y'`); err == nil {
+		t.Fatal("update allowed on an upgraded database")
+	}
+	if _, err := s.db.Exec(`DELETE FROM events`); err == nil {
+		t.Fatal("delete allowed on an upgraded database")
+	}
+}
+
+// TestFreshConvergesWithUpgraded: 001+002 on an empty file must land on exactly
+// the schema an upgraded v1 database lands on.
+func TestFreshConvergesWithUpgraded(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old.db")
+	v1db(t, old)
+	upgraded := open(t, old)
+
+	fresh := open(t, filepath.Join(dir, "new.db"))
+	for i := 0; i < 2; i++ { // so both databases carry sqlite_sequence
+		put(t, fresh, "command.transitioned", "s1", "cmd-f", `{"command_id":"cmd-f","state":"FAILED","permission_id":"p1"}`)
+	}
+	if got, want := userVersion(t, fresh), userVersion(t, upgraded); got != want || got != schemaVersion {
+		t.Fatalf("user_version fresh %d upgraded %d, want both %d", got, want, schemaVersion)
+	}
+	if a, b := schemaOf(t, fresh), schemaOf(t, upgraded); !reflect.DeepEqual(a, b) {
+		t.Fatalf("fresh and upgraded schemas differ:\nfresh:\n%s\n\nupgraded:\n%s", dumpSchema(a), dumpSchema(b))
+	}
+}
+
+// TestNoReapplication: a v2 database is left alone on reopen.
+func TestNoReapplication(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	s := open(t, path)
+	put(t, s, "command.transitioned", "s1", "c", `{"command_id":"c","state":"DISPATCHED","permission_id":"p1"}`)
+	before := schemaOf(t, s)
+	s.Close()
+
+	s = open(t, path)
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d on reopen, want %d", v, schemaVersion)
+	}
+	if a := schemaOf(t, s); !reflect.DeepEqual(a, before) {
+		t.Fatalf("schema changed on reopen:\n%s", dumpSchema(a))
+	}
+	if h, _ := s.Head(ctx); h != 1 {
+		t.Fatalf("head = %d on reopen, want 1", h)
+	}
+}
+
+// --- recovery queries (spec: command-lifecycle / Stranded DISPATCHED recovery) -
+
+// TestDispatchedCommandsOnlyNewest: recovery reconciles a command whose NEWEST
+// state is DISPATCHED. A command that already moved past DISPATCHED must not
+// reappear, or recovery would rewrite a finished command.
+func TestDispatchedCommandsOnlyNewest(t *testing.T) {
+	s := open(t, ":memory:")
+	for _, c := range []struct{ cmd, state string }{
+		{"c-dispatched", "DISPATCHED"},
+		{"c-requested", "REQUESTED"},
+		{"c-acked", "ACKNOWLEDGED"},
+		{"c-executing", "EXECUTING"},
+		{"c-succeeded", "SUCCEEDED"},
+	} {
+		transition(t, s, c.cmd, "p-"+c.cmd, "s1", c.state)
+	}
+	// a second permission whose command left DISPATCHED and came back is the trap:
+	// DISPATCHED appears in its history but is not its newest state
+	transition(t, s, "c-left", "p-left", "s1", "DISPATCHED")
+	transition(t, s, "c-left", "p-left", "s1", "SUCCEEDED")
+	transition(t, s, "c-d2", "p-c-d2", "s2", "DISPATCHED") // a second live one, later in the log
+
+	got, err := s.DispatchedCommands(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"c-dispatched", "c-d2"}; !reflect.DeepEqual(ids(got), want) {
+		t.Fatalf("dispatched = %v, want %v", ids(got), want)
+	}
+	if !strings.Contains(string(got[0].Payload), `"p-c-dispatched"`) || got[0].SessionID != "s1" {
+		t.Fatalf("recovery needs the permission and session too: %+v payload %s", got[0], got[0].Payload)
+	}
+	if got[1].SessionID != "s2" {
+		t.Fatalf("second dispatched command session = %q, want s2", got[1].SessionID)
+	}
+	if got, err := open(t, ":memory:").DispatchedCommands(ctx); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty: %v %v", got, err)
+	}
+}
+
+func ids(evs []Event) []string {
+	out := []string{}
+	for _, e := range evs {
+		out = append(out, e.CorrelationID)
+	}
+	return out
+}
+
+// TestFindNonTerminalCommand is the Approve-time half of the invariant the
+// database used to hold: at most one NON-TERMINAL command per permission. A
+// command that reached a terminal state (FAILED, CANCELLED, REJECTED,
+// SUCCEEDED) does not block a retry; one still running does.
+func TestFindNonTerminalCommand(t *testing.T) {
+	s := open(t, ":memory:")
+	for _, st := range []string{"REQUESTED", "ACCEPTED", "ACKNOWLEDGED", "EXECUTING", "DISPATCHED"} {
+		transition(t, s, "live", "p-live", "s1", st)
+		id, ok, err := s.FindNonTerminalCommand(ctx, "p-live")
+		if err != nil || !ok || id != "live" {
+			t.Fatalf("%s: got %q %v %v, want live", st, id, ok, err)
+		}
+	}
+	for _, st := range []string{"SUCCEEDED", "REJECTED", "FAILED", "CANCELLED"} {
+		transition(t, s, "done-"+st, "p-done-"+st, "s1", st)
+		if id, ok, err := s.FindNonTerminalCommand(ctx, "p-done-"+st); err != nil || ok {
+			t.Fatalf("%s: got %q %v %v, want none", st, id, ok, err)
+		}
+	}
+	// newest state decides: FAILED-then-a-new-live-command is live again
+	transition(t, s, "old", "p-retry", "s1", "FAILED")
+	if _, ok, _ := s.FindNonTerminalCommand(ctx, "p-retry"); ok {
+		t.Fatal("a FAILED command blocked a retry")
+	}
+	transition(t, s, "new", "p-retry", "s1", "REQUESTED")
+	if id, ok, _ := s.FindNonTerminalCommand(ctx, "p-retry"); !ok || id != "new" {
+		t.Fatalf("retry: got %q %v, want new", id, ok)
+	}
+	if _, ok, err := s.FindNonTerminalCommand(ctx, "p-unknown"); err != nil || ok {
+		t.Fatalf("unknown permission: ok=%v err=%v", ok, err)
 	}
 }
 

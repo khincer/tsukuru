@@ -53,4 +53,15 @@ type Provider interface {
 	Abort(ctx context.Context, sessionID string) error
 	// Sessions lists the provider's sessions (P0: one project, no scoping).
 	Sessions(ctx context.Context) ([]Session, error)
+
+	// UnresolvedPermissions lists the permission ids still pending at the
+	// provider, for startup recovery. A failing query returns an error; it never
+	// guesses an answer, because "not in the list" would read as "resolved".
+	UnresolvedPermissions(ctx context.Context) ([]string, error)
+
+	// SessionStatusMap reports the known session statuses ("busy" or "idle").
+	// Only sessions with a known status appear: a session absent from the map is
+	// idle, and applying that rule is the caller's job, not this method's.
+	// A failing query returns an error rather than a guessed status.
+	SessionStatusMap(ctx context.Context) (map[string]string, error)
 }

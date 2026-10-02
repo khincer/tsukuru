@@ -436,6 +436,83 @@ func TestAdapterSessions(t *testing.T) {
 	}
 }
 
+// The truth queries ride the existing GET /permission and GET /session/status, so
+// what the adapter reports is exactly what the server currently holds.
+func TestAdapterTruthQueries(t *testing.T) {
+	stub, a, _ := connected(t, "s3cret")
+	stub.Ask("s1", "p1")
+	stub.Ask("s2", "p2")
+	if got, err := a.UnresolvedPermissions(bg); err != nil || !slices.Equal(got, []string{"p1", "p2"}) {
+		t.Fatalf("got %q, %v; want [p1 p2]", got, err)
+	}
+	if got, err := a.SessionStatusMap(bg); err != nil || !reflect.DeepEqual(got, map[string]string{"s1": "busy", "s2": "busy"}) {
+		t.Fatalf("status: got %q, %v; want both busy", got, err)
+	}
+
+	// resolved elsewhere and one session finished: the answers follow, an unknown
+	// session stays absent (absence, not "idle", is what the caller must see)
+	stub.ResolveExternally("p1")
+	stub.Idle("s1")
+	if got, err := a.UnresolvedPermissions(bg); err != nil || !slices.Equal(got, []string{"p2"}) {
+		t.Fatalf("after resolve: got %q, %v; want [p2]", got, err)
+	}
+	got, err := a.SessionStatusMap(bg)
+	if err != nil || !reflect.DeepEqual(got, map[string]string{"s2": "busy"}) {
+		t.Fatalf("after idle: got %q, %v; want only s2 busy", got, err)
+	}
+	// GET /session/status lists the non-idle sessions only, so s1 going idle means
+	// being dropped. That absence is the idle signal; reporting it idle here would
+	// be the same answer wearing the wrong clothes, and would hide a dropped session.
+	for _, absent := range []string{"s1", "sZ"} {
+		if _, ok := got[absent]; ok {
+			t.Errorf("session %q is absent by contract, got status %q", absent, got[absent])
+		}
+	}
+}
+
+// A failing truth query is an error, never a guessed answer: recovery skips the
+// command rather than acting on "not listed" or "not busy".
+func TestAdapterTruthQueryFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"server error", 500, `{"_tag":"Boom"}`},
+		{"not found", 404, `{"_tag":"NotFoundError"}`},
+		{"not json", 200, `SECRETBODY`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var paths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				paths = append(paths, r.Method+" "+r.URL.Path)
+				mu.Unlock()
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			a, err := New(NewConfig(srv.URL, ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := a.UnresolvedPermissions(bg); err == nil || got != nil {
+				t.Fatalf("UnresolvedPermissions: got %q, %v; want nil, error", got, err)
+			}
+			if got, err := a.SessionStatusMap(bg); err == nil || got != nil {
+				t.Fatalf("SessionStatusMap: got %q, %v; want nil, error", got, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			want := []string{"GET /permission", "GET /session/status"} // existing endpoints only
+			if !reflect.DeepEqual(paths, want) {
+				t.Fatalf("requests %q, want %q", paths, want)
+			}
+		})
+	}
+}
+
 // fast reconnects almost at once.
 func fast(c *Config) { c.Backoff = func(int) time.Duration { return time.Millisecond } }
 

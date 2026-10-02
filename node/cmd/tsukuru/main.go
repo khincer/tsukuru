@@ -48,6 +48,13 @@ var newProvider = func() (provider.Provider, error) {
 	return opencode.New(opencode.NewConfig(config.OpenCodeURL(), config.OpenCodePassword()))
 }
 
+// newService builds the command service. It is a variable for the same reason newProvider
+// is: a test wraps the service run() builds, to reach the per-command hook RunRecovery
+// calls between two stranded commands.
+var newService = func(st *events.Store, p provider.Provider) *commands.Service {
+	return commands.New(st, p, time.Now)
+}
+
 // openWeb validates TSUKURU_WEB_DIR and opens it as an os.Root, so the static handler can
 // never name a file outside the tree. It is called before the store is opened, so a value
 // that cannot be served leaves no DB file and no listener behind. An empty value is the
@@ -177,12 +184,21 @@ func run(ctx context.Context, stderr io.Writer) int {
 		}
 	}()
 
-	// 3. Connect BEFORE listening: an unreachable OpenCode leaves nothing bound and prints no token.
+	// 3. Connect and reconcile BEFORE listening: an unreachable OpenCode leaves nothing
+	// bound and prints no token, and no client ever sees an unrecovered log.
 	root, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ch, err := p.Connect(root)
 	if err != nil {
 		return fail("provider", err)
+	}
+	svc := newService(st, p)
+	// Recovery trouble caused by the provider must not hold the Node hostage: the stranded
+	// command is left exactly as it is and the next start retries it, so this is logged and
+	// startup continues. RecoveryTimeout is left zero, which is its 10s default — the same
+	// wiring ProviderTimeout gets, which nothing here overrides either.
+	if err := svc.RunRecovery(root); err != nil {
+		log.Error("recovery", "err", err)
 	}
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -190,7 +206,6 @@ func run(ctx context.Context, stderr io.Writer) int {
 	}
 
 	// 4. Serve. The Port is the one actually bound: Host and Origin are checked against it.
-	svc := commands.New(st, p, time.Now)
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
 	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: config.AllowedOrigins(), Web: webFS(web), Log: log}, svc, st, p)

@@ -262,3 +262,103 @@ func TestAddSession(t *testing.T) {
 		t.Fatalf("got %+v, %v, want nil, boom", got, err)
 	}
 }
+
+// UnresolvedPermissions mirrors the asked/resolved state ReplyPermission already keeps:
+// only permissions asked and not yet resolved are reported, sorted so the answer is stable.
+func TestUnresolvedPermissions(t *testing.T) {
+	ctx := context.Background()
+	f, _ := connect(t)
+	f.Ask("s1", "p3") // asked in reverse order: the answer must still be sorted
+	f.Ask("s2", "p2")
+	f.Ask("s2", "p1")
+	got, err := f.UnresolvedPermissions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"p1", "p2", "p3"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q sorted", got, want)
+	}
+
+	// resolved elsewhere (TUI): only what is left stays unresolved
+	f.ResolveExternally("p1")
+	if got, err := f.UnresolvedPermissions(ctx); err != nil || !reflect.DeepEqual(got, []string{"p2", "p3"}) {
+		t.Fatalf("after external resolve: got %q, %v, want [p2 p3]", got, err)
+	}
+
+	// a reply through the fake resolves it too, leaving nothing pending
+	if err := f.ReplyPermission(ctx, "s1", "p3", provider.Once); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.ReplyPermission(ctx, "s2", "p2", provider.Once); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.UnresolvedPermissions(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("got %q, %v, want empty, nil", got, err)
+	}
+}
+
+// SessionStatusMap reports what the scripted status events said. A session never
+// given a status stays absent: absence is the caller's "idle" signal, so reporting
+// it idle here would erase the distinction recovery depends on.
+func TestSessionStatusMapOmitsUnknownSessions(t *testing.T) {
+	ctx := context.Background()
+	f, _ := connect(t)
+	f.AddSession(provider.Session{ID: "s0"}) // listed, but never given a status
+	f.Ask("s1", "p1")                        // busy
+	f.Ask("s2", "p2")                        // busy, then the reply below makes it idle
+	if err := f.ReplyPermission(ctx, "s2", "p2", provider.Once); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.SessionStatusMap(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"s1": "busy", "s2": "idle"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	for _, unknown := range []string{"s0", "sZ"} {
+		if _, ok := got[unknown]; ok {
+			t.Errorf("session %q is absent-by-contract, got status %q", unknown, got[unknown])
+		}
+	}
+
+	// a status event with no session id must not conjure an empty-id session
+	f.Emit(provider.Event{Type: provider.SessionStatus, Raw: []byte(`{"status":{"type":"busy"}}`)})
+	if got, _ := f.SessionStatusMap(ctx); len(got) != 2 {
+		t.Fatalf("got %q, want still the two known sessions", got)
+	}
+
+	// the answer is the caller's: writing to it must not reach the fake's own state
+	got["s1"] = "tampered"
+	if again, _ := f.SessionStatusMap(ctx); again["s1"] != "busy" {
+		t.Fatalf("got %q, want the caller's write to be discarded", again)
+	}
+
+	// a fresh fake knows nothing at all
+	fresh, err := New().SessionStatusMap(ctx)
+	if err != nil || len(fresh) != 0 {
+		t.Fatalf("fresh fake: got %q, %v, want empty, nil", fresh, err)
+	}
+}
+
+// Recovery degrades instead of guessing, so a failing truth query must surface as an
+// error and an empty answer (batch 2B drives recovery's skip through these seams).
+func TestTruthQueryErrorsSurface(t *testing.T) {
+	ctx := context.Background()
+	boom := errors.New("boom")
+	f, _ := connect(t)
+	f.Ask("s1", "p1")
+	f.UnresolvedPermissionsErr = boom
+	f.SessionStatusMapErr = boom
+	if got, err := f.UnresolvedPermissions(ctx); !errors.Is(err, boom) || len(got) != 0 {
+		t.Fatalf("UnresolvedPermissions: got %q, %v, want empty, boom", got, err)
+	}
+	if got, err := f.SessionStatusMap(ctx); !errors.Is(err, boom) || len(got) != 0 {
+		t.Fatalf("SessionStatusMap: got %q, %v, want empty, boom", got, err)
+	}
+	f.UnresolvedPermissionsErr, f.SessionStatusMapErr = nil, nil
+	if _, err := f.UnresolvedPermissions(ctx); err != nil {
+		t.Fatalf("cleared seam still fails: %v", err)
+	}
+}
