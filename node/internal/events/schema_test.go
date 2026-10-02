@@ -36,7 +36,7 @@ func TestLoopOutputValidates(t *testing.T) {
 	if err := svc.Ingest(ctx, <-ch); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Approve(ctx, "p1", provider.Once); err != nil {
+	if _, _, err := svc.ApproveKeyed(ctx, "k-approve", "p1", provider.Once); err != nil { // REQUESTED carries the key
 		t.Fatal(err)
 	}
 	drain := func() {
@@ -145,6 +145,34 @@ func TestEventIsOneOf(t *testing.T) {
 func TestUnknownTypeFails(t *testing.T) {
 	if valid(t, "Event", event("node.bogus", `{"session_id":"s"}`)) == nil {
 		t.Fatal("unknown type validated")
+	}
+}
+
+// the key is declared on the three origin payloads only, and holds one shared pattern
+func TestIdempotencyKeyBranches(t *testing.T) {
+	keyed := func(typ, key string) error {
+		k, _ := json.Marshal(key)
+		p := branches[typ]
+		return valid(t, "Event", event(typ, p[:len(p)-1]+`,"idempotency_key":`+string(k)+`}`))
+	}
+	for _, typ := range []string{"command.transitioned", "node.prompt", "node.abort"} {
+		for _, key := range []string{"k-1", "~", "!", strings.Repeat("a", 255)} {
+			if err := keyed(typ, key); err != nil {
+				t.Errorf("%s with key %.20q: %v", typ, key, err)
+			}
+		}
+		for name, key := range map[string]string{"256 chars": strings.Repeat("a", 256), "empty": "", "space": "a b",
+			"tab": "a\tb", "non-ASCII": "é", "DEL": "a\x7fb"} {
+			if keyed(typ, key) == nil {
+				t.Errorf("%s with a %s key validated", typ, name)
+			}
+		}
+	}
+	for _, typ := range []string{"node.error", "provider.session.status", "provider.permission.asked",
+		"provider.permission.replied", "provider.session.error"} {
+		if keyed(typ, "k-1") == nil {
+			t.Errorf("%s accepted an idempotency_key", typ)
+		}
 	}
 }
 

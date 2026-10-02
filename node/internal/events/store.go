@@ -17,9 +17,9 @@ import (
 )
 
 // ErrUnique is returned (wrapped, use errors.Is) when an append violates a UNIQUE index.
-// No index in the current schema can raise it: migration 002 moved the one-approval-per-
-// permission rule out of the database and into Service.Approve. The mapping is kept so a
-// future UNIQUE index still surfaces as one recognisable error.
+// ux_idem_key (migration 003) is the only UNIQUE index that can raise it: two rows may not
+// share an idempotency key. Service checks the key under its lock before writing, so under
+// Service.mu this error signals a writer bug, never a client race.
 var ErrUnique = errors.New("events: unique constraint")
 
 const sqliteConstraintUnique = 2067 // SQLITE_CONSTRAINT_UNIQUE extended result code
@@ -264,6 +264,15 @@ WHERE type='command.transitioned' AND correlation_id=? ORDER BY seq DESC LIMIT 1
 func (s *Store) FindByPermission(ctx context.Context, typ, permissionID string) (Event, bool, error) {
 	return scan(s.db.QueryRowContext(ctx, `SELECT `+cols+` FROM events
 WHERE type=? AND json_extract(payload,'$.permission_id')=? ORDER BY seq DESC LIMIT 1`, typ, permissionID))
+}
+
+const qByKey = `SELECT ` + cols + ` FROM events WHERE json_extract(payload,'$.idempotency_key')=?`
+
+// FindByIdempotencyKey returns the one row whose payload.idempotency_key equals key (the
+// operation's origin row), via ux_idem_key; ok is false, with a nil error, when no row has it.
+// Must be called outside a transaction.
+func (s *Store) FindByIdempotencyKey(ctx context.Context, key string) (Event, bool, error) {
+	return scan(s.db.QueryRowContext(ctx, qByKey, key))
 }
 
 // LatestState returns the state of the newest transition of cmdID ("" if none).

@@ -77,11 +77,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-// fail maps an error to the envelope. Unknown permission is 404, a failed provider call
-// 502, anything else 500 with no detail (the cause goes to the log only).
+// fail maps an error to the envelope. Unknown permission is 404, a reused idempotency key 422, a
+// failed provider call 502, anything else 500 with no detail (the cause goes to the log only).
 func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, commands.ErrUnknownPermission) {
 		writeErr(w, 404, "unknown_permission", "unknown permission")
+		return
+	}
+	if errors.Is(err, commands.ErrIdempotencyConflict) { // fixed text: never the key or the parameters
+		writeErr(w, 422, "idempotency_key_reused", "idempotency key already used for a different request")
 		return
 	}
 	h.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
@@ -118,6 +122,25 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	return false
 }
 
+// idemKey reads the optional Idempotency-Key header. Absent is "" (keyless). Exactly one value of
+// 1-255 visible ASCII bytes (0x21-0x7E, no trimming) is the key, verbatim; anything else is a 400
+// whose fixed message never echoes it. It writes the error itself.
+func idemKey(w http.ResponseWriter, r *http.Request) (string, bool) {
+	vs := r.Header.Values("Idempotency-Key")
+	if len(vs) == 0 {
+		return "", true
+	}
+	ok := len(vs) == 1 && len(vs[0]) >= 1 && len(vs[0]) <= 255
+	for i := 0; ok && i < len(vs[0]); i++ {
+		ok = vs[0][i] >= '!' && vs[0][i] <= '~'
+	}
+	if !ok {
+		writeErr(w, 400, "bad_request", "Idempotency-Key must be one value of 1 to 255 visible ASCII characters")
+		return "", false
+	}
+	return vs[0], true
+}
+
 // intParam reads an optional integer query parameter >= lo.
 func intParam(q url.Values, name string, def, lo int64) (int64, error) {
 	if !q.Has(name) {
@@ -152,6 +175,10 @@ func (h *handlers) approvals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) reply(w http.ResponseWriter, r *http.Request) {
+	key, ok := idemKey(w, r)
+	if !ok {
+		return
+	}
 	var b struct {
 		Reply provider.Reply `json:"reply"`
 	}
@@ -163,7 +190,7 @@ func (h *handlers) reply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := detached(r)
-	id, err := h.svc.Approve(ctx, r.PathValue("permission_id"), b.Reply)
+	id, replayed, err := h.svc.ApproveKeyed(ctx, key, r.PathValue("permission_id"), b.Reply)
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -180,6 +207,9 @@ func (h *handlers) reply(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.fail(w, r, err)
 		return
+	}
+	if replayed {
+		w.Header().Set("Idempotency-Replayed", "true")
 	}
 	writeJSON(w, 200, struct {
 		CommandID string `json:"command_id"`

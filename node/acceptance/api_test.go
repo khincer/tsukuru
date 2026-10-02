@@ -930,3 +930,128 @@ func TestE2ESlowConsumer(t *testing.T) {
 		t.Fatalf("after the drop: seq %d, want %d", f.Seq, total+1)
 	}
 }
+
+// keyOf is the idempotency_key of an event payload ("" when it has none).
+func keyOf(payload json.RawMessage) string {
+	var p struct {
+		Key string `json:"idempotency_key"`
+	}
+	json.Unmarshal(payload, &p)
+	return p.Key
+}
+
+// firstRowsOnly: in the whole log only an operation's first row (REQUESTED, node.prompt,
+// node.abort) carries an idempotency_key, and no key is carried twice. Returns the key holders.
+func firstRowsOnly(t *testing.T, r *rig) (holders []events.Event) {
+	t.Helper()
+	seen := map[string]int64{}
+	for _, e := range r.all() {
+		k := keyOf(e.Payload)
+		if k == "" {
+			continue
+		}
+		first := e.Type == "node.prompt" || e.Type == "node.abort" || (e.Type == "command.transitioned" && r.payload(e).State == "REQUESTED")
+		if !first {
+			t.Fatalf("seq %d %s carries idempotency_key %q: only an operation's first row may", e.Seq, e.Type, k)
+		}
+		if prev, dup := seen[k]; dup {
+			t.Fatalf("key %q on seq %d and %d", k, prev, e.Seq)
+		}
+		seen[k] = e.Seq
+		holders = append(holders, e)
+	}
+	return holders
+}
+
+// A keyed approval over HTTP, its replay (also against a fresh Service over the same log), a
+// conflicting reuse, the key in the stream, /events and the trace but never in the command view,
+// and only the REQUESTED row carrying it, on both backends.
+func TestE2EIdempotentReply(t *testing.T) {
+	const key = "e2e-key-1"
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		ws := n.mustDial(t, 0)
+		var seen []frame
+		read := func(stop func(frame) bool) { seen = append(seen, ws.until(stop)...) }
+		r.b.Ask("s1", "p1")
+		read(typed("provider.permission.asked"))
+
+		post := func(n *node, reply string, hdr ...string) (int, http.Header, []byte) {
+			t.Helper()
+			code, h, b, err := n.reqH("POST", "/approvals/p1/reply", `{"reply":"`+reply+`"}`, hdr...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return code, h, b
+		}
+		code, h, b := post(n, "once", "Idempotency-Key", key)
+		var first replyResp
+		if code != 200 {
+			t.Fatalf("keyed reply: %d %s", code, b)
+		}
+		decode(t, "ReplyResponse", b, &first)
+		if _, has := h["Idempotency-Replayed"]; has {
+			t.Fatalf("the first call carries Idempotency-Replayed: %q", h)
+		}
+		read(func(f frame) bool { return inState(f, first.CommandID, "SUCCEEDED") })
+
+		// the stream carries the key on the REQUESTED frame and no other
+		for _, f := range seen {
+			if got, want := keyOf(f.Payload), map[bool]string{true: key}[f.Type == "command.transitioned" && f.State == "REQUESTED"]; got != want {
+				t.Fatalf("frame seq %d %s %s: key %q, want %q", f.Seq, f.Type, f.State, got, want)
+			}
+		}
+
+		// replay: same command, the state now, the header, no new row, no new provider call
+		head := r.all()[len(r.all())-1].Seq
+		code, h, b = post(n, "once", "Idempotency-Key", key)
+		var again replyResp
+		decode(t, "ReplyResponse", b, &again)
+		if code != 200 || h.Get("Idempotency-Replayed") != "true" || again.CommandID != first.CommandID || again.State != "SUCCEEDED" {
+			t.Fatalf("replay: %d %q %+v, want 200 true and %s SUCCEEDED", code, h, again, first.CommandID)
+		}
+		// the same over a fresh Service on the same log (a restart): the key lives in the log
+		n.stop()
+		r2 := *r
+		r2.svc = commands.New(r.st, r.b.Provider(), func() time.Time { return time.Unix(0, 0) })
+		n2 := serve(t, &r2, nil)
+		code, h, b = post(n2, "once", "Idempotency-Key", key)
+		decode(t, "ReplyResponse", b, &again)
+		if code != 200 || h.Get("Idempotency-Replayed") != "true" || again.CommandID != first.CommandID {
+			t.Fatalf("replay after restart: %d %q %+v", code, h, again)
+		}
+		// a different request under the same key is refused and writes nothing
+		code, h, b = post(n2, "reject", "Idempotency-Key", key)
+		var e struct {
+			Error struct{ Code, Message string }
+		}
+		decode(t, "Error", b, &e)
+		if code != 422 || e.Error.Code != "idempotency_key_reused" || h.Get("Idempotency-Replayed") != "" || strings.Contains(string(b), key) {
+			t.Fatalf("conflict: %d %q %s", code, h, b)
+		}
+		if after := r.all(); after[len(after)-1].Seq != head || r.b.Replies() != 1 {
+			t.Fatalf("replays and the 422 must write nothing and call nothing: head %d -> %d, replies %d", head, after[len(after)-1].Seq, r.b.Replies())
+		}
+
+		// /events and the trace show the key on the first row; the command view never does
+		code, b = n2.do(t, "GET", "/events?correlation_id="+first.CommandID, "")
+		var page struct{ Events []events.Event }
+		if code != 200 {
+			t.Fatalf("GET /events: %d %s", code, b)
+		}
+		decode(t, "EventsResponse", b, &page)
+		if len(page.Events) == 0 || keyOf(page.Events[0].Payload) != key {
+			t.Fatalf("/events REQUESTED row: %+v", page.Events)
+		}
+		tr := n2.trace(t, first.CommandID)
+		if len(tr.Events) == 0 || keyOf(tr.Events[0].Payload) != key {
+			t.Fatalf("trace events[0]: %+v", tr.Events)
+		}
+		if v, _ := json.Marshal(tr.Command); strings.Contains(string(v), key) || strings.Contains(string(v), "idempotency") {
+			t.Fatalf("the command view exposes the key: %s", v)
+		}
+		if hs := firstRowsOnly(t, r); len(hs) != 1 || hs[0].CorrelationID != first.CommandID {
+			t.Fatalf("key holders %+v, want exactly the REQUESTED row of %s", hs, first.CommandID)
+		}
+	})
+}

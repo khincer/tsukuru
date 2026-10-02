@@ -30,7 +30,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Answer a permission request; the state is the command state at response time */
+        /**
+         * Answer a permission request; the state is the command state at response time
+         * @description With an Idempotency-Key, a repeat of the same request is a replay: nothing is written, the response is 200 with Idempotency-Replayed: true and the command's state at response time. The same key with a different permission or reply is 422 idempotency_key_reused. A key whose first call failed is still consumed: its replay is 200 with the command's state (FAILED), never a retry. Only prompt and abort replay a failed provider call as 502 again, with the same header; this operation never answers 502.
+         */
         post: operations["replyApproval"];
         delete?: never;
         options?: never;
@@ -150,10 +153,11 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        IdempotencyKey: string;
         Error: {
             error: {
                 /** @enum {string} */
-                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "provider_error" | "too_many_connections" | "internal";
+                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "internal";
                 message: string;
             };
         };
@@ -333,6 +337,7 @@ export interface components {
             reason?: string;
             error_code?: string;
             error_message?: string;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
         };
         PermissionAskedPayload: {
             permission_id: string;
@@ -347,9 +352,11 @@ export interface components {
         NodePromptPayload: {
             session_id: string;
             text: string;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
         };
         NodeAbortPayload: {
             session_id: string;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
         };
         NodeErrorPayload: {
             /** @enum {string} */
@@ -369,9 +376,15 @@ export interface components {
             };
         };
     };
-    parameters: never;
+    parameters: {
+        /** @description Makes a retry safe. A repeat of the same request with the same key is a replay, and a different request with that key is 422. Keys are global to the node, never expire, and are stored verbatim. They are visible in /events and the command trace and are not a secret: never put sensitive data in one. */
+        IdempotencyKey: components["schemas"]["IdempotencyKey"];
+    };
     requestBodies: never;
-    headers: never;
+    headers: {
+        /** @description Present, with the value true, only when the response replays an earlier request with the same Idempotency-Key */
+        IdempotencyReplayed: "true";
+    };
     pathItems: never;
 }
 export type $defs = Record<string, never>;
@@ -405,7 +418,10 @@ export interface operations {
     replyApproval: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Makes a retry safe. A repeat of the same request with the same key is a replay, and a different request with that key is 422. Keys are global to the node, never expire, and are stored verbatim. They are visible in /events and the command trace and are not a secret: never put sensitive data in one. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
             path: {
                 permission_id: string;
             };
@@ -420,6 +436,7 @@ export interface operations {
             /** @description A command that ends REJECTED (already_resolved) or FAILED is still 200 */
             200: {
                 headers: {
+                    "Idempotency-Replayed": components["headers"]["IdempotencyReplayed"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -432,6 +449,7 @@ export interface operations {
             404: components["responses"]["Error"];
             413: components["responses"]["Error"];
             415: components["responses"]["Error"];
+            422: components["responses"]["Error"];
             500: components["responses"]["Error"];
         };
     };

@@ -28,6 +28,9 @@ var (
 	ErrUnknownPermission = errors.New("commands: unknown permission")
 	// ErrProvider wraps a failed provider SendPrompt or Abort (a node.error was recorded).
 	ErrProvider = errors.New("commands: provider call failed")
+	// ErrIdempotencyConflict is returned by ApproveKeyed for a key already stored with different
+	// parameters or by another kind of operation. It never names the key.
+	ErrIdempotencyConflict = errors.New("commands: idempotency key reused for a different request")
 )
 
 // Service is safe for concurrent use: mu makes every Ingest, Approve, Prompt and
@@ -109,6 +112,9 @@ type payload struct {
 	Reason       string         `json:"reason,omitempty"`
 	ErrorCode    string         `json:"error_code,omitempty"`
 	ErrorMessage string         `json:"error_message,omitempty"`
+	// IdempotencyKey is set on an operation's first row only (step clears it before mod), and
+	// omitted when empty: "" is a real value in ux_idem_key.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // cmd is a command's identity plus its current state. lastSeq is the seq of the row step
@@ -131,12 +137,14 @@ func (s *Service) append(ctx context.Context, tx *sql.Tx, typ, session, corr str
 }
 
 // step moves c to `to` citing the row `cause`, refusing illegal transitions without
-// writing anything. Only a successful write updates c (state and lastSeq).
+// writing anything. Only a successful write updates c (state and lastSeq). The idempotency key
+// is cleared first, so a command loaded from the log (openCmds, recovery) never re-emits one.
 func (s *Service) step(ctx context.Context, tx *sql.Tx, c *cmd, to State, cause int64, mod func(*payload)) error {
 	if c.State != "" && !Can(c.State, to) {
 		return fmt.Errorf("illegal transition %s -> %s", c.State, to)
 	}
 	p := c.payload
+	p.IdempotencyKey = "" // cleared BEFORE mod: a row carries a key only if its own mod sets it
 	p.State = to
 	if mod != nil {
 		mod(&p)
@@ -474,54 +482,95 @@ func (s *Service) Abort(ctx context.Context, sessionID string) error {
 // ErrAlreadyResolved ends it REJECTED already_resolved, any other provider failure
 // ends it FAILED; only infrastructure errors are returned.
 func (s *Service) Approve(ctx context.Context, permissionID string, r provider.Reply) (string, error) {
+	id, _, err := s.ApproveKeyed(ctx, "", permissionID, r)
+	return id, err
+}
+
+// replay finds the operation key already names (mu held; never inside a transaction). found is
+// false when key is "" or unused. A stored row of another type than typ, or one same rejects,
+// belongs to a different request and yields ErrIdempotencyConflict.
+func (s *Service) replay(ctx context.Context, key, typ string, same func(events.Event) bool) (origin events.Event, found bool, err error) {
+	if key == "" {
+		return events.Event{}, false, nil
+	}
+	origin, found, err = s.store.FindByIdempotencyKey(ctx, key)
+	if err != nil || !found {
+		return events.Event{}, false, err
+	}
+	if origin.Type != typ || !same(origin) {
+		return events.Event{}, false, ErrIdempotencyConflict
+	}
+	return origin, true, nil
+}
+
+// ApproveKeyed is Approve under an Idempotency-Key. A non-empty key already stored for the same
+// permission and reply replays: nothing is written, the provider is not called, the first
+// command's id comes back with replayed=true, and the caller reads the command's CURRENT state
+// (a replay after FAILED reports FAILED, it never retries). The same key with another
+// permission, reply or kind of operation is ErrIdempotencyConflict. The key is looked up before
+// the permission, so an unknown permission writes nothing and does not spend it; a new key is
+// the only way to retry. The key is stored on the REQUESTED row only.
+func (s *Service) ApproveKeyed(ctx context.Context, key, permissionID string, r provider.Reply) (id string, replayed bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	origin, replayed, err := s.replay(ctx, key, transitioned, func(e events.Event) bool {
+		var p payload
+		return json.Unmarshal(e.Payload, &p) == nil && p.PermissionID == permissionID && p.Reply == r
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if replayed {
+		return origin.CorrelationID, true, nil
+	}
 	asked, ok, err := s.store.FindByPermission(ctx, "provider.permission.asked", permissionID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !ok {
-		return "", fmt.Errorf("%w: %q", ErrUnknownPermission, permissionID)
+		return "", false, fmt.Errorf("%w: %q", ErrUnknownPermission, permissionID)
 	}
 	// The uniqueness check: a second approval of a live permission must lose, and only
 	// mu plus this read make that certain.
 	resolved, err := s.resolved(ctx, permissionID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	c := &cmd{payload: payload{CommandID: newID("cmd-"), Kind: kind, PermissionID: permissionID, Reply: r}, session: asked.SessionID}
+	// An empty key is a real value in ux_idem_key; omitempty on the field keeps keyless rows free of it.
+	withKey := func(p *payload) { p.IdempotencyKey = key }
 
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer tx.Rollback()
-	if err := s.step(ctx, tx, c, Requested, asked.Seq, nil); err != nil {
-		return "", err
+	if err := s.step(ctx, tx, c, Requested, asked.Seq, withKey); err != nil {
+		return "", false, err
 	}
 	if resolved {
 		if err := s.step(ctx, tx, c, Rejected, c.lastSeq, func(p *payload) { p.Reason = "already_resolved" }); err != nil {
-			return "", err
+			return "", false, err
 		}
 	} else {
 		if err := s.step(ctx, tx, c, Accepted, c.lastSeq, nil); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if err := s.step(ctx, tx, c, Dispatched, c.lastSeq, nil); err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 	if err := s.store.Commit(tx); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if resolved {
-		return c.CommandID, nil
+		return c.CommandID, false, nil
 	}
 	if err := s.callProvider(ctx, func(cc context.Context) error { return s.prov.ReplyPermission(cc, c.session, permissionID, r) }); err != nil {
 		if errors.Is(err, provider.ErrAlreadyResolved) {
-			return c.CommandID, s.step(ctx, nil, c, Rejected, c.lastSeq, func(p *payload) { p.Reason = "already_resolved" })
+			return c.CommandID, false, s.step(ctx, nil, c, Rejected, c.lastSeq, func(p *payload) { p.Reason = "already_resolved" })
 		}
-		return c.CommandID, s.step(ctx, nil, c, Failed, c.lastSeq, fail("provider_error", err.Error()))
+		return c.CommandID, false, s.step(ctx, nil, c, Failed, c.lastSeq, fail("provider_error", err.Error()))
 	}
-	return c.CommandID, s.step(ctx, nil, c, Acknowledged, c.lastSeq, nil)
+	return c.CommandID, false, s.step(ctx, nil, c, Acknowledged, c.lastSeq, nil)
 }
