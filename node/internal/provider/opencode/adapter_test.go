@@ -773,3 +773,157 @@ func TestAbortReplyErrors(t *testing.T) {
 		})
 	}
 }
+
+// connectedSeeded is connectedWith after seed ran on the stub, before the adapter attaches.
+func connectedSeeded(t *testing.T, seed func(*ocstub.Stub), tune func(*Config)) (*ocstub.Stub, <-chan provider.Event) {
+	t.Helper()
+	stub := ocstub.New("")
+	t.Cleanup(stub.Close)
+	seed(stub)
+	cfg := NewConfig(stub.URL(), "")
+	tune(&cfg)
+	a, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	t.Cleanup(cancel)
+	ch, err := a.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stub, ch
+}
+
+// projectOf drains events until the permission.asked of pid and returns its project.
+func projectOf(t *testing.T, ch <-chan provider.Event, pid string) string {
+	t.Helper()
+	for {
+		if ev := recv(t, ch); ev.Type == provider.PermissionAsked && ev.PermissionID == pid {
+			return ev.ProjectID
+		}
+	}
+}
+
+func TestStampsProjectsOnAttach(t *testing.T) {
+	stub, ch := connectedSeeded(t, func(s *ocstub.Stub) { s.AddSessionIn("s1", "A"); s.AddSessionIn("s2", "B") }, func(*Config) {})
+	stub.Ask("s1", "p1")
+	stub.Ask("s2", "p2")
+	if got := projectOf(t, ch, "p1"); got != "A" {
+		t.Fatalf("s1 project = %q, want A", got)
+	}
+	if got := projectOf(t, ch, "p2"); got != "B" {
+		t.Fatalf("s2 project = %q, want B", got)
+	}
+}
+
+func TestResyncRefillsProjects(t *testing.T) {
+	stub, ch := connectedSeeded(t, func(s *ocstub.Stub) { s.AddSessionIn("s1", "A") }, fast)
+	stub.DropStream(func() { stub.AddSessionIn("s3", "C") })
+	waitFor(t, "resubscribe", func() bool { return stub.Subscriptions() >= 2 })
+	stub.Ask("s3", "p3")
+	if got := projectOf(t, ch, "p3"); got != "C" {
+		t.Fatalf("s3 project = %q, want C", got)
+	}
+}
+
+func TestSessionsListFailureKeepsAttach(t *testing.T) {
+	stub, ch := connectedSeeded(t, func(s *ocstub.Stub) { s.AddSessionIn("s1", "A") }, fast)
+	stub.FailSessions(500)
+	stub.DropStream(nil)
+	waitFor(t, "resubscribe", func() bool { return stub.Subscriptions() >= 2 })
+	stub.Ask("s1", "p1")
+	if got := projectOf(t, ch, "p1"); got != "A" { // attach survived and the old map was kept
+		t.Fatalf("s1 project = %q, want A", got)
+	}
+}
+
+// nextOf drains events until one of typ for sid and returns it.
+func nextOf(t *testing.T, ch <-chan provider.Event, typ, sid string) provider.Event {
+	t.Helper()
+	for {
+		if ev := recv(t, ch); ev.Type == typ && ev.SessionID == sid {
+			return ev
+		}
+	}
+}
+
+func TestLateSessionRefetched(t *testing.T) {
+	stub, ch := connectedSeeded(t, func(s *ocstub.Stub) { s.AddSessionIn("s1", "A") }, func(*Config) {})
+	base := stub.Listings()
+	stub.AddSessionIn("s9", "B") // created after attach
+	stub.Idle("s9")
+	if got := nextOf(t, ch, provider.SessionStatus, "s9").ProjectID; got != "B" {
+		t.Fatalf("s9 project = %q, want B", got)
+	}
+	if got := stub.Listings() - base; got != 1 {
+		t.Fatalf("refetches = %d, want 1", got)
+	}
+	stub.Idle("s9")
+	if got := nextOf(t, ch, provider.SessionStatus, "s9").ProjectID; got != "B" || stub.Listings()-base != 1 {
+		t.Fatalf("second s9 event: project %q, refetches %d; want B served from the cache", got, stub.Listings()-base)
+	}
+}
+
+func TestUnknownSessionOneRefetch(t *testing.T) {
+	stub, ch := connectedSeeded(t, func(s *ocstub.Stub) { s.AddSessionIn("s1", "A") }, func(*Config) {})
+	base := stub.Listings()
+	for range 3 {
+		stub.Idle("s_x") // never listed
+	}
+	for i := range 3 {
+		if got := nextOf(t, ch, provider.SessionStatus, "s_x").ProjectID; got != "" {
+			t.Fatalf("event %d project = %q, want empty", i, got)
+		}
+	}
+	if got := stub.Listings() - base; got != 1 {
+		t.Fatalf("refetches = %d, want 1 (negative cached)", got)
+	}
+}
+
+func TestRefetchFailureDelivers(t *testing.T) {
+	stub, ch := connectedSeeded(t, func(s *ocstub.Stub) { s.AddSessionIn("s1", "A") }, func(*Config) {})
+	stub.FailSessions(500)
+	stub.AddSessionIn("s9", "B")
+	stub.Idle("s9")
+	if got := nextOf(t, ch, provider.SessionStatus, "s9").ProjectID; got != "" {
+		t.Fatalf("s9 project = %q, want empty on a failed refetch", got)
+	}
+	stub.Ask("s1", "p1") // the stream continues
+	if got := projectOf(t, ch, "p1"); got != "A" {
+		t.Fatalf("s1 project = %q, want A", got)
+	}
+}
+
+func TestResyncSyntheticStamped(t *testing.T) {
+	stub, ch := connectedSeeded(t, func(s *ocstub.Stub) { s.AddSessionIn("s1", "A"); s.AddSessionIn("s2", "B") }, fast)
+	stub.Ask("s2", "p2") // s2 busy and pending
+	projectOf(t, ch, "p2")
+	stub.DropStream(func() {
+		stub.ResolveExternally("p2")
+		stub.Idle("s2")
+		stub.Ask("s1", "p1")
+	})
+	waitFor(t, "resubscribe", func() bool { return stub.Subscriptions() >= 2 })
+	if got := projectOf(t, ch, "p1"); got != "A" {
+		t.Fatalf("synthetic asked project = %q, want A", got)
+	}
+	if got := nextOf(t, ch, provider.SessionStatus, "s2").ProjectID; got != "B" {
+		t.Fatalf("synthetic idle project = %q, want B", got)
+	}
+}
+
+// A new epoch clears a cached negative once the list shows the session (replace-vs-merge is not observable: the stub cannot remove sessions).
+func TestResyncReplacesNegatives(t *testing.T) {
+	stub, ch := connectedSeeded(t, func(s *ocstub.Stub) { s.AddSessionIn("s1", "A") }, fast)
+	stub.Idle("s9") // unlisted: negative cached
+	if got := nextOf(t, ch, provider.SessionStatus, "s9").ProjectID; got != "" {
+		t.Fatalf("s9 project = %q, want empty", got)
+	}
+	stub.DropStream(func() { stub.AddSessionIn("s9", "B") })
+	waitFor(t, "resubscribe", func() bool { return stub.Subscriptions() >= 2 })
+	stub.Idle("s9")
+	if got := nextOf(t, ch, provider.SessionStatus, "s9").ProjectID; got != "B" {
+		t.Fatalf("s9 project after resync = %q, want B (negative cleared)", got)
+	}
+}

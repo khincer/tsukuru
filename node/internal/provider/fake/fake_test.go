@@ -362,3 +362,27 @@ func TestTruthQueryErrorsSurface(t *testing.T) {
 		t.Fatalf("cleared seam still fails: %v", err)
 	}
 }
+
+// Every event the fake emits carries the project of its session's list entry.
+func TestEmitStampsProject(t *testing.T) {
+	ctx := context.Background()
+	f, ch := connect(t)
+	f.AddSession(provider.Session{ID: "s1", ProjectID: "fake"})
+	f.AddSession(provider.Session{ID: "s2", ProjectID: "other"})
+	f.Ask("s1", "p1")             // busy + asked
+	f.ResolveExternally("p1")     // replied
+	f.SendPrompt(ctx, "s1", "hi") // OnPrompt: busy + asked
+	f.Abort(ctx, "s1")            // error, idle, replied
+	f.Ask("s2", "p9")
+	f.Emit(provider.Event{Type: provider.SessionStatus, SessionID: "ghost"})
+	f.Emit(provider.Event{Type: provider.SessionStatus, SessionID: "s1", ProjectID: "explicit"})
+	for i, ev := range next(t, ch, 12) {
+		want := map[string]string{"s1": "fake", "s2": "other", "ghost": ""}[ev.SessionID]
+		if i == 11 {
+			want = "explicit" // a stamped event is never overwritten
+		}
+		if ev.ProjectID != want {
+			t.Errorf("event %d (%s %s): ProjectID %q, want %q", i, ev.Type, ev.SessionID, ev.ProjectID, want)
+		}
+	}
+}
