@@ -85,10 +85,11 @@ export const api = {
   // token '' = send no Authorization: the code is the credential here, and a 401 must not clear a stored session
   exchange: async (code: string) =>
     read<Schemas['ExchangeResult']>(await request('/auth/exchange', { method: 'POST', body: { code }, token: '' })),
-  // 401/404 mean the device is already gone: the caller wanted it revoked, so that is success
+  // 401/404 mean the device is already gone: the caller wanted it revoked, so that is success.
+  // The credential is passed explicitly so a 401 does not clear the store: signOut clears after its message.
   revoke: async (id: string) => {
     try {
-      await request(`/auth/devices/${enc(id)}`, { method: 'DELETE' })
+      await request(`/auth/devices/${enc(id)}`, { method: 'DELETE', token: getToken() ?? '' })
     } catch (e) {
       if (!(e instanceof ApiError && (e.status === 401 || e.status === 404))) throw e
     }
