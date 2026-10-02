@@ -5,6 +5,9 @@ export interface Call {
   method: string
   headers: Headers
   body: string | null
+  // The fragment as it stood WHEN the request was sent: the pairing code must already be gone by then,
+  // and only a value captured at call time can say so.
+  hash: string
 }
 
 export const json = (status: number, body: unknown) =>
@@ -22,6 +25,7 @@ export function stubFetch(...queue: Array<Response | Error>): Call[] {
         method: init.method ?? 'GET',
         headers: new Headers(init.headers),
         body: typeof init.body === 'string' ? init.body : null,
+        hash: location.hash,
       })
       const next = queue.shift()
       if (!next) throw new Error('fetch stub: queue is empty')

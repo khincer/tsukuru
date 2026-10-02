@@ -1,6 +1,5 @@
 const KEY = 'tsukuru.token'
 const CRED = 'tsukuru.credential'
-const PREFIX = '#token='
 const CODE = '#code='
 const listeners = new Set<() => void>()
 
@@ -41,9 +40,12 @@ export const getToken = (): string | null => read()?.value ?? null
 export const getId = (): string | null => read()?.id ?? null
 export const isSessionOnly = (): boolean => memory !== null
 
-// Device credential from a code exchange: localStorage, replacing any pasted token. Never throws;
-// if storage refuses, it lives in memory for this page only.
+// Device credential from a code exchange: localStorage, replacing any pasted token. A STORAGE failure
+// never throws — the credential then lives in memory for this page only. A credential the Node did not
+// fully hand back is a different thing and does throw: storing the gap would write a record that read()
+// rejects, which reads back as signed out with no error anywhere. The message carries no response data.
 export function setCredential(c: { credential: string; id: string }): void {
+  if (!c.credential || !c.id) throw new Error('the Node returned no credential')
   memory = null
   const ok =
     attempt(() => {
@@ -100,13 +102,4 @@ export function takeCodeFromUrl(): string | null {
   const code = decode(location.hash.slice(CODE.length)).trim()
   history.replaceState(history.state, '', location.pathname + location.search)
   return code || null
-}
-
-// ponytail: legacy `#token=` reader kept only until main.tsx adopts takeCodeFromUrl (WA6).
-// A `#token=` fragment is stored (replacing any stale token) and always stripped from the
-// URL without adding a history entry. Any other fragment (a route) is left untouched.
-export function takeTokenFromUrl(): void {
-  if (!location.hash.startsWith(PREFIX)) return
-  setToken(decode(location.hash.slice(PREFIX.length)))
-  history.replaceState(history.state, '', location.pathname + location.search)
 }

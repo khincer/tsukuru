@@ -18,14 +18,7 @@ import {
   type Gate,
 } from '../test/harness'
 import { lastSocket, stubWebSocket, type MockWebSocket } from '../test/mockws'
-import {
-  getId,
-  getToken,
-  isSessionOnly,
-  setCredential,
-  setToken,
-  takeTokenFromUrl,
-} from '../token/token'
+import { getId, getToken, isSessionOnly, setCredential, setToken } from '../token/token'
 import { parseRoute } from '../route'
 import { App } from './App'
 import { LINK_USED, NOT_REVOKED, pair, REJECTED, RESTARTED, SESSION_ONLY } from './session'
@@ -42,6 +35,10 @@ const PROMPT = 'Paste the pairing link, the pairing code, or a TSUKURU_TOKEN'
 const CRED = { id: 'd1', name: 'Browser', credential: 'K-SECRET' }
 const exchanged = () => json(201, CRED)
 const withCredential = () => setCredential({ credential: CRED.credential, id: CRED.id })
+
+// The pairing code, as an operator would paste it. Distinct enough that finding it anywhere but the one
+// exchange body cannot be a coincidence.
+const CODE = 'c0d3-s3cret'
 
 // A 204 carries no body, so json() cannot build one: the Response constructor rejects a body there.
 const noContent = () => new Response(null, { status: 204 })
@@ -125,25 +122,6 @@ afterEach(() => {
   vi.restoreAllMocks()
   sessionStorage.clear()
   history.replaceState(null, '', '/')
-})
-
-it('takes a #token= fragment, calls with a Bearer and leaves the URL clean', async () => {
-  const before = history.length
-  history.replaceState(null, '', `/#token=${TOKEN}`)
-  const calls = stubQueuedFetch(sessionsRes(3), approvalsRes(3))
-  const sockets = stubWebSocket()
-
-  takeTokenFromUrl()
-  render(<App />)
-
-  expect(sessionStorage.getItem(KEY)).toBe(TOKEN)
-  // the snapshot has 1 session; its as_of_seq lands in status, not in lastSeq, so the log is 0
-  await screen.findByText(/sessions 1/)
-  expect(history.length).toBe(before)
-  expect(location.href).not.toContain(TOKEN)
-  expect(location.hash).toBe('')
-  expect(calls[0]?.headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
-  expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', `bearer.${TOKEN}`])
 })
 
 // --- pairing on load ---------------------------------------------------------------------
@@ -630,6 +608,61 @@ it('never puts the token anywhere but the Authorization header and the subprotoc
   expect(location.href).not.toContain(TOKEN)
   expect(document.body.textContent).not.toContain(TOKEN)
   expect(JSON.stringify(history.state)).not.toContain(TOKEN)
+})
+
+// The same audit for the OTHER two secrets, and the run the token row cannot make: a code is exchanged
+// and then spent, so the credential it produced has to survive a 500 and a revoke that fails.
+it('never puts the pairing code or the credential anywhere but the exchange body and the auth headers', async () => {
+  const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) =>
+    vi.spyOn(console, level).mockImplementation(() => {}),
+  )
+  const calls = stubQueuedFetch(
+    exchanged(),
+    sessionsRes(0),
+    approvalsRes(0),
+    envelope(500, 'boom'), // the refetch an asked event asks for
+    envelope(500, 'revoke failed'), // the revoke that fails
+  )
+  const sockets = stubWebSocket()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.type(screen.getByLabelText(PROMPT), CODE)
+  await u.click(screen.getByRole('button', { name: /connect/i }))
+  await screen.findByRole('status')
+  await fold(lastSocket(sockets), asked(1))
+  await screen.findByText(/boom/)
+  await u.click(screen.getByRole('button', { name: /sign out/i }))
+  await screen.findByText(NOT_REVOKED)
+
+  // non-vacuous: the run really did exchange, boot REST, hold a socket, hit a 500 and fail a revoke
+  expect(calls).toHaveLength(5)
+  expect(sockets.length).toBeGreaterThan(0)
+  expect(calls.some((c) => c.headers.get('Authorization') === `Bearer ${CRED.credential}`)).toBe(true)
+
+  // The code reached exactly one place: the body of the one request that spends it. The credential
+  // reached exactly two: the Authorization header and the socket subprotocol.
+  expect(calls.filter((c) => c.body?.includes(CODE) === true).map((c) => c.url)).toEqual([
+    '/api/v1/auth/exchange',
+  ])
+  expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', `bearer.${CRED.credential}`])
+
+  const logged = spies
+    .flatMap((s) => s.mock.calls.map((args) => args.map((a) => String(a)).join(' ')))
+    .join('\n')
+  const everywhere = [
+    logged,
+    location.href,
+    document.body.textContent ?? '',
+    JSON.stringify(history.state),
+    ...calls.map((c) => c.url), // the bodies are left out: the exchange body IS the code, by design
+    ...sockets.map((s) => s.url),
+  ].join('\n')
+  expect(everywhere).not.toContain(CODE)
+  expect(everywhere).not.toContain(CRED.credential)
+  // and the code never rides a header or the subprotocol either: it has no business being a credential
+  expect(calls.some((c) => c.headers.get('Authorization')?.includes(CODE) === true)).toBe(false)
+  expect(sockets.some((s) => String(s.protocols).includes(CODE))).toBe(false)
 })
 
 it('S8: a snapshot overtaken by the stream does not reset', async () => {

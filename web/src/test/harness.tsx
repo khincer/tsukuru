@@ -51,6 +51,7 @@ export function stubQueuedFetch(...items: Array<Response | Gate | Error>): Call[
         method: init.method ?? 'GET',
         headers: new Headers(init.headers),
         body: typeof init.body === 'string' ? init.body : null,
+        hash: location.hash,
       })
       const next = items.shift()
       if (!next) throw new Error('fetch stub: queue is empty')

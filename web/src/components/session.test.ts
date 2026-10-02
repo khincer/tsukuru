@@ -45,6 +45,18 @@ describe('pair', () => {
     expect(calls.map((c) => c.method)).toEqual(['POST'])
     expect(calls[0]?.headers.get('Authorization')).toBeNull()
   })
+
+  // A 201 that is missing a field is not a session: storing the gap would sign the browser out with
+  // no error at all, which is the worst possible answer to "your Node said yes".
+  it.each([
+    ['no credential', { id: 'd1' }],
+    ['no id', { credential: 'K-SECRET' }],
+  ])('a 201 with %s is an error and the stored session survives', async (_what, body) => {
+    setCredential({ credential: 'OLD', id: 'o1' })
+    stubFetch(json(201, body))
+    expect(await pair('C')).toBe('Something went wrong.')
+    expect([getToken(), getId()]).toEqual(['OLD', 'o1'])
+  })
 })
 
 describe('connect', () => {

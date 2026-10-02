@@ -8,7 +8,6 @@ import {
   setToken,
   subscribe,
   takeCodeFromUrl,
-  takeTokenFromUrl,
 } from './token'
 
 const KEY = 'tsukuru.token'
@@ -19,83 +18,6 @@ beforeEach(() => {
   localStorage.clear()
   history.replaceState(null, '', '/')
   vi.restoreAllMocks()
-})
-
-describe('takeTokenFromUrl', () => {
-  it('stores the fragment token and strips it without a new history entry (Stripped)', () => {
-    history.replaceState({ k: 1 }, '', '/p?q=1#token=abc')
-    const len = history.length
-
-    takeTokenFromUrl()
-
-    expect(sessionStorage.getItem(KEY)).toBe('abc')
-    expect(location.hash).toBe('')
-    expect(location.href).not.toContain('token')
-    expect(history.length).toBe(len)
-    expect(location.pathname).toBe('/p')
-    expect(location.search).toBe('?q=1')
-    expect(history.state).toEqual({ k: 1 })
-  })
-
-  it('keeps base64url tokens with - and _ byte-exact', () => {
-    history.replaceState(null, '', '/#token=Ab-_9x_-Zz')
-    takeTokenFromUrl()
-    expect(getToken()).toBe('Ab-_9x_-Zz')
-    expect(location.hash).toBe('')
-  })
-
-  it('replaces a stale stored token (Replaces stale)', () => {
-    sessionStorage.setItem(KEY, 'old')
-    history.replaceState(null, '', '/#token=new')
-    takeTokenFromUrl()
-    expect(getToken()).toBe('new')
-  })
-
-  it('strips an empty value and keeps the prior token', () => {
-    sessionStorage.setItem(KEY, 'keep')
-    history.replaceState(null, '', '/#token=')
-    takeTokenFromUrl()
-    expect(getToken()).toBe('keep')
-    expect(location.hash).toBe('')
-  })
-
-  it('strips a whitespace-only value and stores nothing', () => {
-    history.replaceState(null, '', '/#token=%20%20')
-    takeTokenFromUrl()
-    expect(getToken()).toBeNull()
-    expect(location.hash).toBe('')
-  })
-
-  it('trims percent-encoded surrounding spaces (added)', () => {
-    history.replaceState(null, '', '/#token=%20tok%20')
-    takeTokenFromUrl()
-    expect(getToken()).toBe('tok')
-  })
-
-  it('strips a fragment with a malformed escape instead of throwing (added)', () => {
-    history.replaceState(null, '', '/#token=%E0%A4%A')
-    takeTokenFromUrl()
-    expect(location.hash).toBe('')
-    expect(getToken()).toBe('%E0%A4%A')
-  })
-
-  it('leaves a route fragment untouched (Route preserved)', () => {
-    sessionStorage.setItem(KEY, 'keep')
-    history.replaceState(null, '', '/#/sessions/s1')
-    const spy = vi.spyOn(history, 'replaceState')
-
-    takeTokenFromUrl()
-
-    expect(spy).not.toHaveBeenCalled()
-    expect(location.hash).toBe('#/sessions/s1')
-    expect(getToken()).toBe('keep')
-  })
-
-  it('does nothing when there is no fragment', () => {
-    takeTokenFromUrl()
-    expect(getToken()).toBeNull()
-    expect(location.href).toBe('http://localhost:3000/')
-  })
 })
 
 describe('token store', () => {
@@ -178,6 +100,13 @@ describe('takeCodeFromUrl', () => {
     expect(getToken()).toBeNull()
     expect(sessionStorage.length + localStorage.length).toBe(0)
   })
+
+  // a hostile fragment must still be STRIPPED: decode falls back to the raw value, it never throws
+  it('strips a code with a malformed escape instead of throwing', () => {
+    history.replaceState(null, '', '/#code=%E0%A4%A')
+    expect(takeCodeFromUrl()).toBe('%E0%A4%A')
+    expect(location.hash).toBe('')
+  })
 })
 
 describe('credential store', () => {
@@ -205,6 +134,18 @@ describe('credential store', () => {
     setCredential({ credential: 'K', id: 'd1' })
     expect(sessionStorage.getItem(KEY)).toBeNull()
     expect(getToken()).toBe('K')
+  })
+
+  // The trust boundary: whatever the Node sends, a half-answer must not be stored. Storing the gap
+  // writes {} that read() then rejects, which reads back as signed out — a silent loss of the session.
+  it.each([
+    ['an empty credential', { credential: '', id: 'd2' }],
+    ['an empty id', { credential: 'K2', id: '' }],
+  ])('setCredential rejects %s and changes nothing', (_what, bad) => {
+    setCredential({ credential: 'K', id: 'd1' })
+    expect(() => setCredential(bad)).toThrow()
+    expect([getToken(), getId()]).toEqual(['K', 'd1'])
+    expect(JSON.parse(localStorage.getItem(CRED)!)).toEqual({ credential: 'K', id: 'd1' })
   })
 
   it('blocked storage: never throws, memory wins, session-only (W10)', () => {
