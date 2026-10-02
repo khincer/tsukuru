@@ -35,6 +35,13 @@ import (
 // variable so a test can shorten it.
 var shutdownTimeout = 35 * time.Second
 
+// heartbeatEvery is how often the Node refreshes its lease; three beats fit in
+// events.LeaseTTL. It is a variable so a test can shorten it.
+var heartbeatEvery = 5 * time.Second
+
+// version is the build version, set with -ldflags "-X main.version=1.2.3".
+var version = "dev"
+
 // newProvider builds the provider TSUKURU_PROVIDER selects. It is a variable so a
 // test can substitute one that observes the startup order.
 var newProvider = func() (provider.Provider, error) {
@@ -144,10 +151,42 @@ func newHTTPServer(h http.Handler, base context.Context) *http.Server {
 	}
 }
 
+// keepLease refreshes the lease every `every` until ctx ends. The first failure of any
+// kind (a lost lease or an unwritable store) is sent on errc and then calls abort, so
+// the Node stops rather than run unguarded. The returned channel closes when it has stopped.
+func keepLease(ctx context.Context, st *events.Store, instance string, every time.Duration, errc chan<- error, abort func()) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := st.Heartbeat(wctx, instance)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil { // a write cut short by shutdown is not a failure
+					errc <- err // buffered(1) and we return after the first
+					abort()
+				}
+				return
+			}
+		}
+	}()
+	return done
+}
+
 // run is the Node. It returns 0 after a clean shutdown, 2 for a configuration
-// refused before anything was opened, and 1 for any runtime failure. Cancelling ctx
-// is the shutdown signal.
+// refused before anything was opened, 3 when another Node holds the database's lease
+// (nothing was recovered or printed), and 1 for any runtime failure, including a lease
+// lost while running. Cancelling ctx is the shutdown signal.
 func run(ctx context.Context, stderr io.Writer) int {
+	startedAt := time.Now()
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	refuse := func(err error) int { log.Error("config", "err", err); return 2 }
 	fail := func(what string, err error) int { log.Error(what, "err", err); return 1 }
@@ -206,12 +245,55 @@ func run(ctx context.Context, stderr io.Writer) int {
 		}
 	}()
 
-	// 3. Connect and reconcile BEFORE listening: an unreachable OpenCode leaves nothing
-	// bound and prints no token, and no client ever sees an unrecovered log.
+	// 3. Take the lease before anything that recovers or talks to the provider: a second
+	// Node on this database is refused (exit 3) with no token printed. The heartbeat starts
+	// at once, not after startup: Connect and recovery can outlast the lease TTL.
+	instance := events.NewInstanceID()
+	if err := st.AcquireLease(ctx, instance, os.Getpid()); err != nil {
+		if errors.Is(err, events.ErrLeaseHeld) {
+			log.Error("lease", "err", err)
+			return 3
+		}
+		return fail("lease", err)
+	}
 	root, cancel := context.WithCancel(ctx)
 	defer cancel()
+	leaseErr := make(chan error, 1)
+	hbDone := keepLease(root, st, instance, heartbeatEvery, leaseErr, cancel)
+	defer func() {
+		cancel()
+		<-hbDone // no heartbeat may touch a released lease or a closed store
+		if !keepStore {
+			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer rcancel()
+			if err := st.ReleaseLease(rctx, instance); err != nil {
+				log.Error("release lease", "err", err)
+			}
+		}
+	}()
+	// Read now, not when serving: a shutdown signal during recovery must not turn into a failure here.
+	nodeID, err := st.NodeID(ctx)
+	if err != nil {
+		return fail("node id", err)
+	}
+	// A lease lost while starting cancels root, which aborts Connect or recovery: report the
+	// lost lease, not the cancellation it caused.
+	lost := func() (int, bool) {
+		select {
+		case err := <-leaseErr:
+			return fail("lease lost", err), true
+		default:
+			return 0, false
+		}
+	}
+
+	// 4. Connect and reconcile BEFORE listening: an unreachable OpenCode leaves nothing
+	// bound and prints no token, and no client ever sees an unrecovered log.
 	ch, err := p.Connect(root)
 	if err != nil {
+		if code, ok := lost(); ok {
+			return code
+		}
 		return fail("provider", err)
 	}
 	svc := newService(st, p)
@@ -222,15 +304,19 @@ func run(ctx context.Context, stderr io.Writer) int {
 	if err := svc.RunRecovery(root); err != nil {
 		log.Error("recovery", "err", err)
 	}
+	if code, ok := lost(); ok {
+		return code
+	}
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fail("listen", err)
 	}
 
-	// 4. Serve. The Port is the one actually bound: Host and Origin are checked against it.
+	// 5. Serve. The Port is the one actually bound: Host and Origin are checked against it.
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
-	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, Web: webFS(web), Log: log}, svc, st, p)
+	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, Web: webFS(web), Log: log,
+		NodeID: nodeID, Version: version, StartedAt: startedAt}, svc, st, p)
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
@@ -250,9 +336,16 @@ func run(ctx context.Context, stderr io.Writer) int {
 		}
 	case err := <-serveErr:
 		code = fail("server stopped", err)
+	case err := <-leaseErr:
+		code = fail("lease lost", err)
+	}
+	// The lease verdict wins over the cancellation it caused (ctx.Done, "service stopped").
+	if c, ok := lost(); ok {
+		code = c
 	}
 
-	// 5. Shutdown: cancel, drain HTTP (covers detached POSTs), drain WS handlers, wait for Run, close the store.
+	// 6. Shutdown: cancel, drain HTTP (covers detached POSTs), drain WS handlers, wait for Run,
+	// stop the heartbeat, release the lease, close the store (the deferred calls, in that order).
 	cancel()
 	sctx, stop := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer stop()

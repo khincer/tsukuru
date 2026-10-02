@@ -138,6 +138,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/node": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** This Node's identity, build version and process start time */
+        get: operations["getNode"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ws": {
         parameters: {
             query?: never;
@@ -166,6 +183,12 @@ export interface components {
                 code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "internal";
                 message: string;
             };
+        };
+        NodeInfo: {
+            node_id: string;
+            version: string;
+            /** Format: date-time */
+            started_at: string;
         };
         Approval: {
             permission_id: string;
@@ -609,6 +632,29 @@ export interface operations {
             422: components["responses"]["Error"];
             500: components["responses"]["Error"];
             502: components["responses"]["Error"];
+        };
+    };
+    getNode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The node identity */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeInfo"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            500: components["responses"]["Error"];
         };
     };
     streamEvents: {

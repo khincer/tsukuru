@@ -34,6 +34,9 @@ type handlers struct {
 	p   provider.Provider
 	log *slog.Logger
 
+	nodeID, version string
+	started         time.Time // process start, fixed at construction
+
 	sem          chan struct{}   // WS connection slots
 	wg           *sync.WaitGroup // the Server's: WS handlers Shutdown does not track
 	origins      []string        // the library's origin patterns
@@ -48,6 +51,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	}
 	h := newHandlers(c, svc, st, p)
 	m := newMux()
+	route(m, "GET", prefix+"/node", h.node)
 	route(m, "GET", prefix+"/ws", h.ws)
 	route(m, "GET", prefix+"/approvals", h.approvals)
 	route(m, "POST", prefix+"/approvals/{permission_id}/reply", h.reply)
@@ -65,10 +69,16 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 // ping. It is separate from New because the Server does not expose the handlers.
 func newHandlers(c Config, svc *commands.Service, st *events.Store, p provider.Provider) *handlers {
 	return &handlers{svc: svc, st: st, p: p, log: c.Log,
+		nodeID: c.NodeID, version: c.Version, started: c.StartedAt,
 		sem:          make(chan struct{}, cmp.Or(c.MaxConns, 16)),
 		origins:      originPatterns(c),
 		writeTimeout: cmp.Or(c.WriteTimeout, 10*time.Second),
 		ping:         cmp.Or(c.PingInterval, 25*time.Second)}
+}
+
+// node reports who this Node is: three fields and nothing else (never the pid or the lease).
+func (h *handlers) node(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]string{"node_id": h.nodeID, "version": h.version, "started_at": h.started.UTC().Format(time.RFC3339)})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

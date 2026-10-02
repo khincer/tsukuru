@@ -3924,3 +3924,36 @@ func TestSessionProjectErrorReturned(t *testing.T) {
 		t.Fatalf("got %v, want an infra error", err)
 	}
 }
+
+// providerInTx lists lines of src that call the provider between s.store.Begin and
+// s.store.Commit. The Node's lease heartbeat queues on the store's single connection
+// behind an open transaction, with a 10s write timeout: a transaction held across a
+// provider call (up to ProviderTimeout, 30s) would stall it and stop the Node.
+func providerInTx(src string) (found []string) {
+	in := false
+	for i, line := range strings.Split(src, "\n") {
+		switch {
+		case strings.HasPrefix(line, "func "), strings.Contains(line, "s.store.Commit("):
+			in = false
+		case strings.Contains(line, "s.store.Begin("):
+			in = true
+		case in && (strings.Contains(line, "s.prov.") || strings.Contains(line, "callProvider(")):
+			found = append(found, fmt.Sprintf("line %d: %s", i+1, strings.TrimSpace(line)))
+		}
+	}
+	return found
+}
+
+func TestNoProviderCallInsideTx(t *testing.T) {
+	b, err := os.ReadFile("service.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found := providerInTx(string(b)); len(found) != 0 {
+		t.Fatalf("provider call while a store transaction is open:\n  %s", strings.Join(found, "\n  "))
+	}
+	planted := "func (s *Service) F() {\n\ttx, _ := s.store.Begin(ctx)\n\ts.callProvider(ctx, nil)\n\ts.store.Commit(tx)\n}\n"
+	if len(providerInTx(planted)) != 1 {
+		t.Fatal("the scan does not see a provider call inside a transaction")
+	}
+}

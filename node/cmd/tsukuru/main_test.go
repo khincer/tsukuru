@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	_ "unsafe" // for go:linkname
@@ -1353,5 +1355,265 @@ func TestNewHTTPServerDefaults(t *testing.T) {
 	}
 	if srv.BaseContext == nil || srv.BaseContext(nil) != base {
 		t.Error("BaseContext does not return the base context")
+	}
+}
+
+// --- single-instance lease ----------------------------------------------------
+
+// rawDB is a second, raw handle on a Node's database: the tests read and tamper with the
+// lease row the way another process (or a fault) would.
+func rawDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func leaseRow(t *testing.T, db *sql.DB) (inst string, pid, hb int64) {
+	t.Helper()
+	var i sql.NullString
+	var p, h sql.NullInt64
+	if err := db.QueryRow(`SELECT instance_id, pid, heartbeat_at FROM node WHERE id=1`).Scan(&i, &p, &h); err != nil {
+		t.Fatal(err)
+	}
+	return i.String, p.Int64, h.Int64
+}
+
+// seedDB creates a database with no lease and returns its path and node_id.
+func seedDB(t *testing.T) (path, id string) {
+	t.Helper()
+	path = dbFile(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := events.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if id, err = st.NodeID(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return path, id
+}
+
+func fastHeartbeat(t *testing.T) {
+	t.Helper()
+	old := heartbeatEvery
+	heartbeatEvery = 20 * time.Millisecond
+	t.Cleanup(func() { heartbeatEvery = old })
+}
+
+func eventRows(t *testing.T, db *sql.DB) (n int) {
+	t.Helper()
+	if err := db.QueryRow(`SELECT count(*) FROM events`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestSecondNodeRefused(t *testing.T) {
+	var connects atomic.Int32
+	swapProvider(t, func() (provider.Provider, error) {
+		return probe{fake.New(), func() { connects.Add(1) }}, nil
+	})
+	path := dbFile(t)
+	a := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	a.url()
+	db := rawDB(t, path)
+	inst, pid, _ := leaseRow(t, db)
+	rows := eventRows(t, db)
+
+	b := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	if code := b.exit(); code != 3 {
+		t.Fatalf("second Node exit %d, want 3; stderr:\n%s", code, b.out)
+	}
+	if !strings.Contains(b.out.String(), "retry in") {
+		t.Errorf("message does not name the wait:\n%s", b.out)
+	}
+	if urlRe.MatchString(b.out.String()) || strings.Contains(b.out.String(), "token") {
+		t.Errorf("a refused Node printed a URL or token:\n%s", b.out)
+	}
+	if n := connects.Load(); n != 1 {
+		t.Errorf("provider Connect called %d times, want 1 (only the first Node)", n)
+	}
+	if i2, p2, _ := leaseRow(t, db); i2 != inst || p2 != pid {
+		t.Errorf("the holder's lease changed: %q/%d -> %q/%d", inst, pid, i2, p2)
+	}
+	if n := eventRows(t, db); n != rows {
+		t.Errorf("event rows %d -> %d after a refused start", rows, n)
+	}
+}
+
+func TestRestartAfterGracefulStop(t *testing.T) {
+	path := dbFile(t)
+	a := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	a.url()
+	a.cancel()
+	if code := a.exit(); code != 0 {
+		t.Fatalf("first Node exit %d; stderr:\n%s", code, a.out)
+	}
+	if inst, _, _ := leaseRow(t, rawDB(t, path)); inst != "" {
+		t.Errorf("lease left behind after a graceful stop: %q", inst)
+	}
+	b := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	b.url() // the restart is not refused
+}
+
+func TestRestartBeforeExpiry(t *testing.T) {
+	path, _ := seedDB(t)
+	db := rawDB(t, path)
+	if _, err := db.Exec(`UPDATE node SET instance_id='old', pid=7, started_at=1, heartbeat_at=?`, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	if code := n.exit(); code != 3 {
+		t.Errorf("exit %d for a live lease, want 3; stderr:\n%s", code, n.out)
+	}
+}
+
+func TestStaleLeaseTakeover(t *testing.T) {
+	path, id := seedDB(t)
+	db := rawDB(t, path)
+	if _, err := db.Exec(`UPDATE node SET instance_id='old', pid=7, started_at=1, heartbeat_at=1`); err != nil {
+		t.Fatal(err)
+	}
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	n.url()
+	if inst, _, _ := leaseRow(t, db); inst == "old" || inst == "" {
+		t.Errorf("stale lease not taken over: %q", inst)
+	}
+	var got string
+	if err := db.QueryRow(`SELECT node_id FROM node`).Scan(&got); err != nil || got != id {
+		t.Errorf("node_id %q (err %v), want the unchanged %q", got, err, id)
+	}
+}
+
+func TestHeartbeatDuringSlowStartup(t *testing.T) {
+	fastHeartbeat(t)
+	path := dbFile(t)
+	var advanced atomic.Bool
+	swapProvider(t, func() (provider.Provider, error) {
+		return probe{fake.New(), func() {
+			db := rawDB(t, path)
+			_, _, first := leaseRow(t, db)
+			for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+				if _, _, hb := leaseRow(t, db); hb > first {
+					advanced.Store(true)
+					return
+				}
+			}
+		}}, nil
+	})
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	n.url()
+	if !advanced.Load() {
+		t.Error("the lease was not heartbeated while the provider was still connecting")
+	}
+}
+
+func TestLeaseLostExits1(t *testing.T) {
+	fastHeartbeat(t)
+	path := dbFile(t)
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	n.url()
+	if _, err := rawDB(t, path).Exec(`UPDATE node SET instance_id='thief'`); err != nil {
+		t.Fatal(err)
+	}
+	if code := n.exit(); code != 1 {
+		t.Errorf("exit %d after the lease was lost, want 1; stderr:\n%s", code, n.out)
+	}
+	if !strings.Contains(n.out.String(), "lease lost") {
+		t.Errorf("no 'lease lost' line:\n%s", n.out)
+	}
+}
+
+func TestHeartbeatWriteFailureStops(t *testing.T) {
+	fastHeartbeat(t)
+	path := dbFile(t)
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	n.url()
+	if _, err := rawDB(t, path).Exec(`DROP TABLE node`); err != nil {
+		t.Fatal(err)
+	}
+	if code := n.exit(); code == 0 {
+		t.Errorf("exit 0 although the heartbeat cannot be written; stderr:\n%s", n.out)
+	}
+}
+
+// blockedConnect holds Connect until the run is cancelled, like an OpenCode that never answers.
+type blockedConnect struct {
+	*fake.Fake
+	entered chan struct{}
+}
+
+func (b blockedConnect) Connect(ctx context.Context) (<-chan provider.Event, error) {
+	close(b.entered)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestLeaseLostDuringStartupExits1(t *testing.T) {
+	fastHeartbeat(t)
+	path := dbFile(t)
+	entered := make(chan struct{})
+	swapProvider(t, func() (provider.Provider, error) { return blockedConnect{fake.New(), entered}, nil })
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Connect not reached")
+	}
+	if _, err := rawDB(t, path).Exec(`UPDATE node SET instance_id='thief'`); err != nil {
+		t.Fatal(err)
+	}
+	if code := n.exit(); code != 1 {
+		t.Errorf("exit %d, want 1; stderr:\n%s", code, n.out)
+	}
+	if !strings.Contains(n.out.String(), "lease lost") {
+		t.Errorf("startup aborted without naming the lost lease:\n%s", n.out)
+	}
+}
+
+// nodeInfo reads GET /node from a running Node.
+func nodeInfo(t *testing.T, n *node) map[string]string {
+	t.Helper()
+	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	code, body := call(t, "GET", base+"/api/v1/node", tok, "")
+	var m map[string]string
+	if code != 200 || json.Unmarshal([]byte(body), &m) != nil {
+		t.Fatalf("GET /node: %d %q", code, body)
+	}
+	return m
+}
+
+func TestVersionDefaultsDev(t *testing.T) {
+	if m := nodeInfo(t, start(t, nil)); m["version"] != "dev" || m["node_id"] == "" || len(m) != 3 {
+		t.Errorf("node info = %v", m)
+	}
+}
+
+func TestVersionInjected(t *testing.T) {
+	old := version
+	t.Cleanup(func() { version = old })
+	version = "1.2.3"
+	if m := nodeInfo(t, start(t, nil)); m["version"] != "1.2.3" {
+		t.Errorf("version = %q, want 1.2.3", m["version"])
+	}
+}
+
+// the id served is the persisted one, and it survives a restart
+func TestNodeIDServedIsPersisted(t *testing.T) {
+	db := dbFile(t)
+	a := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	first := nodeInfo(t, a)["node_id"]
+	a.cancel()
+	a.exit()
+	if again := nodeInfo(t, start(t, map[string]string{"TSUKURU_DB_PATH": db}))["node_id"]; first == "" || again != first {
+		t.Errorf("node_id %q after restart, want %q", again, first)
 	}
 }

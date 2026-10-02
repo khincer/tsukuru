@@ -640,8 +640,8 @@ func TestPendingEmpty(t *testing.T) {
 
 // --- migration evolution (spec: event-log / Migration evolution) ------------
 
-// schemaVersion is the user_version this release converges to: 001, 002, 003 and 004.
-const schemaVersion = 4
+// schemaVersion is the user_version this release converges to: 001 to 005.
+const schemaVersion = 5
 
 // v1db builds the database the previous release left behind: only 001 applied,
 // user_version 1, holding a permission whose newest command is FAILED. It goes
@@ -709,7 +709,7 @@ func hasObject(t *testing.T, s *Store, name string) bool {
 
 func dumpSchema(ss []string) string { return strings.Join(ss, "\n") }
 
-// TestExistingDatabaseUpgrades: migrate discovers 002, 003 and 004 on its own. Nothing in
+// TestExistingDatabaseUpgrades: migrate discovers 002 to 005 on its own. Nothing in
 // migrate() knows about them; it only reads migrations/*.sql above user_version.
 func TestExistingDatabaseUpgrades(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.db")
@@ -717,7 +717,7 @@ func TestExistingDatabaseUpgrades(t *testing.T) {
 
 	s := open(t, path)
 	if v := userVersion(t, s); v != schemaVersion {
-		t.Fatalf("user_version = %d, want %d: migrate did not discover 002, 003 and 004", v, schemaVersion)
+		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 to 005", v, schemaVersion)
 	}
 	if hasObject(t, s, "ux_perm_resolved") {
 		t.Fatal("ux_perm_resolved survived the upgrade")
@@ -863,6 +863,7 @@ func TestOldMigrationsUnchanged(t *testing.T) {
 		"001_init.sql":                "14327a4e5341ee20606a1cd9afefbf5937a32fac6d517ca88450093d3367a6c8",
 		"002_scope_perm_resolved.sql": "bf4b2cab7fa6a1358684b03ffe39776085644406c87fa75df59f661fdfb5b4dd",
 		"003_idempotency_key.sql":     "e82cd72cba9491966c7f0f4406be5b8c43a67664f17e57395f5fe59eef819b11",
+		"004_session_index.sql":       "e58ffb577e40da9bc40f039e1740b76bbf732a2a7ce8fca89e47bf670dbddd93",
 	} {
 		body, err := migrations.ReadFile("migrations/" + f)
 		if err != nil {
@@ -1255,8 +1256,8 @@ func TestUpgradeFromV3WithRows(t *testing.T) {
 	}
 
 	s := open(t, path)
-	if v := userVersion(t, s); v != 4 {
-		t.Fatalf("user_version = %d after the upgrade, want 4", v)
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d after the upgrade, want %d", v, schemaVersion)
 	}
 	if !hasObject(t, s, "ix_session") {
 		t.Fatal("004 did not run: ix_session missing")
@@ -1280,6 +1281,61 @@ func TestUpgradeFromV3WithRows(t *testing.T) {
 	}
 	if a, b := schemaOf(t, fresh), schemaOf(t, s); !reflect.DeepEqual(a, b) {
 		t.Fatalf("fresh and upgraded schemas differ:\nfresh:\n%s\n\nupgraded:\n%s", dumpSchema(a), dumpSchema(b))
+	}
+}
+
+// TestUpgradeFromV4WithRows is spec scenarios "Upgrade from v4" and "Upgrade with rows": a v4
+// database with rows gains the node row once, rows stay byte-identical, a reopen keeps the id.
+func TestUpgradeFromV4WithRows(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "v4.db")
+	v3db(t, path)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE INDEX ix_session ON events(session_id, seq); PRAGMA user_version = 4`); err != nil {
+		t.Fatal(err)
+	}
+	before := rawRows(t, raw)
+	raw.Close()
+
+	s := open(t, path)
+	if v := userVersion(t, s); v != 5 {
+		t.Fatalf("user_version = %d, want 5", v)
+	}
+	id, err := s.NodeID(ctx)
+	if err != nil || id == "" {
+		t.Fatalf("NodeID = %q, %v", id, err)
+	}
+	if after := rawRows(t, s.db); !reflect.DeepEqual(before, after) {
+		t.Fatalf("rows changed:\nbefore %q\nafter  %q", before, after)
+	}
+	put(t, s, "x", "", "", `{}`)
+	s.Close()
+	s = open(t, path)
+	if id2, _ := s.NodeID(ctx); id2 != id {
+		t.Fatalf("node_id %q after reopen, want %q", id2, id)
+	}
+	fresh := open(t, filepath.Join(dir, "new.db"))
+	put(t, fresh, "x", "", "", `{}`)
+	put(t, fresh, "x", "", "", `{}`)
+	if a, b := schemaOf(t, fresh), schemaOf(t, s); !reflect.DeepEqual(a, b) {
+		t.Fatalf("fresh and upgraded schemas differ:\n%s\n\n%s", dumpSchema(a), dumpSchema(b))
+	}
+}
+
+// TestNodeTableTriggers: the append-only triggers guard events only; node stays updatable.
+func TestNodeTableTriggers(t *testing.T) {
+	s := open(t, ":memory:")
+	put(t, s, "x", "", "", `{}`)
+	for _, q := range []string{`UPDATE events SET type='y'`, `DELETE FROM events`} {
+		if _, err := s.db.Exec(q); err == nil {
+			t.Errorf("%s was accepted", q)
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE node SET pid=1 WHERE id=1`); err != nil {
+		t.Fatalf("node UPDATE: %v", err)
 	}
 }
 
