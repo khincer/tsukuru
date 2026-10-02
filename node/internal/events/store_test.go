@@ -98,12 +98,12 @@ func TestStateQueries(t *testing.T) {
 	if st, _ := s.LatestState(ctx, "c1"); st != "DISPATCHED" {
 		t.Fatalf("state %q", st)
 	}
-	if id, ok, _ := s.OpenCommandForSession(ctx, "s1"); !ok || id != "c1" {
-		t.Fatalf("open %q %v", id, ok)
+	if open, _ := s.OpenCommands(ctx, "s1"); len(open) != 1 || open[0].CorrelationID != "c1" {
+		t.Fatalf("open %+v", open)
 	}
 	put("FAILED")
-	if _, ok, _ := s.OpenCommandForSession(ctx, "s1"); ok {
-		t.Fatal("terminal command reported open")
+	if open, _ := s.OpenCommands(ctx, "s1"); len(open) != 0 {
+		t.Fatalf("terminal command reported open: %+v", open)
 	}
 }
 
@@ -537,6 +537,88 @@ func ids(evs []Event) []string {
 		out = append(out, e.CorrelationID)
 	}
 	return out
+}
+
+// OpenCommands returns the NEWEST transition row of every command of the session whose
+// own newest state is non-terminal (spec: event-log / Open commands query).
+
+// TestOpenCommandsTwoOpen: two open commands and one settled command on one session.
+func TestOpenCommandsTwoOpen(t *testing.T) {
+	s := open(t, ":memory:")
+	transition(t, s, "cA", "pA", "s1", "REQUESTED")
+	transition(t, s, "cA", "pA", "s1", "ACKNOWLEDGED")
+	transition(t, s, "cB", "pB", "s1", "REQUESTED")
+	transition(t, s, "cC", "pC", "s1", "REQUESTED")
+	transition(t, s, "cC", "pC", "s1", "SUCCEEDED")
+
+	got, err := s.OpenCommands(ctx, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"cA", "cB"}; !reflect.DeepEqual(ids(got), want) {
+		t.Fatalf("open = %v, want %v", ids(got), want)
+	}
+	if want := []int64{2, 3}; !reflect.DeepEqual(seqs(got), want) {
+		t.Fatalf("seqs = %v, want %v (ascending)", seqs(got), want)
+	}
+}
+
+// TestOpenCommandsZeroAndOtherSession: nothing open on s1 is an empty non-nil slice,
+// whatever is open on another session.
+func TestOpenCommandsZeroAndOtherSession(t *testing.T) {
+	s := open(t, ":memory:")
+	transition(t, s, "cA", "pA", "s1", "REQUESTED")
+	transition(t, s, "cA", "pA", "s1", "CANCELLED")
+	transition(t, s, "cD", "pD", "s2", "REQUESTED")
+
+	got, err := s.OpenCommands(ctx, "s1")
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("s1: got %v %v, want empty non-nil", got, err)
+	}
+	if got, err := s.OpenCommands(ctx, "s2"); err != nil || !reflect.DeepEqual(ids(got), []string{"cD"}) {
+		t.Fatalf("s2: got %v %v, want [cD]", ids(got), err)
+	}
+	if got, err := open(t, ":memory:").OpenCommands(ctx, "s1"); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty log: got %v %v", got, err)
+	}
+}
+
+// TestOpenCommandsLatestRowOnly: a command with several transitions appears once,
+// as its newest row, and ordering follows that row's seq, not creation order.
+func TestOpenCommandsLatestRowOnly(t *testing.T) {
+	s := open(t, ":memory:")
+	transition(t, s, "cA", "pA", "s1", "REQUESTED") // seq 1
+	transition(t, s, "cB", "pB", "s1", "REQUESTED") // seq 2
+	for _, st := range []string{"ACCEPTED", "DISPATCHED", "ACKNOWLEDGED"} {
+		transition(t, s, "cA", "pA", "s1", st) // cA newest = seq 5
+	}
+
+	got, err := s.OpenCommands(ctx, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"cB", "cA"}; !reflect.DeepEqual(ids(got), want) {
+		t.Fatalf("open = %v, want %v (by newest row seq)", ids(got), want)
+	}
+	if want := []int64{2, 5}; !reflect.DeepEqual(seqs(got), want) {
+		t.Fatalf("seqs = %v, want %v", seqs(got), want)
+	}
+	if !strings.Contains(string(got[1].Payload), `"ACKNOWLEDGED"`) {
+		t.Fatalf("cA row is not its newest: %s", got[1].Payload)
+	}
+}
+
+// TestOpenCommandsIgnoresOtherEventTypes (added): a later non-transition event that
+// carries the command's correlation id must not hide the command's newest transition.
+func TestOpenCommandsIgnoresOtherEventTypes(t *testing.T) {
+	s := open(t, ":memory:")
+	transition(t, s, "cA", "pA", "s1", "REQUESTED")
+	put(t, s, "node.note", "s1", "cA", `{}`)
+
+	got, err := s.OpenCommands(ctx, "s1")
+	if err != nil || !reflect.DeepEqual(ids(got), []string{"cA"}) {
+		t.Fatalf("got %v %v, want [cA]", ids(got), err)
+	}
 }
 
 // TestFindNonTerminalCommand is the Approve-time half of the invariant the

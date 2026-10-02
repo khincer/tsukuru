@@ -229,20 +229,6 @@ func (s *Store) LatestState(ctx context.Context, cmdID string) (string, error) {
 	return p.State, json.Unmarshal(e.Payload, &p)
 }
 
-// OpenCommandForSession returns the newest non-terminal command of a session.
-func (s *Store) OpenCommandForSession(ctx context.Context, sessionID string) (string, bool, error) {
-	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT correlation_id FROM events e
-WHERE type='command.transitioned' AND session_id=?
-AND seq=(SELECT max(seq) FROM events WHERE correlation_id=e.correlation_id)
-AND json_extract(payload,'$.state') NOT IN ('SUCCEEDED','REJECTED','CANCELLED','FAILED')
-ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&id)
-	if err == sql.ErrNoRows {
-		return "", false, nil
-	}
-	return id, err == nil, err
-}
-
 // DispatchedCommands returns the newest transition of every command whose own
 // newest state is DISPATCHED. Startup recovery reconciles exactly these: a
 // command that already left DISPATCHED is settled and must gain no row. Ordered
@@ -252,6 +238,21 @@ func (s *Store) DispatchedCommands(ctx context.Context) ([]Event, error) {
 WHERE type='command.transitioned' AND json_extract(payload,'$.state')='DISPATCHED'
 AND seq=(SELECT max(seq) FROM events WHERE type='command.transitioned' AND correlation_id=e.correlation_id)
 ORDER BY seq`)
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows)
+}
+
+// OpenCommands returns the newest transition of every command of sessionID whose own
+// newest state is non-terminal, ordered by that row's seq; never a nil slice. One query,
+// no per-command Latest. Must be called outside a transaction.
+func (s *Store) OpenCommands(ctx context.Context, sessionID string) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+cols+` FROM events e
+WHERE type='command.transitioned' AND session_id=?
+AND seq=(SELECT max(seq) FROM events WHERE type='command.transitioned' AND correlation_id=e.correlation_id)
+AND json_extract(payload,'$.state') NOT IN ('SUCCEEDED','REJECTED','CANCELLED','FAILED')
+ORDER BY seq`, sessionID)
 	if err != nil {
 		return nil, err
 	}

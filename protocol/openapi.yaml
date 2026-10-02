@@ -84,7 +84,7 @@ paths:
   /api/v1/sessions/{session_id}/abort:
     post:
       operationId: abortSession
-      summary: Cancel the session's open command, then abort the provider run
+      summary: Cancel every open command of the session, then abort the provider run
       security: [{bearer: []}]
       parameters:
         - {name: session_id, in: path, required: true, schema: {type: string, minLength: 1}}

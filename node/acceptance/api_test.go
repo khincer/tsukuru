@@ -451,6 +451,34 @@ func TestE2EAbortCancelsOpenCommand(t *testing.T) {
 	}
 }
 
+// Two open approval commands on one session: one abort cancels both before node.abort and
+// both stay listed (retryable), where the old newest-only routing cancelled one.
+func TestE2EAbortCancelsAllOpenCommands(t *testing.T) {
+	r := newRig(t)
+	r.fk.OnReply = func(c fake.Call) ([]provider.Event, error) { return nil, nil }
+	n := serve(t, r, nil)
+	ws := n.mustDial(t, 0)
+	for _, pid := range []string{"p1", "p2"} {
+		r.b.Ask("s1", pid)
+		ws.until(func(f frame) bool { return f.Type == "provider.permission.asked" && f.PermissionID == pid })
+		if rp := n.mustReply(t, pid); rp.State != "ACKNOWLEDGED" {
+			t.Fatalf("setup: reply %s state %q, want ACKNOWLEDGED", pid, rp.State)
+		}
+	}
+	if code, _ := n.do(t, "POST", "/sessions/s1/abort", "{}"); code != 204 {
+		t.Fatalf("abort: %d", code)
+	}
+	fs := ws.until(typed("provider.session.status")) // the abort's idle: the last event of this abort
+	got := labels(fs)
+	want := []string{"command.transitioned:CANCELLED", "command.transitioned:CANCELLED", "node.abort", "provider.session.error", "provider.session.status"}
+	if len(got) < len(want) || !reflect.DeepEqual(got[len(got)-len(want):], want) {
+		t.Fatalf("got %v\nwant it to end with %v", got, want)
+	}
+	if _, apps := n.approvals(t); len(apps) != 2 || apps[0].CommandState != "CANCELLED" || apps[1].CommandState != "CANCELLED" {
+		t.Fatalf("approvals after the abort: %+v, want both CANCELLED", apps)
+	}
+}
+
 func TestE2EPrompt(t *testing.T) {
 	each(t, func(t *testing.T, r *rig) {
 		n := serve(t, r, nil)

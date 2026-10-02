@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -1439,4 +1440,243 @@ func TestAbortIsAtomic(t *testing.T) {
 			t.Fatal("the Abort transaction never woke Changed")
 		}
 	})
+}
+
+// --- multi-open routing (p1-hardening C1) ------------------------------------
+
+var (
+	toAck  = []State{Requested, Accepted, Dispatched, Acknowledged}
+	toExec = []State{Requested, Accepted, Dispatched, Acknowledged, Executing}
+)
+
+// seedCmd leaves a command "cmd-<pid>" of session sid at the end of chain, as crashThrough
+// does for s1 only, and returns its id.
+func seedCmd(t *testing.T, svc *Service, sid, pid string, chain ...State) string {
+	t.Helper()
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: sid, PermissionID: pid}); err != nil {
+		t.Fatal(err)
+	}
+	id := "cmd-" + pid
+	c := &cmd{payload{CommandID: id, Kind: kind, PermissionID: pid, Reply: provider.Once}, sid}
+	for _, to := range chain {
+		if err := svc.step(ctx, nil, c, to, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return id
+}
+
+// ingestDelta ingests ev and returns every row it made visible, requiring a Changed channel
+// taken beforehand to be closed after. It cannot count commits (fire swaps the channel): the
+// whole delta is the witness.
+func ingestDelta(t *testing.T, svc *Service, st *events.Store, ev provider.Event) []string {
+	t.Helper()
+	head, err := st.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	woken := st.Changed()
+	if err := svc.Ingest(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+	if !isClosed(woken) {
+		t.Fatal("Ingest did not wake Changed")
+	}
+	return delta(t, st, head)
+}
+
+func wantRows(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows this call made visible:\n got %v\nwant %v", got, want)
+	}
+}
+
+func wantState(t *testing.T, st *events.Store, id string, want State) {
+	t.Helper()
+	if got, _ := st.LatestState(ctx, id); got != string(want) {
+		t.Fatalf("command %s is %s, want %s", id, got, want)
+	}
+}
+
+func repeat(n int, row string) (out []string) {
+	for range n {
+		out = append(out, row)
+	}
+	return out
+}
+
+// idle moves every ACKNOWLEDGED or EXECUTING command of the session, in one commit, and a
+// command of another session is left alone.
+func TestIngestIdleCompletesAllOpen(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	cA := seedCmd(t, svc, "s1", "pA", toExec...)
+	cB := seedCmd(t, svc, "s1", "pB", toAck...)
+	cC := seedCmd(t, svc, "s2", "pC", toExec...)
+	wantRows(t, ingestDelta(t, svc, st, statusEvent("s1", "idle")),
+		"provider.session.status", "command.transitioned:SUCCEEDED",
+		"command.transitioned:EXECUTING", "command.transitioned:SUCCEEDED")
+	wantState(t, st, cA, Succeeded)
+	wantState(t, st, cB, Succeeded)
+	wantState(t, st, cC, Executing)
+}
+
+// session.error fails every open command with a legal edge, a stranded DISPATCHED one
+// included.
+func TestIngestErrorFailsAllOpen(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	cA := seedCmd(t, svc, "s1", "pA", toAck...)
+	cB := seedCmd(t, svc, "s1", "pB", Requested, Accepted, Dispatched)
+	wantRows(t, ingestDelta(t, svc, st, provider.Event{Type: provider.SessionError, SessionID: "s1",
+		Raw: []byte(`{"error":{"data":{"message":"boom"}}}`)}),
+		"provider.session.error", "command.transitioned:FAILED", "command.transitioned:FAILED")
+	for _, id := range []string{cA, cB} {
+		wantState(t, st, id, Failed)
+		if p := latestPayload(t, st, id); p.ErrorCode == "" || p.ErrorMessage != "boom" {
+			t.Fatalf("command %s error %q/%q, want a code and the provider message", id, p.ErrorCode, p.ErrorMessage)
+		}
+	}
+}
+
+// replied moves only the command that holds its permission id; a foreign one moves nothing.
+func TestIngestRepliedMatchesByPermissionID(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	cA := seedCmd(t, svc, "s1", "pA", toAck...)
+	cB := seedCmd(t, svc, "s1", "pB", toAck...)
+	replied := func(pid string) provider.Event {
+		return provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: pid}
+	}
+	wantRows(t, ingestDelta(t, svc, st, replied("pA")), "provider.permission.replied", "command.transitioned:EXECUTING")
+	wantState(t, st, cA, Executing)
+	wantState(t, st, cB, Acknowledged)
+	wantRows(t, ingestDelta(t, svc, st, replied("pB")), "provider.permission.replied", "command.transitioned:EXECUTING")
+	wantState(t, st, cB, Executing)
+	wantRows(t, ingestDelta(t, svc, st, replied("per_2")), "provider.permission.replied")
+}
+
+// busy moves every ACKNOWLEDGED command to EXECUTING.
+func TestIngestBusyMovesEveryAcknowledged(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	cA := seedCmd(t, svc, "s1", "pA", toAck...)
+	cB := seedCmd(t, svc, "s1", "pB", toAck...)
+	wantRows(t, ingestDelta(t, svc, st, statusEvent("s1", "busy")),
+		"provider.session.status", "command.transitioned:EXECUTING", "command.transitioned:EXECUTING")
+	wantState(t, st, cA, Executing)
+	wantState(t, st, cB, Executing)
+}
+
+// With no open command the provider event is still committed (once, waking Changed) and no
+// command moves; a repeated idle after SUCCEEDED changes none either.
+func TestIngestZeroOpenCommands(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	wantRows(t, ingestDelta(t, svc, st, statusEvent("s1", "idle")), "provider.session.status")
+	id := seedCmd(t, svc, "s1", "pA", toExec...)
+	wantRows(t, ingestDelta(t, svc, st, statusEvent("s1", "idle")), "provider.session.status", "command.transitioned:SUCCEEDED")
+	wantRows(t, ingestDelta(t, svc, st, statusEvent("s1", "idle")), "provider.session.status")
+	wantState(t, st, id, Succeeded)
+}
+
+// The same session event repeated over 0, 1 and 2 open commands: the first moves each
+// command, the repeat only records itself.
+func TestIngestRepeatedSessionEvents(t *testing.T) {
+	for n := range 3 {
+		t.Run(fmt.Sprintf("%d open", n), func(t *testing.T) {
+			svc, st := newService(t, fake.New())
+			for i := range n {
+				seedCmd(t, svc, "s1", fmt.Sprintf("p%d", i), toAck...)
+			}
+			status := "provider.session.status"
+			wantRows(t, ingestDelta(t, svc, st, statusEvent("s1", "busy")),
+				append([]string{status}, repeat(n, "command.transitioned:EXECUTING")...)...)
+			wantRows(t, ingestDelta(t, svc, st, statusEvent("s1", "busy")), status)
+			wantRows(t, ingestDelta(t, svc, st, statusEvent("s1", "idle")),
+				append([]string{status}, repeat(n, "command.transitioned:SUCCEEDED")...)...)
+			wantRows(t, ingestDelta(t, svc, st, statusEvent("s1", "idle")), status)
+		})
+	}
+}
+
+// A fault on the SECOND command's advance, after the first command's transition was
+// appended, rolls back the provider event and the first command too.
+func TestIngestFaultOnSecondCommandRollsBack(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	cA := seedCmd(t, svc, "s1", "pA", toAck...)
+	cB := seedCmd(t, svc, "s1", "pB", toAck...)
+	before := types(t, st)
+	woken := st.Changed()
+	boom := errors.New("fault on the second command")
+	calls := 0
+	svc.injectFault = func() error {
+		if calls++; calls == 2 {
+			return boom
+		}
+		return nil
+	}
+	if err := svc.Ingest(ctx, statusEvent("s1", "idle")); !errors.Is(err, boom) {
+		t.Fatalf("Ingest = %v, want the injected fault", err)
+	}
+	if calls != 2 {
+		t.Fatalf("advance ran %d times, want the fault on the 2nd", calls)
+	}
+	if got := types(t, st); !reflect.DeepEqual(got, before) {
+		t.Fatalf("rows from the failed Ingest are visible:\n got %v\nwant %v", got, before)
+	}
+	wantState(t, st, cA, Acknowledged)
+	wantState(t, st, cB, Acknowledged)
+	if isClosed(woken) {
+		t.Fatal("the rolled-back Ingest woke a Changed waiter")
+	}
+}
+
+// Abort cancels every open command and records node.abort in one commit; the provider is
+// called once, only after that commit.
+func TestAbortCancelsAllOpen(t *testing.T) {
+	var st *events.Store
+	var head int64
+	var atAbort []string
+	aborts := 0
+	svc, st := newService(t, abortProbe{Fake: fake.New(), onAbort: func() { aborts++; atAbort = delta(t, st, head) }})
+	cA := seedCmd(t, svc, "s1", "pA", toExec...)
+	cB := seedCmd(t, svc, "s1", "pB", toAck...)
+	head, _ = st.Head(ctx)
+	woken := st.Changed()
+	if err := svc.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"command.transitioned:CANCELLED", "command.transitioned:CANCELLED", "node.abort"}
+	wantRows(t, atAbort, want...)
+	wantRows(t, delta(t, st, head), want...)
+	if aborts != 1 || !isClosed(woken) {
+		t.Fatalf("provider Abort called %d times (want 1), Changed woken %v", aborts, isClosed(woken))
+	}
+	for _, id := range []string{cA, cB} {
+		wantState(t, st, id, Cancelled)
+		if p := latestPayload(t, st, id); p.Reason != "aborted" {
+			t.Fatalf("command %s reason %q, want aborted", id, p.Reason)
+		}
+	}
+}
+
+// A fault after both CANCELLED writes leaves neither of them, no node.abort, and no
+// provider call.
+func TestAbortFaultTwoCommandsRollsBack(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	cA := seedCmd(t, svc, "s1", "pA", toExec...)
+	cB := seedCmd(t, svc, "s1", "pB", toAck...)
+	before, calls := types(t, st), len(f.Calls)
+	woken := st.Changed()
+	boom := errors.New("fault after both cancellations")
+	svc.injectFault = func() error { return boom }
+	if err := svc.Abort(ctx, "s1"); !errors.Is(err, boom) {
+		t.Fatalf("Abort = %v, want the injected fault", err)
+	}
+	if got := types(t, st); !reflect.DeepEqual(got, before) {
+		t.Fatalf("a faulted Abort left rows behind:\n got %v\nwant %v", got, before)
+	}
+	wantState(t, st, cA, Executing)
+	wantState(t, st, cB, Acknowledged)
+	if len(f.Calls) != calls || isClosed(woken) {
+		t.Fatalf("provider called (%+v) or Changed woken after a failed Abort", f.Calls)
+	}
 }

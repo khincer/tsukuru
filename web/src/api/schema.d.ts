@@ -98,7 +98,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Cancel the session's open command, then abort the provider run */
+        /** Cancel every open command of the session, then abort the provider run */
         post: operations["abortSession"];
         delete?: never;
         options?: never;
