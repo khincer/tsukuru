@@ -66,6 +66,8 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "POST", prefix+"/sessions/{session_id}/abort", h.abort)
 	if h.creds != nil { // the carve-out in auth exists only together with this route
 		route(m, "POST", prefix+"/auth/exchange", h.exchange)
+		route(m, "GET", prefix+"/auth/devices", h.devices)
+		route(m, "DELETE", prefix+"/auth/devices/{id}", h.revoke)
 	}
 	s := newServer(c, m)
 	h.wg = &s.wg
@@ -131,6 +133,50 @@ func (h *handlers) exchange(w http.ResponseWriter, r *http.Request) {
 		Name       string `json:"name"`
 		Credential string `json:"credential"`
 	}{id, name, cred})
+}
+
+// devices lists every credential, revoked ones included, as an explicit view (never the hash).
+func (h *handlers) devices(w http.ResponseWriter, r *http.Request) {
+	rows, err := h.creds.st.ListCredentials(r.Context())
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	type device struct {
+		ID         string  `json:"id"`
+		Name       string  `json:"name"`
+		CreatedAt  string  `json:"created_at"`
+		LastUsedAt *string `json:"last_used_at"`
+		RevokedAt  *string `json:"revoked_at"`
+		Current    bool    `json:"current"`
+	}
+	ts := func(t *time.Time) *string {
+		if t == nil {
+			return nil
+		}
+		s := t.UTC().Format(time.RFC3339)
+		return &s
+	}
+	cur, out := credID(r.Context()), make([]device, 0, len(rows))
+	for _, c := range rows {
+		out = append(out, device{c.ID, c.Name, c.CreatedAt.UTC().Format(time.RFC3339), ts(c.LastUsedAt), ts(c.RevokedAt), cur != "" && c.ID == cur})
+	}
+	writeJSON(w, 200, out)
+}
+
+// revoke signs a device out: 204 (also when already revoked), 404 for an unknown id. A
+// credential may revoke itself.
+func (h *handlers) revoke(w http.ResponseWriter, r *http.Request) {
+	found, err := h.creds.revoke(r.Context(), r.PathValue("id"))
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if !found {
+		writeErr(w, 404, "not_found", "no such device")
+		return
+	}
+	w.WriteHeader(204)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

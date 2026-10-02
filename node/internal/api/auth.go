@@ -31,7 +31,8 @@ type Creds struct {
 	used   bool
 
 	mu     sync.RWMutex
-	byHash map[string]*credEntry // sha256 hex of the credential -> entry; active credentials only
+	byHash map[string]*credEntry            // sha256 hex of the credential -> entry; active credentials only
+	socks  map[string]map[*sockReg]struct{} // credential id -> its open sockets
 }
 
 type credEntry struct {
@@ -102,6 +103,58 @@ func (c *Creds) touch(ctx context.Context, e *credEntry) {
 	if err := c.st.TouchCredential(ctx, e.id, at); err != nil {
 		c.log.Warn("credential touch failed", "credential_id", e.id, "err", err)
 	}
+}
+
+// revoke marks the credential revoked in the DB first (a failed write must not leave a
+// memory-only revoke that comes back on restart), then drops it from the cache. found is
+// false for an unknown id; an already-revoked id is found and unchanged.
+func (c *Creds) revoke(ctx context.Context, id string) (found bool, err error) {
+	if found, err = c.st.RevokeCredential(ctx, id); err != nil || !found {
+		return found, err
+	}
+	c.mu.Lock()
+	for h, e := range c.byHash { // ponytail: linear scan, a Node has a handful of devices
+		if e.id == id {
+			delete(c.byHash, h)
+		}
+	}
+	regs := c.socks[id]
+	delete(c.socks, id)
+	c.mu.Unlock()
+	for r := range regs { // outside the lock: a cancel must never run under mu
+		r.cancel()
+	}
+	return true, nil
+}
+
+type sockReg struct{ cancel func() }
+
+// watch registers an open socket of credential id so revoke can end it. revoked is true
+// when the credential is no longer active: the socket passed auth, then was revoked before
+// it registered, and the caller must close it (this re-check is what closes that race).
+func (c *Creds) watch(id string, cancel func()) (stop func(), revoked bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	active := false
+	for _, e := range c.byHash { // ponytail: linear scan, a Node has a handful of devices
+		active = active || e.id == id
+	}
+	if !active {
+		return func() {}, true
+	}
+	if c.socks == nil {
+		c.socks = map[string]map[*sockReg]struct{}{}
+	}
+	if c.socks[id] == nil {
+		c.socks[id] = map[*sockReg]struct{}{}
+	}
+	r := &sockReg{cancel}
+	c.socks[id][r] = struct{}{}
+	return func() {
+		c.mu.Lock()
+		delete(c.socks[id], r)
+		c.mu.Unlock()
+	}, false
 }
 
 // exchange trades the bootstrap code for a new credential. A wrong or used code gives
