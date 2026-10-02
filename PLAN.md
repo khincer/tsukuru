@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-02 against `origin/main` (`8edd994`).
+Last reviewed: 2026-10-02 against `origin/main` (`cb1f09a`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,7 +9,7 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `8edd994`, PRs #1–#10 merged |
+| `origin/main` | `cb1f09a`, PRs #1–#12 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
 | Web tests (Vitest, 179 tests) | pass |
@@ -73,6 +73,21 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   tell whether a key exists); clients must never derive keys from user data (the log
   cannot redact them); `randomUUID` needs a secure context off loopback.
 
+### Phase 1, slice 7 — `p1-projects` (shipped, PR #12)
+
+- Every event-log row now carries the `project_id` of its session when it is known.
+  The OpenCode adapter keeps a session → project map from `GET /session` (refilled on
+  every attach/resync; one refetch per unknown session per connection) and stamps each
+  provider event. Command rows inherit their command's project; `node.prompt`,
+  `node.abort` and `node.error` look it up in the log. Unknown stays NULL, no backfill.
+- Migration 004 adds `ix_session` on `events(session_id, seq)`.
+- Node-only: no API contract or web change.
+- Deviation: it keeps `/event` rather than switching to `/global/event` (the resync
+  endpoints are per instance, and the `/global/event` project value is unverified).
+  Multi-instance projects wait for the live smoke.
+- Left for later: an optional `p1-projects-ui` slice (a readable project name,
+  header counts); the first prompt of a brand-new session has no project by design.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -93,6 +108,9 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
    listed under Risks.
 6. **CI runners.** `actions/checkout@v4` and `actions/setup-go@v5` run on the
    deprecated Node 20 runtime; bump them. `ubuntu-latest` moves to 26 on 2026-10-19.
+7. **Web test flake.** `SessionScreen.test.tsx` ("the history lands from seq 0…")
+   sometimes fails with `res.sessions is not iterable` in `reduceSessions`; it failed
+   once on PR #12 and passed on rerun.
 
 ## Remaining work
 
@@ -108,7 +126,7 @@ Order is by dependency. Each row becomes one SDD change.
 | 1 | ~~`p1-hardening`~~ | shipped (see Done) | — |
 | 1b | `p1-resync-errors` | a `session.error` missed during an SSE disconnect resyncs as success, and startup recovery has the same blind spot; the only candidate signal is `GET /session/{id}/message` `info.error`, whose shape was never verified live — run the live smoke first | split out of hardening: needs real OpenCode evidence |
 | 2 | ~~`p1-command-ledger`~~ | shipped (see Done) | — |
-| 3 | `p1-projects` | populate `project_id` (today always NULL; the correct source is the per-frame project in OpenCode `/global/event`), project-first organisation in API and UI | needs the ledger's ids; unlocks Phase 2 navigation |
+| 3 | ~~`p1-projects`~~ | shipped (see Done) | — |
 | 4 | `p1-identity-auth` | machine identity, real authentication replacing the static token, session persistence, process tracking | prerequisite for any remote access |
 | 5 | `p1-git` | git status, changed files and diff in the Node; a Changes view in the web client | independent of 2–4, can move earlier if wanted |
 | 6 | `p1-replay-read-models` | replay tooling, state reconstruction from the log, read models | easiest once ids and projects exist |
@@ -176,5 +194,6 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p1-hardening` | proposal #664, spec #665, design #666, tasks #667, verify #675 |
 | `p1-ledger-ids` | `sdd/p1-ledger-ids/archive-report` |
 | `p1-command-trace` | #700 |
-| `p1-idempotency` | `sdd/p1-idempotency/archive-report` |
+| `p1-idempotency` | #715 |
+| `p1-projects` | `sdd/p1-projects/archive-report` (verify #721) |
 | `p0-web-ui` | none yet (proposal #612, spec #613, design #614, tasks #615) |
