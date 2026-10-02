@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { StrictMode } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -18,10 +18,17 @@ import {
   type Gate,
 } from '../test/harness'
 import { lastSocket, stubWebSocket, type MockWebSocket } from '../test/mockws'
-import { getId, getToken, setCredential, setToken, takeTokenFromUrl } from '../token/token'
+import {
+  getId,
+  getToken,
+  isSessionOnly,
+  setCredential,
+  setToken,
+  takeTokenFromUrl,
+} from '../token/token'
 import { parseRoute } from '../route'
 import { App } from './App'
-import { LINK_USED, pair, REJECTED, RESTARTED } from './session'
+import { LINK_USED, NOT_REVOKED, pair, REJECTED, RESTARTED, SESSION_ONLY } from './session'
 import { errorText, pillText } from './ui'
 
 const KEY = 'tsukuru.token'
@@ -35,6 +42,18 @@ const PROMPT = 'Paste the pairing link, the pairing code, or a TSUKURU_TOKEN'
 const CRED = { id: 'd1', name: 'Browser', credential: 'K-SECRET' }
 const exchanged = () => json(201, CRED)
 const withCredential = () => setCredential({ credential: CRED.credential, id: CRED.id })
+
+// A 204 carries no body, so json() cannot build one: the Response constructor rejects a body there.
+const noContent = () => new Response(null, { status: 204 })
+
+// The same gate, opened with a real 204 rather than a body: it takes no arguments, unlike Gate.
+function gate204(): { promise: Promise<Response>; open: () => void } {
+  let open!: (r: Response) => void
+  const promise = new Promise<Response>((r) => {
+    open = r
+  })
+  return { promise, open: () => open(noContent()) }
+}
 
 const sessionsRes = (asOf: number, n = 1) =>
   json(200, {
@@ -185,6 +204,130 @@ it('a stored credential loads the app and makes no exchange call', async () => {
   await screen.findByText(/sessions 1/)
   expect(calls.map((c) => c.url)).not.toContain('/api/v1/auth/exchange')
   expect(calls[0]?.headers.get('Authorization')).toBe('Bearer K-SECRET')
+  expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', 'bearer.K-SECRET'])
+})
+
+// --- signing out -------------------------------------------------------------------------
+
+it('offers Sign out in the bar, beside the pill', async () => {
+  stubQueuedFetch(sessionsRes(0), approvalsRes(0))
+  stubWebSocket()
+  withCredential()
+  render(<App />)
+
+  // one control group at the end of the bar: the transport state and the way out of it together
+  const bar = document.querySelector('.bar') as HTMLElement
+  const button = within(bar).getByRole('button', { name: /sign out/i })
+  expect(within(bar).getByRole('status')).toBeInTheDocument()
+  expect(button.parentElement).toBe(within(bar).getByRole('status').parentElement)
+})
+
+it('Sign out revokes the device, then clears every store and returns to the prompt', async () => {
+  const calls = stubQueuedFetch(sessionsRes(0), approvalsRes(0), noContent())
+  const sockets = stubWebSocket()
+  withCredential()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.click(await screen.findByRole('button', { name: /sign out/i }))
+
+  await screen.findByLabelText(PROMPT)
+  const revoke = calls[calls.length - 1] as { url: string; method: string; headers: Headers }
+  expect(revoke.method).toBe('DELETE')
+  expect(revoke.url).toBe('/api/v1/auth/devices/d1')
+  // the credential is still held while the revoke is sent: it is the credential doing the revoking
+  expect(revoke.headers.get('Authorization')).toBe('Bearer K-SECRET')
+  // memory, localStorage and sessionStorage are all empty, and nothing pretends otherwise
+  expect([getToken(), getId(), isSessionOnly()]).toEqual([null, null, false])
+  expect(localStorage.length + sessionStorage.length).toBe(0)
+  expect(lastSocket(sockets).closeCodes).toEqual([1000])
+})
+
+it('a revoke that fails still signs out here, and says the Node could not revoke', async () => {
+  stubQueuedFetch(sessionsRes(0), approvalsRes(0), envelope(500, 'boom'))
+  withCredential()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.click(await screen.findByRole('button', { name: /sign out/i }))
+
+  await screen.findByText(NOT_REVOKED)
+  expect(screen.getByLabelText(PROMPT)).toBeInTheDocument()
+  expect(getToken()).toBeNull()
+  expect(localStorage.length + sessionStorage.length).toBe(0)
+})
+
+it('Sign out on a pasted token sends nothing at all', async () => {
+  const calls = stubQueuedFetch(sessionsRes(0), approvalsRes(0))
+  setToken(TOKEN)
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.click(await screen.findByRole('button', { name: /sign out/i }))
+
+  await screen.findByLabelText(PROMPT)
+  // a token has no device on the Node to revoke: only the two boot calls were ever made
+  expect(calls).toHaveLength(2)
+  expect(calls.map((c) => c.method)).not.toContain('DELETE')
+  expect(sessionStorage.getItem(KEY)).toBeNull()
+})
+
+it('Sign out is disabled until the revoke lands, so it cannot be sent twice', async () => {
+  const revoke = gate204()
+  stubQueuedFetch(sessionsRes(0), approvalsRes(0), revoke)
+  stubWebSocket()
+  withCredential()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.click(await screen.findByRole('button', { name: /sign out/i }))
+
+  await waitFor(() => expect(screen.getByRole('button', { name: /sign out/i })).toBeDisabled())
+  await openGate(() => revoke.open())
+  await screen.findByLabelText(PROMPT)
+})
+
+it('a clean Sign out explains nothing: no revoked-session notice, no alert', async () => {
+  stubQueuedFetch(sessionsRes(0), approvalsRes(0), noContent())
+  stubWebSocket()
+  withCredential()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.click(await screen.findByRole('button', { name: /sign out/i }))
+
+  // Nobody revoked anything: the operator asked for this, so there is nothing to explain. RESTARTED
+  // is the sentence for a session that DIED, and it must not stand in for the button they pressed.
+  await screen.findByLabelText(PROMPT)
+  expect(screen.queryByText(RESTARTED)).toBeNull()
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+// --- storage the browser refuses ---------------------------------------------------------
+
+it('a blocked localStorage runs the session from memory and says it will not survive a reload', async () => {
+  const calls = stubQueuedFetch(exchanged(), sessionsRes(0), approvalsRes(0))
+  const sockets = stubWebSocket()
+  const blocked = (): never => {
+    throw new Error('storage blocked')
+  }
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(blocked)
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(blocked)
+  vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(blocked)
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.type(await screen.findByLabelText(PROMPT), 'C')
+  await u.click(screen.getByRole('button', { name: /connect/i }))
+
+  // The exchange's 201 could not be stored, so the memory copy is the only one there is: the shell
+  // still loads, and the requests carry the credential from it. Nothing threw out of any of it.
+  await screen.findByText(SESSION_ONLY)
+  expect(screen.getByText(SESSION_ONLY)).toHaveAttribute('role', 'status')
+  expect(isSessionOnly()).toBe(true)
+  expect(getToken()).toBe('K-SECRET')
+  expect(calls[1]?.headers.get('Authorization')).toBe('Bearer K-SECRET')
+  expect(screen.getByText(/sessions 1/)).toBeInTheDocument()
   expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', 'bearer.K-SECRET'])
 })
 

@@ -5,10 +5,10 @@ import { coalesce } from '../state/coalesce'
 import { initialState, isReset, needsApprovals, reducer, type State } from '../state/reducer'
 import { useRoute, type Route } from '../route'
 import { useEventStream } from '../stream/useEventStream'
-import { getToken, subscribe } from '../token/token'
+import { getToken, isSessionOnly, subscribe } from '../token/token'
 import { groupProjects, ProjectScreen, ProjectsScreen } from './ProjectScreens'
 import { SessionScreen } from './SessionScreen'
-import { connect, RESTARTED } from './session'
+import { connect, RESTARTED, SESSION_ONLY, signOut } from './session'
 import { TokenPrompt } from './TokenPrompt'
 import { errorText, NotFound, pillText } from './ui'
 
@@ -22,9 +22,10 @@ export function App({ pairing }: { pairing?: Promise<string | null> | null }) {
   const [notice, setNotice] = useState<string | null>(null)
   const [settling, setSettling] = useState(pairing != null)
   const hadToken = useRef(false)
-  // What a deliberate sign-out wants said. WA5 writes it; `||` not `??` because signOut hands over an
-  // empty string for "revoked cleanly, nothing to add", and an empty notice must not stand in for the
-  // wording a session that died on its own gets.
+  // What a deliberate sign-out wants said, written before the store clears. null = nobody pressed the
+  // button, so whatever emptied the store (a 401, a 1008) gets RESTARTED. A string = the button, and
+  // '' is a real answer meaning "revoked cleanly, nothing to add": folding it onto RESTARTED with ||
+  // would blame the operator for a session that died on its own, so the empty case must survive.
   const signedOut = useRef<string | null>(null)
 
   // The pairing promise is made outside React (main.tsx, before createRoot), so StrictMode's second
@@ -45,12 +46,22 @@ export function App({ pairing }: { pairing?: Promise<string | null> | null }) {
   useEffect(() => {
     if (token === null) {
       // client.ts cleared the store on a 401, so the store swap alone tore the shell down.
-      if (hadToken.current) setNotice(signedOut.current || RESTARTED)
+      if (hadToken.current) {
+        setNotice(signedOut.current !== null ? signedOut.current : RESTARTED)
+      }
       return
     }
     hadToken.current = true
     setNotice(null)
   }, [token])
+
+  // signOut hands over its message before it clears, so the ref is written while this shell still
+  // exists: the swap that empties the store is also what unmounts the button that asked for it.
+  const signOutNow = async (): Promise<void> => {
+    await signOut((msg) => {
+      signedOut.current = msg
+    })
+  }
 
   // A stored session outranks the pairing state: a stale link must never tear down a working shell,
   // so Pairing only ever stands in for the prompt.
@@ -66,14 +77,19 @@ export function App({ pairing }: { pairing?: Promise<string | null> | null }) {
       />
     )
   }
-  return <Shell token={token} />
+  return <Shell token={token} onSignOut={signOutNow} />
 }
 
-function Shell({ token }: { token: string }) {
+function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<void> }) {
   const [state, dispatch] = useReducer(reducer, initialState)
   const [epoch, setEpoch] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [retryable, setRetryable] = useState(false)
+  // Never lifted back to false: a revoke that lands clears the store, which unmounts this shell.
+  const [signingOut, setSigningOut] = useState(false)
+  // Storage the browser refused leaves the credential in memory alone, so the session works but a
+  // reload loses it. That is a fact about the browser, not an error, so it is a status, not an alert.
+  const sessionOnly = useSyncExternalStore(subscribe, isSessionOnly)
   // Whether a sessions snapshot has landed. A route cannot answer "does this id exist" without it,
   // and it cannot tell "no sessions" from "not yet", so the two states need to be distinguishable.
   const [loaded, setLoaded] = useState(false)
@@ -164,11 +180,28 @@ function Shell({ token }: { token: string }) {
     <div className="shell">
       <header className="bar">
         <h1 className="wordmark">Tsukuru</h1>
-        <span className="pill" role="status">
-          {pillText(status)}
-        </span>
+        <div className="bar-end">
+          <span className="pill" role="status">
+            {pillText(status)}
+          </span>
+          <button
+            className="quiet"
+            disabled={signingOut}
+            onClick={() => {
+              setSigningOut(true)
+              void onSignOut()
+            }}
+          >
+            Sign out
+          </button>
+        </div>
       </header>
       <main className="content">
+        {sessionOnly ? (
+          <p className="notice" role="status">
+            {SESSION_ONLY}
+          </p>
+        ) : null}
         {error ? (
           <p className="notice" role="alert">
             {error}
