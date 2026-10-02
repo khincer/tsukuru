@@ -2,6 +2,9 @@
 package config
 
 import (
+	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,13 +40,42 @@ func Provider() string { return env("TSUKURU_PROVIDER", "opencode") }
 func Token() string { return os.Getenv("TSUKURU_TOKEN") }
 
 // AllowedOrigins returns the TSUKURU_ALLOWED_ORIGINS comma list, trimmed, empties dropped.
-func AllowedOrigins() (out []string) {
+// Origins are matched as exact strings against what a browser sends, so an entry that
+// no browser could send (uppercase, a path, a wildcard, an empty or default port) is an
+// error naming it, never a silently dead allowlist row.
+func AllowedOrigins() (out []string, err error) {
 	for _, o := range strings.Split(os.Getenv("TSUKURU_ALLOWED_ORIGINS"), ",") {
-		if o = strings.TrimSpace(o); o != "" {
-			out = append(out, o)
+		if o = strings.TrimSpace(o); o == "" {
+			continue
 		}
+		if err := checkOrigin(o); err != nil {
+			return nil, fmt.Errorf("TSUKURU_ALLOWED_ORIGINS entry %q: %w", o, err)
+		}
+		out = append(out, o)
 	}
-	return out
+	return out, nil
+}
+
+// checkOrigin accepts only lowercase http(s)://host[:port] with a non-default port.
+func checkOrigin(o string) error {
+	u, err := url.Parse(o)
+	switch {
+	case err != nil:
+		return err
+	case u.Scheme != "http" && u.Scheme != "https":
+		return errors.New("scheme must be http or https")
+	case o != strings.ToLower(o):
+		return errors.New("must be lowercase")
+	case o != u.Scheme+"://"+u.Host: // path, query, fragment, userinfo, trailing slash
+		return errors.New("must be exactly scheme://host[:port]")
+	case u.Hostname() == "" || strings.Contains(o, "*"):
+		return errors.New("needs a concrete host, no wildcard")
+	case strings.HasSuffix(u.Host, ":"):
+		return errors.New("empty port")
+	case u.Port() == "80" && u.Scheme == "http", u.Port() == "443" && u.Scheme == "https":
+		return errors.New("default port: browsers omit it, so the entry could never match")
+	}
+	return nil
 }
 
 // WebDir returns TSUKURU_WEB_DIR, verbatim and untrimmed; empty means unset and the

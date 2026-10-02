@@ -161,6 +161,10 @@ func run(ctx context.Context, stderr io.Writer) int {
 	if err != nil {
 		return refuse(err)
 	}
+	origins, err := config.AllowedOrigins()
+	if err != nil {
+		return refuse(err)
+	}
 	dbPath, err := config.DBPath()
 	if err != nil {
 		return refuse(err)
@@ -183,6 +187,14 @@ func run(ctx context.Context, stderr io.Writer) int {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return fail("db dir", err)
 	}
+	// Create the file at 0600 before SQLite does (it would use 0644), so the log is private
+	// from the first byte; SQLite gives -wal/-journal the DB file's mode. An existing file
+	// is the user's: it is opened, never chmodded.
+	f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fail("db file", err)
+	}
+	f.Close()
 	st, err := events.Open(dbPath)
 	if err != nil {
 		return fail("open store", err)
@@ -218,7 +230,7 @@ func run(ctx context.Context, stderr io.Writer) int {
 	// 4. Serve. The Port is the one actually bound: Host and Origin are checked against it.
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
-	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: config.AllowedOrigins(), Web: webFS(web), Log: log}, svc, st, p)
+	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, Web: webFS(web), Log: log}, svc, st, p)
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
