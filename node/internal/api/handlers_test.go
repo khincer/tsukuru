@@ -201,7 +201,14 @@ func TestStatusCodes(t *testing.T) {
 		{path: "/events?correlation_id=cmd-x", status: 200, resp: "EventsResponse"},
 		{path: "/events?correlation_id=", status: 400, code: "bad_request"},
 		{path: "/events?correlation_id=cmd-x&from_seq=abc", status: 400, code: "bad_request"},
-		{path: "/events?correlation_id=cmd-x&limit=0", status: 400, code: "bad_request"}, // (added) limit rules unchanged
+		{path: "/events?correlation_id=cmd-x&limit=0", status: 400, code: "bad_request"},                                // (added) limit rules unchanged
+		{path: "/commands/cmd-0000000000000000", status: 404, code: "unknown_command"},                                  // well formed, no rows
+		{path: "/commands/x", status: 404, code: "unknown_command"},                                                     // malformed
+		{path: "/commands/op-0123456789abcdef", status: 404, code: "unknown_command"},                                   // an operation id
+		{path: "/commands/cmd-0000000000000000", setup: closed, status: 500, code: "internal"},                          // the store is asked
+		{path: "/commands/x", setup: closed, status: 404, code: "unknown_command"},                                      // the store is not
+		{path: "/commands/cmd-0000000000000000", hdr: []string{"Authorization", ""}, status: 401, code: "unauthorized"}, // the chain, on the new path
+		{path: "/commands/cmd-0000000000000000", hdr: []string{"Origin", "http://evil.com"}, status: 403, code: "origin_forbidden"},
 		{path: "/sessions", status: 200, resp: "SessionsResponse"},
 		{path: "/sessions", setup: sessionsFail, status: 502, code: "provider_error"},
 		{path: "/ws?from_seq=abc", status: 400, code: "bad_request"},
@@ -276,7 +283,7 @@ func TestRouting(t *testing.T) {
 	g := newRig(t)
 	for path, allow := range map[string]string{
 		"/approvals": "GET", "/approvals/x/reply": "POST", "/sessions": "GET",
-		"/events": "GET", "/sessions/x/prompt": "POST", "/sessions/x/abort": "POST",
+		"/events": "GET", "/sessions/x/prompt": "POST", "/sessions/x/abort": "POST", "/commands/x": "GET",
 	} {
 		rec := g.call("PUT", path, "")
 		g.wantErr(rec, 405, "method_not_allowed")
@@ -631,6 +638,237 @@ func TestEventsByCorrelation(t *testing.T) {
 			}
 		}
 	})
+}
+
+type traceBody struct {
+	Command  commands.View  `json:"command"`
+	Events   []events.Event `json:"events"`
+	CausedBy []events.Event `json:"caused_by"`
+}
+
+// trace reads a command's trace: the 200 body must validate as a CommandTrace and never carry the token.
+func (g *rig) trace(id string) (b traceBody, raw string) {
+	g.t.Helper()
+	rec := g.call("GET", "/commands/"+id, "")
+	g.want(rec, 200, "CommandTrace")
+	decode(g.t, rec, &b)
+	if strings.Contains(rec.Body.String(), tok) {
+		g.t.Fatalf("the body carries the token: %q", rec.Body)
+	}
+	return b, rec.Body.String()
+}
+
+// viewKeys is the set of keys of the raw "command" object, to tell an absent key from a zero one.
+func viewKeys(t *testing.T, raw string) map[string]json.RawMessage {
+	t.Helper()
+	var x struct{ Command map[string]json.RawMessage }
+	if err := json.Unmarshal([]byte(raw), &x); err != nil {
+		t.Fatal(err)
+	}
+	return x.Command
+}
+
+// traceWant is what the log itself says about a command: its own rows, and the distinct rows they
+// cite that are not their own, both by seq.
+func (g *rig) traceWant(id string) (own, causes []int64) {
+	g.t.Helper()
+	log, isOwn := g.log(), map[int64]bool{}
+	for _, e := range log {
+		if e.Type == "command.transitioned" && e.CorrelationID == id {
+			own, isOwn[e.Seq] = append(own, e.Seq), true
+		}
+	}
+	for _, e := range log {
+		if c := e.CausationID; isOwn[e.Seq] && c != 0 && !isOwn[c] && !slices.Contains(causes, c) {
+			causes = append(causes, c)
+		}
+	}
+	slices.Sort(causes)
+	return own, causes
+}
+
+func TestCommandTrace(t *testing.T) {
+	t.Run("traced end to end", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		id := g.reply("per_1", "once").CommandID
+		g.ingest(replied("per_1", "s1"), sessStatus("s1", "idle")) // EXECUTING, then SUCCEEDED
+		own, causes := g.traceWant(id)
+		b, raw := g.trace(id)
+		if len(own) != 6 || len(causes) != 3 || causes[0] != 1 || !slices.Equal(seqs(b.Events), own) || !slices.Equal(seqs(b.CausedBy), causes) {
+			t.Fatalf("events %v caused_by %v, want the log's own rows %v and causes %v (asked row first)", seqs(b.Events), seqs(b.CausedBy), own, causes)
+		}
+		if c := b.Command; c.CommandID != id || c.Kind != "reply_permission" || c.SessionID != "s1" || c.PermissionID != "per_1" || c.Reply != provider.Once || c.State != commands.Succeeded || c.CompletedAt == "" {
+			t.Fatalf("command %+v", c)
+		}
+		if k := viewKeys(t, raw); k["error"] != nil {
+			t.Fatalf("a SUCCEEDED command has no error: %s", raw)
+		}
+	})
+	t.Run("shared cause once", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		id := g.reply("per_1", "once").CommandID
+		g.ingest(sessStatus("s1", "idle")) // from ACKNOWLEDGED: EXECUTING and SUCCEEDED both cite this one row
+		idle := g.log()[len(g.log())-3].Seq
+		b, _ := g.trace(id)
+		n := 0
+		for _, e := range b.Events {
+			if e.CausationID == idle {
+				n++
+			}
+		}
+		if got := seqs(b.CausedBy); n != 2 || !slices.Equal(got, []int64{1, idle}) {
+			t.Fatalf("%d own rows cite seq %d; caused_by %v, want [1 %d] (once each)", n, idle, got, idle)
+		}
+	})
+	t.Run("abort cause", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		id := g.reply("per_1", "once").CommandID
+		g.want(g.call("POST", "/sessions/s1/abort", `{}`), 204, "")
+		b, raw := g.trace(id)
+		last := b.Events[len(b.Events)-1]
+		var ab *events.Event
+		for i, e := range b.CausedBy {
+			if e.Type == "node.abort" {
+				ab = &b.CausedBy[i]
+			}
+		}
+		if ab == nil || ab.Seq != last.CausationID || b.Command.State != commands.Cancelled || b.Command.Reason != "aborted" || b.Command.CompletedAt == "" || viewKeys(t, raw)["error"] != nil {
+			t.Fatalf("caused_by %+v, want the node.abort row the CANCELLED row cites; command %+v", b.CausedBy, b.Command)
+		}
+	})
+	t.Run("open command has no completed_at or error", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		id := g.reply("per_1", "once").CommandID
+		b, raw := g.trace(id)
+		k := viewKeys(t, raw)
+		if b.Command.State != commands.Acknowledged || k["completed_at"] != nil || k["error"] != nil || k["updated_at"] == nil {
+			t.Fatalf("an open command shows neither completed_at nor error: %s", raw)
+		}
+	})
+	t.Run("FAILED has error", func(t *testing.T) {
+		g := newRig(t)
+		g.f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom") }
+		g.ingest(asked("per_1", "s1"))
+		id := g.reply("per_1", "once").CommandID
+		b, raw := g.trace(id)
+		if e := b.Command.Error; b.Command.State != commands.Failed || e == nil || e.Code != "provider_error" || e.Message != "boom" || b.Command.CompletedAt != b.Events[len(b.Events)-1].TS {
+			t.Fatalf("a FAILED command shows its error and completed_at: %s", raw)
+		}
+	})
+	t.Run("REJECTED has no error", func(t *testing.T) {
+		g := newRig(t)
+		g.ingest(asked("per_1", "s1"))
+		g.reply("per_1", "once")
+		id := g.reply("per_1", "once").CommandID // the loser
+		b, raw := g.trace(id)
+		if c := b.Command; c.State != commands.Rejected || c.Reason != "already_resolved" || c.CompletedAt == "" || viewKeys(t, raw)["error"] != nil {
+			t.Fatalf("a REJECTED command has a reason and completed_at but no error: %s", raw)
+		}
+	})
+	t.Run("an unreadable row is a 500 without detail", func(t *testing.T) {
+		g := newRig(t)
+		if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "command.transitioned", SessionID: "s1", CorrelationID: "cmd-0b", Payload: []byte(`[1]`)}); err != nil {
+			t.Fatal(err)
+		}
+		g.wantErr(g.call("GET", "/commands/cmd-0b", ""), 500, "internal")
+	})
+	t.Run("pre-ledger command has an empty caused_by, not null", func(t *testing.T) {
+		g := newRig(t)
+		for _, st := range []string{"REQUESTED", "ACCEPTED"} { // rows without causation, as before the ledger
+			p := `{"command_id":"cmd-0a","kind":"reply_permission","state":"` + st + `","permission_id":"per_1"}`
+			if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "command.transitioned", SessionID: "s1", CorrelationID: "cmd-0a", Payload: []byte(p)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b, raw := g.trace("cmd-0a")
+		if len(b.Events) != 2 || !strings.Contains(raw, `"caused_by":[]`) || b.Command.State != commands.Accepted {
+			t.Fatalf("want 2 events and \"caused_by\":[], got %s", raw)
+		}
+	})
+}
+
+func TestCommandTrace404(t *testing.T) {
+	const unknown = "cmd-0000000000000000"
+	// none of these matches ^cmd-[0-9a-f]+$ (the %0A one only through a loose $)
+	malformed := []string{"x", "cmd-zz", "CMD-1", "cmd-", "cmd-0A", "cmd-0a%0A", "cmd-0a%2Fb", "xcmd-0a", "op-0123456789abcdef"}
+	t.Run("byte identical", func(t *testing.T) {
+		g := newRig(t)
+		g.want(g.call("POST", "/sessions/s1/prompt", `{"text":"ok"}`), 202, "")
+		op := g.log()[0].CorrelationID // a real operation id: its node.prompt row exists
+		first := g.call("GET", "/commands/"+unknown, "")
+		g.wantErr(first, 404, "unknown_command")
+		for _, id := range append([]string{op}, malformed...) {
+			rec := g.call("GET", "/commands/"+id, "")
+			g.wantErr(rec, 404, "unknown_command")
+			if rec.Body.String() != first.Body.String() {
+				t.Errorf("%s: body %q differs from the unknown id's %q", id, rec.Body, first.Body)
+			}
+		}
+	})
+	t.Run("a malformed id never reaches the store", func(t *testing.T) {
+		g := newRig(t)
+		g.st.Close() // a store read now answers 500
+		for _, id := range malformed {
+			g.wantErr(g.call("GET", "/commands/"+id, ""), 404, "unknown_command")
+		}
+		g.wantErr(g.call("GET", "/commands/"+unknown, ""), 500, "internal") // well-formed: the store is asked
+	})
+	t.Run("multi-segment and dot-segment paths are the router's", func(t *testing.T) {
+		g := newRig(t)
+		for _, p := range []string{"/commands/..", "/commands/a/b", "/commands/"} {
+			g.wantErr(g.call("GET", p, ""), 404, "not_found")
+		}
+	})
+}
+
+// the trace schemas reject what the node must never produce
+func TestCommandTraceSchema(t *testing.T) {
+	const ev = `{"seq":1,"ts":"t","type":"command.transitioned","session_id":"s1","correlation_id":"cmd-a","payload":{"command_id":"cmd-a","kind":"reply_permission","state":"REQUESTED","permission_id":"p"}}`
+	const abort = `{"seq":2,"ts":"t","type":"node.abort","payload":{"session_id":"s1"}}`
+	view := func(extra string) string {
+		return `{"command_id":"cmd-a","kind":"reply_permission","session_id":"s1","permission_id":"p","created_at":"t","updated_at":"t"` + extra + `}`
+	}
+	doc := func(cmd, evs, by string) string {
+		return `{"command":` + cmd + `,"events":[` + evs + `],"caused_by":[` + by + `]}`
+	}
+	open, failed := `,"state":"ACKNOWLEDGED"`, `,"state":"FAILED"`
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"open command", doc(view(open), ev, abort), true},
+		{"succeeded", doc(view(`,"state":"SUCCEEDED","completed_at":"t","reply":"once"`), ev, ""), true},
+		{"failed with its error", doc(view(failed+`,"completed_at":"t","error":{"code":"provider_error","message":"m"}`), ev, ""), true},
+		{"failed without error", doc(view(failed+`,"completed_at":"t"`), ev, ""), false},
+		{"empty error message", doc(view(failed+`,"error":{"code":"c","message":""}`), ev, ""), false},
+		{"bad reply", doc(view(open+`,"reply":"always"`), ev, ""), false},
+		{"unknown state", doc(view(`,"state":"DONE"`), ev, ""), false},
+		{"another kind", doc(strings.Replace(view(open), "reply_permission", "other", 1), ev, ""), false},
+		{"unknown key", doc(view(open+`,"x":1`), ev, ""), false},
+		{"empty completed_at", doc(view(open+`,"completed_at":""`), ev, ""), false},
+		{"no events", doc(view(open), "", ""), false},
+		{"events hold a foreign type", doc(view(open), abort, ""), false},
+		{"caused_by is not an event", doc(view(open), ev, `{"seq":3}`), false},
+		{"no caused_by", `{"command":` + view(open) + `,"events":[` + ev + `]}`, false},
+		{"unknown key on the trace", `{"command":` + view(open) + `,"events":[` + ev + `],"caused_by":[],"x":1}`, false},
+	} {
+		if err := schematest.Valid(t, "CommandTrace", []byte(tc.body)); (err == nil) != tc.ok {
+			t.Errorf("%s: valid=%v, want %v (%v)", tc.name, err == nil, tc.ok, err)
+		}
+	}
+	for _, k := range []string{"command_id", "kind", "session_id", "permission_id", "state", "created_at", "updated_at"} {
+		var m map[string]any
+		json.Unmarshal([]byte(view(open)), &m)
+		delete(m, k)
+		b, _ := json.Marshal(m)
+		if schematest.Valid(t, "CommandTrace", []byte(doc(string(b), ev, ""))) == nil {
+			t.Errorf("a command without %s is valid", k)
+		}
+	}
 }
 
 type sessionsBody struct {
@@ -1038,13 +1276,13 @@ func TestPathsDefined(t *testing.T) {
 	want := map[string]string{
 		"/api/v1/approvals": "get", "/api/v1/approvals/{permission_id}/reply": "post", "/api/v1/sessions": "get",
 		"/api/v1/events": "get", "/api/v1/sessions/{session_id}/prompt": "post", "/api/v1/sessions/{session_id}/abort": "post",
-		"/api/v1/ws": "get",
+		"/api/v1/ws": "get", "/api/v1/commands/{command_id}": "get",
 	}
 	for p, m := range want {
 		item, _ := paths[p].(map[string]any)
 		op, _ := item[m].(map[string]any)
 		resp, _ := op["responses"].(map[string]any)
-		if len(item) != 1 || op == nil || op["security"] == nil || resp["401"] == nil || resp["403"] == nil || resp["200"] == nil && resp["202"] == nil && resp["204"] == nil && resp["101"] == nil || p == "/api/v1/ws" && resp["503"] == nil {
+		if len(item) != 1 || op == nil || op["security"] == nil || resp["401"] == nil || resp["403"] == nil || resp["200"] == nil && resp["202"] == nil && resp["204"] == nil && resp["101"] == nil || p == "/api/v1/ws" && resp["503"] == nil || strings.HasPrefix(p, "/api/v1/commands/") && resp["404"] == nil {
 			t.Errorf("%s: want exactly %s with security, 401, 403 and a success response; got %v", p, m, item)
 		}
 	}

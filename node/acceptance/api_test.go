@@ -28,6 +28,7 @@ import (
 	"github.com/coder/websocket"
 
 	"tsukuru/node/internal/api"
+	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
@@ -81,9 +82,15 @@ var httpc = &http.Client{Timeout: 10 * time.Second}
 // req sends a request with the token and, for a body, Content-Type JSON; kv pairs override
 // (key "Host" sets r.Host, an empty value removes the header). Safe off the test goroutine.
 func (n *node) req(method, path, body string, kv ...string) (int, []byte, error) {
+	code, _, b, err := n.reqH(method, path, body, kv...)
+	return code, b, err
+}
+
+// reqH is req that also returns the response headers.
+func (n *node) reqH(method, path, body string, kv ...string) (int, http.Header, []byte, error) {
 	r, err := http.NewRequest(method, "http://"+n.addr+"/api/v1"+path, strings.NewReader(body))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	r.Header.Set("Authorization", "Bearer "+e2eTok)
 	if body != "" {
@@ -101,11 +108,11 @@ func (n *node) req(method, path, body string, kv ...string) (int, []byte, error)
 	}
 	resp, err := httpc.Do(r)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, b, err
+	return resp.StatusCode, resp.Header, b, err
 }
 
 func (n *node) do(t *testing.T, method, path, body string, kv ...string) (int, []byte) {
@@ -553,6 +560,174 @@ func TestE2ESessions(t *testing.T) {
 	})
 }
 
+// traceBody is a GET /commands/{id} body.
+type traceBody struct {
+	Command  commands.View  `json:"command"`
+	Events   []events.Event `json:"events"`
+	CausedBy []events.Event `json:"caused_by"`
+}
+
+// trace reads a command's trace over HTTP. The body must validate as a CommandTrace, every
+// element of events and caused_by as an Event, and the view must show completed_at exactly
+// when the state is terminal and error exactly when it is FAILED.
+func (n *node) trace(t *testing.T, id string) (b traceBody) {
+	t.Helper()
+	code, raw := n.do(t, "GET", "/commands/"+id, "")
+	if code != 200 {
+		t.Fatalf("GET /commands/%s: %d %s", id, code, raw)
+	}
+	decode(t, "CommandTrace", raw, &b)
+	var parts struct {
+		Command  map[string]json.RawMessage `json:"command"`
+		Events   []json.RawMessage          `json:"events"`
+		CausedBy []json.RawMessage          `json:"caused_by"`
+	}
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		t.Fatal(err)
+	}
+	for _, el := range append(parts.Events, parts.CausedBy...) {
+		if err := schematest.Valid(t, "Event", el); err != nil {
+			t.Fatalf("not a valid Event: %v\n%s", err, el)
+		}
+	}
+	terminal := slices.Contains([]commands.State{commands.Succeeded, commands.Failed, commands.Rejected, commands.Cancelled}, b.Command.State)
+	if _, done := parts.Command["completed_at"]; done != terminal {
+		t.Fatalf("state %s but completed_at present=%v: %s", b.Command.State, done, raw)
+	}
+	if _, bad := parts.Command["error"]; bad != (b.Command.State == commands.Failed) {
+		t.Fatalf("state %s but error present=%v: %s", b.Command.State, bad, raw)
+	}
+	return b
+}
+
+func seqsOf(evs []events.Event) (out []int64) {
+	for _, e := range evs {
+		out = append(out, e.Seq)
+	}
+	return out
+}
+
+// ownAndCauses is what the WS stream says about a command: the seqs of its rows, and the distinct
+// seqs of the other rows they cite, ascending.
+func ownAndCauses(fs []frame, id string) (own, causes []int64) {
+	isOwn := map[int64]bool{}
+	for _, f := range fs {
+		if f.Type == "command.transitioned" && f.CorrelationID == id {
+			own, isOwn[f.Seq] = append(own, f.Seq), true
+		}
+	}
+	for _, f := range fs {
+		if c := f.CausationID; isOwn[f.Seq] && c != 0 && !isOwn[c] && !slices.Contains(causes, c) {
+			causes = append(causes, c)
+		}
+	}
+	slices.Sort(causes)
+	return own, causes
+}
+
+// A SUCCEEDED and a FAILED command are traced over the real HTTP stack and checked against the
+// WS frames of the same log; an operation id is never a command.
+func TestE2ECommandTrace(t *testing.T) {
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		ws := n.mustDial(t, 0)
+		var seen []frame
+		read := func(stop func(frame) bool) { seen = append(seen, ws.until(stop)...) }
+		asked := func(pid string) func(frame) bool {
+			return func(f frame) bool { return f.Type == "provider.permission.asked" && f.PermissionID == pid }
+		}
+		r.b.Ask("s1", "p1")
+		read(asked("p1"))
+		ok := n.mustReply(t, "p1").CommandID
+		read(func(f frame) bool { return inState(f, ok, "SUCCEEDED") })
+		r.b.FailReplies(500)
+		r.b.Ask("s1", "p2")
+		read(asked("p2"))
+		bad := n.mustReply(t, "p2").CommandID
+		read(func(f frame) bool { return inState(f, bad, "FAILED") })
+
+		for _, tc := range []struct {
+			id    string
+			state commands.State
+			cites []string // types of rows the command's own rows cite
+		}{
+			{ok, commands.Succeeded, []string{"provider.permission.asked", "provider.permission.replied", "provider.session.status"}},
+			{bad, commands.Failed, []string{"provider.permission.asked"}},
+		} {
+			b := n.trace(t, tc.id)
+			own, causes := ownAndCauses(seen, tc.id)
+			if c := b.Command; c.CommandID != tc.id || c.State != tc.state || c.Kind != "reply_permission" || c.SessionID != "s1" || c.CompletedAt == "" {
+				t.Fatalf("command %+v, want %s", c, tc.state)
+			}
+			if tc.state == commands.Failed && (b.Command.Error == nil || b.Command.Error.Code != "provider_error" || b.Command.Error.Message == "") {
+				t.Fatalf("a FAILED command shows its error: %+v", b.Command)
+			}
+			if len(own) == 0 || !slices.Equal(seqsOf(b.Events), own) || !slices.Equal(seqsOf(b.CausedBy), causes) {
+				t.Fatalf("events %v caused_by %v, want the WS stream's own rows %v and causes %v", seqsOf(b.Events), seqsOf(b.CausedBy), own, causes)
+			}
+			var got []string
+			for _, c := range b.CausedBy {
+				if c.Type == "command.transitioned" && c.CorrelationID == tc.id {
+					t.Fatalf("caused_by holds the command's own row %+v", c)
+				}
+				got = append(got, c.Type)
+			}
+			slices.Sort(got)
+			if want := slices.Sorted(slices.Values(tc.cites)); !slices.Equal(got, want) {
+				t.Fatalf("caused_by types %v, want %v", got, want)
+			}
+		}
+
+		// an operation id is not a command: the same bytes as an id that never existed
+		in, _ := json.Marshal(map[string]string{"text": "hi"})
+		if code, b := n.do(t, "POST", "/sessions/s1/prompt", string(in)); code != 202 {
+			t.Fatalf("prompt: %d %s", code, b)
+		}
+		var op string
+		read(func(f frame) bool {
+			if f.Type == "node.prompt" {
+				op = f.CorrelationID
+			}
+			return op != ""
+		})
+		if !strings.HasPrefix(op, "op-") {
+			t.Fatalf("node.prompt correlation_id %q, want an op- id", op)
+		}
+		unknownCode, unknown := n.do(t, "GET", "/commands/cmd-0000000000000000", "")
+		code, b := n.do(t, "GET", "/commands/"+op, "")
+		var e struct{ Error struct{ Code string } }
+		decode(t, "Error", b, &e)
+		if code != 404 || unknownCode != 404 || e.Error.Code != "unknown_command" || !bytes.Equal(b, unknown) {
+			t.Fatalf("GET /commands/%s: %d %s, want the unknown id's 404 %d %s", op, code, b, unknownCode, unknown)
+		}
+		// ...yet the events of that operation are one filter away
+		code, b = n.do(t, "GET", "/events?correlation_id="+op, "")
+		var page struct{ Events []events.Event }
+		if code != 200 {
+			t.Fatalf("GET /events?correlation_id=%s: %d %s", op, code, b)
+		}
+		decode(t, "EventsResponse", b, &page)
+		if len(page.Events) != 1 || page.Events[0].Type != "node.prompt" || page.Events[0].CorrelationID != op {
+			t.Fatalf("events of %s: %+v, want its node.prompt row", op, page.Events)
+		}
+	})
+}
+
+// An open command (the fake's reply releases nothing) has no completed_at and no error; trace()
+// checks both on the raw JSON.
+func TestE2ECommandTraceOpen(t *testing.T) {
+	r := newRig(t)
+	r.fk.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, nil }
+	n := serve(t, r, nil)
+	ws := n.mustDial(t, 0)
+	r.b.Ask("s1", "p1")
+	ws.until(typed("provider.permission.asked"))
+	id := n.mustReply(t, "p1").CommandID
+	if b := n.trace(t, id); b.Command.State != commands.Acknowledged || b.Command.UpdatedAt == "" || len(b.Events) != 4 {
+		t.Fatalf("open command %+v with %d events, want ACKNOWLEDGED after 4 rows", b.Command, len(b.Events))
+	}
+}
+
 // rawUpgrade sends a WS upgrade GET by hand (Host, optional Origin, the token in the
 // subprotocol) and returns the status line's code.
 func (n *node) rawUpgrade(t *testing.T, host, origin string) int {
@@ -581,12 +756,25 @@ func TestE2ESecurity(t *testing.T) {
 		n := serve(t, r, nil)
 		p := strconv.Itoa(n.port)
 		evil := "evil.com:" + p
+		// a real command id, so that a 404 can never stand in for a rejection on its route
+		r.b.Ask("s1", "p1")
+		r.until("the ask ingested", func() bool { return r.count("provider.permission.asked") == 1 })
+		cmd := "/commands/" + n.mustReply(t, "p1").CommandID
 		for _, tc := range []struct {
 			name, path string
 			kv         []string
 			want       int
 			code       string
 		}{
+			{"command: no token", cmd, []string{"Authorization", ""}, 401, "unauthorized"},
+			{"command: token only in the query", cmd + "?token=" + e2eTok, []string{"Authorization", ""}, 401, "unauthorized"},
+			{"command: bad origin", cmd, []string{"Origin", "http://evil.com"}, 403, "origin_forbidden"},
+			{"command: rebinding Host", cmd, []string{"Host", evil}, 403, "host_forbidden"},
+			{"command: rebinding Host and Origin", cmd, []string{"Host", evil, "Origin", "http://evil.com:" + p}, 403, "host_forbidden"},
+			{"command: the token and no Origin", cmd, nil, 200, ""},
+			{"command: own Origin with the token", cmd, []string{"Origin", "http://127.0.0.1:" + p}, 200, ""},
+			{"command: unknown id with the token", "/commands/cmd-0000000000000000", nil, 404, "unknown_command"},
+			{"command: malformed id with the token", "/commands/x", nil, 404, "unknown_command"},
 			{"no token", "/approvals", []string{"Authorization", ""}, 401, "unauthorized"},
 			{"token only in the query", "/approvals?token=" + e2eTok, []string{"Authorization", ""}, 401, "unauthorized"},
 			{"bad origin", "/approvals", []string{"Origin", "http://evil.com"}, 403, "origin_forbidden"},
@@ -600,9 +788,23 @@ func TestE2ESecurity(t *testing.T) {
 				if strings.HasSuffix(tc.path, "/abort") {
 					method, body = "POST", "{}"
 				}
-				code, b := n.do(t, method, tc.path, body, tc.kv...)
+				code, h, b, err := n.reqH(method, tc.path, body, tc.kv...)
+				if err != nil {
+					t.Fatal(err)
+				}
 				if code != tc.want {
 					t.Fatalf("status %d, want %d (%s)", code, tc.want, b)
+				}
+				for k := range h { // no CORS: no other origin may ever be told it can read this
+					if strings.HasPrefix(strings.ToLower(k), "access-control-") {
+						t.Fatalf("%d carries %s", code, k)
+					}
+				}
+				if strings.Contains(string(b), e2eTok) {
+					t.Fatalf("body carries the token: %s", b)
+				}
+				if tc.want == 200 && strings.HasPrefix(tc.path, "/commands/") {
+					decode(t, "CommandTrace", b, &traceBody{})
 				}
 				if tc.want >= 400 {
 					var e struct{ Error struct{ Code string } }

@@ -75,6 +75,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/commands/{command_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * One command with its own transition rows and the events they cite
+         * @description command is derived from the rows at read time. events are the command's own transition rows and caused_by the other rows they cite, each once, both ascending by seq and unpaginated. A malformed id, an op- id and an unknown command answer the same 404 unknown_command; a multi-segment path is not_found.
+         */
+        get: operations["getCommand"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{session_id}/prompt": {
         parameters: {
             query?: never;
@@ -133,7 +153,7 @@ export interface components {
         Error: {
             error: {
                 /** @enum {string} */
-                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "provider_error" | "too_many_connections" | "internal";
+                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "provider_error" | "too_many_connections" | "internal";
                 message: string;
             };
         };
@@ -173,6 +193,29 @@ export interface components {
         EventsResponse: {
             events: components["schemas"]["Event"][];
             as_of_seq: number;
+        };
+        CommandView: {
+            command_id: string;
+            /** @constant */
+            kind: "reply_permission";
+            session_id: string;
+            permission_id: string;
+            reply?: components["schemas"]["Reply"];
+            state: components["schemas"]["CommandState"];
+            reason?: string;
+            created_at: string;
+            updated_at: string;
+            /** @description Absent while the command is not terminal */
+            completed_at?: string;
+            error?: {
+                code: string;
+                message: string;
+            };
+        };
+        CommandTrace: {
+            command: components["schemas"]["CommandView"];
+            events: components["schemas"]["EventCommandTransitioned"][];
+            caused_by: components["schemas"]["Event"][];
         };
         PromptRequest: {
             text: string;
@@ -443,6 +486,32 @@ export interface operations {
             400: components["responses"]["Error"];
             401: components["responses"]["Error"];
             403: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    getCommand: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                command_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The trace */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommandTrace"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
             500: components["responses"]["Error"];
         };
     };

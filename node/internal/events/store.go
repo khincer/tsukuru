@@ -188,6 +188,37 @@ func (s *Store) ByCorrelation(ctx context.Context, corr string, afterSeq int64, 
 	return scanRows(rows)
 }
 
+// qTrace selects a command's transition rows and the rows they cite in one statement. A NULL
+// causation_id inside the UNION matches no row.
+const qTrace = `WITH c AS (SELECT seq, causation_id FROM events WHERE correlation_id=?1 AND type='command.transitioned')
+SELECT ` + cols + ` FROM events WHERE seq IN (SELECT seq FROM c UNION SELECT causation_id FROM c) ORDER BY seq`
+
+// CommandTrace returns the command.transitioned rows of cmdID (rows) and the other rows they
+// cite as causation_id (causes), both ascending and never nil. It is a single statement, so
+// both lists come from one snapshot, and it must be called outside a transaction. The result is
+// split with the predicate of the CTE: a row of this command's chain is a row, whatever else
+// (another command's transition, a provider or node event) is a cause. An op- id or an unknown id
+// yields nothing.
+func (s *Store) CommandTrace(ctx context.Context, cmdID string) (rows, causes []Event, err error) {
+	r, err := s.db.QueryContext(ctx, qTrace, cmdID)
+	if err != nil {
+		return nil, nil, err
+	}
+	all, err := scanRows(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, causes = []Event{}, []Event{}
+	for _, e := range all {
+		if e.Type == "command.transitioned" && e.CorrelationID == cmdID {
+			rows = append(rows, e)
+		} else {
+			causes = append(causes, e)
+		}
+	}
+	return rows, causes, nil
+}
+
 // scanRows decodes the cols projection and closes rows; never a nil slice.
 func scanRows(rows *sql.Rows) ([]Event, error) {
 	defer rows.Close()

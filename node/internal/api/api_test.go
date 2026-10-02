@@ -281,6 +281,21 @@ func TestLogNeverHasToken(t *testing.T) {
 	} {
 		do(c, r)
 	}
+	// the command route: the real handlers over a store holding one command, logging to the same buffer
+	g := newRig(t)
+	g.ingest(asked("per_1", "s1"))
+	cmd := "/api/v1/commands/" + g.reply("per_1", "once").CommandID
+	srv := New(c, g.svc, g.st, g.p)
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{{cmd, 200}, {"/api/v1/commands/cmd-0000000000000000", 404}} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, newReq("GET", base+tc.path, "Authorization", "Bearer "+tok))
+		if rec.Code != tc.status || strings.Contains(rec.Body.String(), tok) {
+			t.Fatalf("GET %s: %d %q, want %d and no token in the body", tc.path, rec.Code, rec.Body, tc.status)
+		}
+	}
 	out := buf.String()
 	for _, secret := range []string{tok, "bearer.", "wrongtokenvalue", secretQ, "cookiesecret", "Authorization", "Sec-WebSocket-Protocol", "evil.com", "?"} {
 		if strings.Contains(out, secret) {
@@ -288,10 +303,11 @@ func TestLogNeverHasToken(t *testing.T) {
 		}
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 5 {
-		t.Fatalf("%d log lines for 5 requests:\n%s", len(lines), out)
+	if len(lines) != 7 {
+		t.Fatalf("%d log lines for 7 requests:\n%s", len(lines), out)
 	}
-	for i, want := range []string{"method=GET path=/api/v1/ping status=200", "method=GET path=/api/v1/ping status=200", "method=GET path=/api/v1/ping status=401", "method=GET path=/api/v1/ping status=403", "method=POST path=/api/v1/nope status=404"} {
+	for i, want := range []string{"method=GET path=/api/v1/ping status=200", "method=GET path=/api/v1/ping status=200", "method=GET path=/api/v1/ping status=401", "method=GET path=/api/v1/ping status=403", "method=POST path=/api/v1/nope status=404",
+		"method=GET path=" + cmd + " status=200", "method=GET path=/api/v1/commands/cmd-0000000000000000 status=404"} {
 		if !strings.Contains(lines[i], want) || !strings.Contains(lines[i], "dur=") {
 			t.Fatalf("line %d %q lacks %q and dur=", i, lines[i], want)
 		}

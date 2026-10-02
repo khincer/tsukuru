@@ -8,7 +8,9 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 var ctx = context.Background()
@@ -246,6 +248,205 @@ func TestByCorrelationPlan(t *testing.T) {
 	}
 	if !indexed {
 		t.Fatalf("plan does not use ix_corr: %q", got)
+	}
+}
+
+// putC appends one row citing cause (0 = NULL) and returns its seq.
+func putC(t testing.TB, s *Store, typ, corr string, cause int64) int64 {
+	t.Helper()
+	seq, err := s.Append(ctx, nil, Event{TS: "t", Type: typ, CorrelationID: corr, CausationID: cause, Payload: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return seq
+}
+
+// TestCommandTrace: a command's own transition rows plus the rows they cite that are not
+// its own, both ascending and non-nil.
+func TestCommandTrace(t *testing.T) {
+	s := open(t, ":memory:")
+	const tr = "command.transitioned"
+	putC(t, s, "provider.permission.asked", "", 0) // 1
+	putC(t, s, "x", "", 0)                         // 2
+	putC(t, s, tr, "cmd-a", 1)                     // 3 REQUESTED cites the asked row
+	putC(t, s, tr, "cmd-a", 3)                     // 4 own chain link
+	putC(t, s, tr, "cmd-a", 4)                     // 5 stranded DISPATCHED, cited by recovery below
+	putC(t, s, "provider.session.status", "", 0)   // 6 idle, cited twice
+	putC(t, s, tr, "cmd-b", 1)                     // 7 another command citing the same asked row
+	putC(t, s, tr, "cmd-a", 5)                     // 8 recovery cites its own DISPATCHED
+	putC(t, s, tr, "cmd-a", 6)                     // 9
+	putC(t, s, tr, "cmd-a", 6)                     // 10
+	putC(t, s, tr, "cmd-c", 7)                     // 11 its cause is another command's transition
+	putC(t, s, tr, "cmd-old", 0)                   // 12 pre-ledger
+	putC(t, s, tr, "cmd-old", 0)                   // 13 pre-ledger
+	putC(t, s, "node.prompt", "op-1", 0)           // 14
+	putC(t, s, "node.note", "cmd-d", 0)            // 15 same correlation id, not a transition
+	putC(t, s, tr, "cmd-d", 15)                    // 16
+	for _, c := range []struct {
+		name          string
+		id            string
+		rows, because []int64
+	}{
+		{"own rows ascending, shared cause once, own links excluded", "cmd-a", []int64{3, 4, 5, 8, 9, 10}, []int64{1, 6}},
+		{"another command and its causes excluded", "cmd-b", []int64{7}, []int64{1}},
+		{"a cause that is another command's transition", "cmd-c", []int64{11}, []int64{7}},
+		{"pre-ledger rows have no causes", "cmd-old", []int64{12, 13}, []int64{}},
+		{"a cause with this id that is not a transition", "cmd-d", []int64{16}, []int64{15}},
+		{"an op id is never a command", "op-1", []int64{}, []int64{}},
+		{"unknown id", "cmd-zz", []int64{}, []int64{}},
+		{"empty id never matches NULL", "", []int64{}, []int64{}},
+	} {
+		rows, causes, err := s.CommandTrace(ctx, c.id)
+		if err != nil || rows == nil || causes == nil {
+			t.Fatalf("%s: rows=%v causes=%v err=%v", c.name, rows, causes, err)
+		}
+		if !reflect.DeepEqual(seqs(rows), c.rows) || !reflect.DeepEqual(seqs(causes), c.because) {
+			t.Fatalf("%s: rows %v causes %v, want %v %v", c.name, seqs(rows), seqs(causes), c.rows, c.because)
+		}
+		for _, e := range rows {
+			if e.Type != tr || e.CorrelationID != c.id {
+				t.Fatalf("%s: row %d is %s/%s, not an own row", c.name, e.Seq, e.Type, e.CorrelationID)
+			}
+		}
+	}
+}
+
+// TestCommandTracePlan: the statement finds the command's rows through ix_corr and the cited
+// rows through the primary key; no scan at all (an aliased scan of the log reads "SCAN x";
+// only a materialised CTE, "SCAN c", is tolerated, as is a temp b-tree for ORDER BY). Real plan:
+// SEARCH events USING INTEGER PRIMARY KEY (rowid=?) / LIST SUBQUERY 3 / MERGE (UNION) /
+// SEARCH events USING INDEX ix_corr (correlation_id=?) twice / USE TEMP B-TREE FOR ORDER BY.
+func TestCommandTracePlan(t *testing.T) {
+	got := plan(t, open(t, ":memory:"), qTrace, "cmd-a")
+	t.Logf("plan: %q", got)
+	var corr, pk bool
+	for _, d := range got {
+		corr = corr || strings.Contains(d, "USING INDEX ix_corr")
+		pk = pk || strings.Contains(d, "SEARCH events USING INTEGER PRIMARY KEY")
+		if strings.HasPrefix(d, "SCAN") && d != "SCAN c" {
+			t.Errorf("scan of the log: %q", d)
+		}
+	}
+	if !corr || !pk {
+		t.Fatalf("plan lacks ix_corr (%v) or the primary key lookup (%v): %q", corr, pk, got)
+	}
+}
+
+// TestCommandTraceSnapshot: rows and causes come from one statement, so they agree even
+// while rows are appended. A writer appends an external row and then a command row citing it;
+// every result must hold, for every own row, its non-own cause, and no cause nobody cites.
+func TestCommandTraceSnapshot(t *testing.T) {
+	s := open(t, ":memory:")
+	check := func(rows, causes []Event) {
+		t.Helper()
+		in := map[int64]bool{}
+		for _, c := range causes {
+			in[c.Seq] = true
+		}
+		cited := map[int64]bool{}
+		for _, r := range rows {
+			if r.CausationID != 0 {
+				cited[r.CausationID] = true
+				own := false
+				for _, o := range rows {
+					own = own || o.Seq == r.CausationID
+				}
+				if !own && !in[r.CausationID] {
+					t.Fatalf("row %d cites %d, missing from causes %v", r.Seq, r.CausationID, seqs(causes))
+				}
+			}
+		}
+		for _, c := range causes {
+			if !cited[c.Seq] {
+				t.Fatalf("cause %d is cited by no returned row %v", c.Seq, seqs(rows))
+			}
+		}
+	}
+	// Between two calls: each is consistent and the later one has grown.
+	putC(t, s, "x", "", 0)
+	putC(t, s, "command.transitioned", "cmd-s", 1)
+	r1, c1, err := s.CommandTrace(ctx, "cmd-s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(r1, c1)
+	putC(t, s, "command.transitioned", "cmd-s", putC(t, s, "x", "", 0))
+	r2, c2, err := s.CommandTrace(ctx, "cmd-s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(r2, c2)
+	if len(r2) != len(r1)+1 || len(c2) != len(c1)+1 {
+		t.Fatalf("second call did not grow by one row and one cause: %d/%d -> %d/%d", len(r1), len(c1), len(r2), len(c2))
+	}
+	// Forced contention: the test holds the one connection while a reader and then a writer
+	// queue for it, then lets go. The pool hands the connection to either waiter. When the
+	// reader wins, the writer is the only waiter, so it commits an external row plus the command
+	// row citing it before any SECOND statement of the reader could run, and such a read would
+	// return a cause no returned row cites. One statement cannot; the pool's pick is random,
+	// so 16 rounds make a miss of the two-statement read negligible.
+	for round := 0; round < 16; round++ {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := s.db.Stats().WaitCount
+		queued := func(n int64) {
+			t.Helper()
+			for dl := time.Now().Add(5 * time.Second); s.db.Stats().WaitCount < base+n; time.Sleep(time.Millisecond) {
+				if time.Now().After(dl) {
+					t.Fatal("a goroutine never queued for the connection")
+				}
+			}
+		}
+		var wg sync.WaitGroup
+		var rows, causes []Event
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			var err error
+			if rows, causes, err = s.CommandTrace(ctx, "cmd-s"); err != nil {
+				t.Error(err)
+			}
+		}()
+		queued(1)
+		go func() {
+			defer wg.Done()
+			tx, err := s.Begin(ctx)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			ext, _ := s.Append(ctx, tx, Event{TS: "t", Type: "x", Payload: []byte(`{}`)})
+			s.Append(ctx, tx, Event{TS: "t", Type: "command.transitioned", CorrelationID: "cmd-s", CausationID: ext, Payload: []byte(`{}`)})
+			if err := s.Commit(tx); err != nil {
+				t.Error(err)
+			}
+		}()
+		queued(2)
+		conn.Close()
+		wg.Wait()
+		check(rows, causes)
+	}
+	// Racing: a writer appends while the reader loops.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			putC(t, s, "command.transitioned", "cmd-s", putC(t, s, "x", "", 0))
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		rows, causes, err := s.CommandTrace(ctx, "cmd-s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(rows, causes)
 	}
 }
 
