@@ -608,8 +608,8 @@ func TestAbort(t *testing.T) {
 			t.Fatalf("command state %s, want CANCELLED", st)
 		}
 		evs := g.log()
-		n := len(evs) // abort s2: node.abort; abort s1: CANCELLED, then node.abort
-		if evs[n-3].Type != "node.abort" || evs[n-3].SessionID != "s2" || evs[n-2].Type != "command.transitioned" || evs[n-1].Type != "node.abort" || evs[n-1].SessionID != "s1" {
+		n := len(evs) // abort s2: node.abort; abort s1: node.abort, then CANCELLED citing it
+		if evs[n-3].Type != "node.abort" || evs[n-3].SessionID != "s2" || evs[n-2].Type != "node.abort" || evs[n-2].SessionID != "s1" || evs[n-1].Type != "command.transitioned" || evs[n-1].CausationID != evs[n-2].Seq {
 			t.Fatalf("log tail %+v", evs[n-3:])
 		}
 		calls := g.f.Calls
