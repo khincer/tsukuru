@@ -1,5 +1,6 @@
 import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { StrictMode } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError } from '../api/client'
 import { json } from '../test/fetch'
@@ -17,12 +18,23 @@ import {
   type Gate,
 } from '../test/harness'
 import { lastSocket, stubWebSocket, type MockWebSocket } from '../test/mockws'
-import { setToken, takeTokenFromUrl } from '../token/token'
+import { getId, getToken, setCredential, setToken, takeTokenFromUrl } from '../token/token'
 import { parseRoute } from '../route'
 import { App } from './App'
+import { LINK_USED, pair, REJECTED, RESTARTED } from './session'
 import { errorText, pillText } from './ui'
 
 const KEY = 'tsukuru.token'
+const CRED_KEY = 'tsukuru.credential'
+
+// The prompt label is a contract with whoever is holding the printed link: the exact words tell them
+// all three of a link, a code and a break-glass token are welcome here.
+const PROMPT = 'Paste the pairing link, the pairing code, or a TSUKURU_TOKEN'
+
+// What a 201 exchange hands back, and the session it leaves stored.
+const CRED = { id: 'd1', name: 'Browser', credential: 'K-SECRET' }
+const exchanged = () => json(201, CRED)
+const withCredential = () => setCredential({ credential: CRED.credential, id: CRED.id })
 
 const sessionsRes = (asOf: number, n = 1) =>
   json(200, {
@@ -115,58 +127,170 @@ it('takes a #token= fragment, calls with a Bearer and leaves the URL clean', asy
   expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', `bearer.${TOKEN}`])
 })
 
-it('renders only the paste form with no token, and calls nothing', () => {
+// --- pairing on load ---------------------------------------------------------------------
+
+it('pairs once under StrictMode and shows Pairing until the exchange settles', async () => {
+  const exchange = gate()
+  const calls = stubQueuedFetch(exchange, sessionsRes(0), approvalsRes(0))
+  const sockets = stubWebSocket()
+  render(
+    <StrictMode>
+      <App pairing={pair('C')} />
+    </StrictMode>,
+  )
+
+  // effects ran twice and still one request: the promise was made outside React, and Pairing is up
+  expect(screen.getByText(/^Pairing/)).toBeInTheDocument()
+  expect(calls).toHaveLength(1)
+  expect(calls[0]?.url).toBe('/api/v1/auth/exchange')
+
+  await openGate(() => exchange.open(CRED, 201))
+
+  await screen.findByRole('status')
+  expect(screen.queryByText(/^Pairing/)).toBeNull()
+  expect([getToken(), getId()]).toEqual(['K-SECRET', 'd1'])
+  expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', 'bearer.K-SECRET'])
+})
+
+it('a used pairing code shows LINK_USED and stores nothing', async () => {
+  const calls = stubQueuedFetch(envelope(401, 'unauthorized'))
+  render(<App pairing={pair('C')} />)
+
+  await screen.findByText(LINK_USED)
+  expect(screen.getByLabelText(PROMPT)).toBeInTheDocument()
+  expect(localStorage.length + sessionStorage.length).toBe(0)
+  expect(calls).toHaveLength(1)
+})
+
+it('a failed pairing link keeps the session already stored (AM4)', async () => {
+  // the exchange is already in flight before the first render, so it takes the first response
+  stubQueuedFetch(envelope(401, 'unauthorized'), sessionsRes(0), approvalsRes(0))
+  stubWebSocket()
+  withCredential()
+  render(<App pairing={pair('C')} />)
+
+  // a stale link must never sign a working browser out, so the shell loads and the notice is dropped
+  await screen.findByRole('status')
+  expect(screen.queryByText(LINK_USED)).toBeNull()
+  expect(screen.queryByLabelText(PROMPT)).toBeNull()
+  expect(getToken()).toBe('K-SECRET')
+})
+
+it('a stored credential loads the app and makes no exchange call', async () => {
+  const calls = stubQueuedFetch(sessionsRes(3), approvalsRes(3))
+  const sockets = stubWebSocket()
+  withCredential()
+  render(<App />)
+
+  await screen.findByText(/sessions 1/)
+  expect(calls.map((c) => c.url)).not.toContain('/api/v1/auth/exchange')
+  expect(calls[0]?.headers.get('Authorization')).toBe('Bearer K-SECRET')
+  expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', 'bearer.K-SECRET'])
+})
+
+// --- the prompt --------------------------------------------------------------------------
+
+it('renders only the paste form with nothing stored, and calls nothing', () => {
   const calls = stubQueuedFetch()
   const sockets = stubWebSocket()
   render(<App />)
 
-  expect(screen.getByLabelText(/session token/i)).toBeInTheDocument()
+  expect(screen.getByLabelText(PROMPT)).toBeInTheDocument()
   expect(screen.queryByRole('status')).toBeNull()
   expect(screen.queryByRole('main')).toBeNull()
   expect(calls).toHaveLength(0)
   expect(sockets).toHaveLength(0)
 })
 
-it('trims a pasted token, verifies it once, stores it and loads', async () => {
-  const calls = stubQueuedFetch(
-    sessionsRes(0), // the verifying call
-    sessionsRes(0), // the boot load that follows the store
-    approvalsRes(0),
-  )
+it('a pasted pair link is exchanged as its code and lands in the credential slot', async () => {
+  const calls = stubQueuedFetch(exchanged(), sessionsRes(0), approvalsRes(0))
   const sockets = stubWebSocket()
   const u = userEvent.setup()
   render(<App />)
 
-  await u.type(screen.getByLabelText(/session token/i), `  ${TOKEN}  `)
+  await u.type(screen.getByLabelText(PROMPT), 'http://127.0.0.1:8080/#code=C&x=1')
+  await u.click(screen.getByRole('button', { name: /connect/i }))
+
+  await screen.findByRole('status')
+  expect(JSON.parse(calls[0]?.body ?? '')).toEqual({ code: 'C' })
+  expect(calls[0]?.headers.get('Authorization')).toBeNull()
+  // the credential slot only: the code itself is stored nowhere, and only {credential, id} is kept
+  expect(JSON.parse(localStorage.getItem(CRED_KEY) ?? '')).toEqual({
+    credential: 'K-SECRET',
+    id: 'd1',
+  })
+  expect(sessionStorage.getItem(KEY)).toBeNull()
+  expect(sockets[0]?.protocols).toEqual(['tsukuru.v1', 'bearer.K-SECRET'])
+})
+
+it('a pasted bare code is trimmed, exchanged once and loads the app', async () => {
+  const calls = stubQueuedFetch(exchanged(), sessionsRes(0), approvalsRes(0))
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.type(screen.getByLabelText(PROMPT), '  C  ')
+  await u.click(screen.getByRole('button', { name: /connect/i }))
+
+  await screen.findByRole('status')
+  expect(JSON.parse(calls[0]?.body ?? '')).toEqual({ code: 'C' })
+  expect(getId()).toBe('d1')
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/v1/auth/exchange',
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+  ])
+})
+
+it('a pasted TSUKURU_TOKEN is verified after the exchange 401 and stays per-tab', async () => {
+  const calls = stubQueuedFetch(
+    envelope(401, 'unauthorized'),
+    sessionsRes(0), // the token verify, the one call a rejected code buys
+    sessionsRes(0), // the boot load that follows the store
+    approvalsRes(0),
+  )
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.type(screen.getByLabelText(PROMPT), TOKEN)
   await u.click(screen.getByRole('button', { name: /connect/i }))
 
   await screen.findByRole('status')
   expect(sessionStorage.getItem(KEY)).toBe(TOKEN)
-  // one verifying /sessions, one boot load, one approvals snapshot - and never a second verify
-  expect(calls.map((c) => c.url)).toEqual([
-    '/api/v1/sessions',
-    '/api/v1/sessions',
-    '/api/v1/approvals?state=pending',
-  ])
-  expect(calls[0]?.headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
+  expect(localStorage.length).toBe(0) // a pasted token is never localStorage
+  expect(calls[0]?.headers.get('Authorization')).toBeNull()
   expect(calls[1]?.headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
-  expect(sockets[0]?.url).toContain('from_seq=0')
 })
 
-it('rejects a wrong token, stores nothing and keeps the form', async () => {
-  const calls = stubQueuedFetch(envelope(401, 'unauthorized'))
+it('a wrong value is REJECTED, echoed nowhere and keeps the form', async () => {
+  const calls = stubQueuedFetch(envelope(401, 'unauthorized'), envelope(401, 'unauthorized'))
   const sockets = stubWebSocket()
   const u = userEvent.setup()
   render(<App />)
 
-  await u.type(screen.getByLabelText(/session token/i), 'wrong')
+  await u.type(screen.getByLabelText(PROMPT), 'wrong-value')
   await u.click(screen.getByRole('button', { name: /connect/i }))
 
-  await screen.findByText(/token rejected/i)
-  expect(sessionStorage.getItem(KEY)).toBeNull()
-  expect(screen.getByLabelText(/session token/i)).toBeInTheDocument()
+  await screen.findByText(REJECTED)
+  expect(screen.getByLabelText(PROMPT)).toBeInTheDocument()
+  expect(document.body.textContent).not.toContain('wrong-value')
+  expect(localStorage.length + sessionStorage.length).toBe(0)
   expect(sockets).toHaveLength(0)
+  expect(calls).toHaveLength(2)
+})
+
+it('an exchange outage says the Node is unreachable and never verifies a token', async () => {
+  const calls = stubQueuedFetch(new TypeError('Failed to fetch'))
+  stubWebSocket()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.type(screen.getByLabelText(PROMPT), TOKEN)
+  await u.click(screen.getByRole('button', { name: /connect/i }))
+
+  await screen.findByText(/cannot reach the Node/i)
   expect(calls).toHaveLength(1)
+  expect(calls[0]?.url).toBe('/api/v1/auth/exchange')
+  expect(screen.getByLabelText(PROMPT)).toBeInTheDocument()
 })
 
 it('shows an inline error and calls nothing for an empty submit', async () => {
@@ -174,37 +298,37 @@ it('shows an inline error and calls nothing for an empty submit', async () => {
   const u = userEvent.setup()
   render(<App />)
 
-  await u.type(screen.getByLabelText(/session token/i), '   ')
+  await u.type(screen.getByLabelText(PROMPT), '   ')
   await u.click(screen.getByRole('button', { name: /connect/i }))
 
-  await screen.findByText(/cannot be empty/i)
+  await screen.findByText(/nothing to paste/i)
   expect(calls).toHaveLength(0)
 })
 
-it('clears the token on a 401, closes the stream and explains the restart', async () => {
+it('clears the credential on a 401, closes the stream and explains the restart', async () => {
   stubQueuedFetch(envelope(401, 'unauthorized'), envelope(401, 'unauthorized'))
   const sockets = stubWebSocket()
-  setToken(TOKEN)
+  withCredential()
   render(<App />)
 
-  await screen.findByLabelText(/session token/i)
-  expect(sessionStorage.getItem(KEY)).toBeNull()
+  await screen.findByLabelText(PROMPT)
+  expect(localStorage.length + sessionStorage.length).toBe(0)
   expect(lastSocket(sockets).closeCodes).toEqual([1000])
-  expect(screen.getByText(/restarted/i)).toBeInTheDocument()
+  expect(screen.getByText(RESTARTED)).toBeInTheDocument()
 })
 
 it('resets the state and re-hydrates from seq 0 after a successful paste', async () => {
   const calls = stubQueuedFetch(
-    sessionsRes(0), // boot on the stale token
+    sessionsRes(0), // boot on the stale credential
     approvalsRes(0),
     envelope(401, 'unauthorized'), // the refetch that rejects it
-    sessionsRes(0), // verify the pasted token
+    exchanged(), // the pasted code
     sessionsRes(0), // re-hydrate after the store
     approvalsRes(0),
   )
   const sockets = stubWebSocket()
   const u = userEvent.setup()
-  setToken('stale-token')
+  setCredential({ credential: 'stale', id: 'd0' })
   render(<App />)
 
   await screen.findByRole('status')
@@ -212,9 +336,9 @@ it('resets the state and re-hydrates from seq 0 after a successful paste', async
   expect(screen.getByText(/log 7/)).toBeInTheDocument()
 
   await fold(lastSocket(sockets), asked(8))
-  await screen.findByLabelText(/session token/i)
+  await screen.findByLabelText(PROMPT)
 
-  await u.type(screen.getByLabelText(/session token/i), TOKEN)
+  await u.type(screen.getByLabelText(PROMPT), 'C')
   await u.click(screen.getByRole('button', { name: /connect/i }))
   await screen.findByRole('status')
 
@@ -226,19 +350,20 @@ it('resets the state and re-hydrates from seq 0 after a successful paste', async
     '/api/v1/sessions',
     '/api/v1/approvals?state=pending',
     '/api/v1/approvals?state=pending',
-    '/api/v1/sessions',
+    '/api/v1/auth/exchange',
     '/api/v1/sessions',
     '/api/v1/approvals?state=pending',
   ])
 })
 
-it('shows a 403 access-denied message and keeps the token', async () => {
+it('shows a 403 access-denied message and keeps the credential', async () => {
   stubQueuedFetch(envelope(403, 'origin not allowed'), envelope(403, 'origin not allowed'))
-  setToken(TOKEN)
+  withCredential()
   render(<App />)
 
   await screen.findByText(/access denied/i)
-  expect(sessionStorage.getItem(KEY)).toBe(TOKEN)
+  expect(getToken()).toBe('K-SECRET')
+  expect(localStorage.getItem(CRED_KEY)).not.toBeNull()
 })
 
 it('shows a generic 502 message for an HTML error body and injects nothing', async () => {
@@ -344,7 +469,7 @@ it('never puts the token anywhere but the Authorization header and the subprotoc
   await fold(lastSocket(sockets), asked(1))
   await screen.findByText(/boom/)
   await fold(lastSocket(sockets), asked(2))
-  await screen.findByLabelText(/session token/i)
+  await screen.findByLabelText(PROMPT)
 
   // non-vacuous: the run really did reach REST, the socket and both error paths
   expect(calls).toHaveLength(4)

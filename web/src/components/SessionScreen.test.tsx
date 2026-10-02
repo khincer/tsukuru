@@ -7,6 +7,7 @@ import { json } from '../test/fetch'
 import { approvalsFor, boot, fold, gate, one, openGate, snap, statusEvent, TOKEN } from '../test/harness'
 import { lastSocket } from '../test/mockws'
 import { App } from './App'
+import { RESTARTED } from './session'
 import { describeApproval, replyNote, SessionScreen } from './SessionScreen'
 
 type Event = components['schemas']['Event']
@@ -329,7 +330,8 @@ it('a 401 reply tears the shell down and asks for the token again', async () => 
 
   click('Approve')
 
-  expect(await screen.findByText(/no longer accepted/i)).toBeInTheDocument()
+  // the exact notice, so the row pins the teardown rather than one wording of it
+  expect(await screen.findByText(RESTARTED)).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
 })
 

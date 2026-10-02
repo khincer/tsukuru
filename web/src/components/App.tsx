@@ -5,54 +5,67 @@ import { coalesce } from '../state/coalesce'
 import { initialState, isReset, needsApprovals, reducer, type State } from '../state/reducer'
 import { useRoute, type Route } from '../route'
 import { useEventStream } from '../stream/useEventStream'
-import { getToken, setToken, subscribe } from '../token/token'
+import { getToken, subscribe } from '../token/token'
 import { groupProjects, ProjectScreen, ProjectsScreen } from './ProjectScreens'
 import { SessionScreen } from './SessionScreen'
+import { connect, RESTARTED } from './session'
 import { TokenPrompt } from './TokenPrompt'
 import { errorText, NotFound, pillText } from './ui'
 
 type Event = components['schemas']['Event']
 
-// client.ts clears the stored token on every 401, so the shell can never outlive its credentials:
-// the store swap alone tears it down, and the prompt explains why.
-const RESTARTED =
-  'That token is no longer accepted — the Node was probably restarted with a new one. Paste the new token.'
-
-export function App() {
-  // The token is state, not a prop: it lives in sessionStorage and is read through the store, so a
-  // 401 anywhere in the client drops the whole shell without any component knowing about it.
+export function App({ pairing }: { pairing?: Promise<string | null> | null }) {
+  // The held value is state, not a prop: a device credential or a pasted token both live in storage and
+  // are read through the store, so a 401 anywhere in the client drops the whole shell without any
+  // component knowing about it.
   const token = useSyncExternalStore(subscribe, getToken)
   const [notice, setNotice] = useState<string | null>(null)
+  const [settling, setSettling] = useState(pairing != null)
   const hadToken = useRef(false)
+  // What a deliberate sign-out wants said. WA5 writes it; `||` not `??` because signOut hands over an
+  // empty string for "revoked cleanly, nothing to add", and an empty notice must not stand in for the
+  // wording a session that died on its own gets.
+  const signedOut = useRef<string | null>(null)
+
+  // The pairing promise is made outside React (main.tsx, before createRoot), so StrictMode's second
+  // effect can only re-subscribe to the one request instead of sending another. A lost race is dropped.
+  useEffect(() => {
+    if (!pairing) return
+    let live = true
+    void pairing.then((msg) => {
+      if (!live) return
+      setSettling(false)
+      if (msg) setNotice(msg)
+    })
+    return () => {
+      live = false
+    }
+  }, [pairing])
 
   useEffect(() => {
     if (token === null) {
-      if (hadToken.current) setNotice(RESTARTED)
+      // client.ts cleared the store on a 401, so the store swap alone tore the shell down.
+      if (hadToken.current) setNotice(signedOut.current || RESTARTED)
       return
     }
     hadToken.current = true
     setNotice(null)
   }, [token])
 
-  // Verify before storing: the Node is the only thing that can say whether a value is a token, and a
-  // 401 here never touches the stored one because the call carries the value explicitly.
-  async function verify(raw: string): Promise<void> {
-    const trimmed = raw.trim()
-    setNotice(null)
-    try {
-      await api.sessions(trimmed)
-    } catch (reason) {
-      setNotice(
-        reason instanceof ApiError && reason.status === 401
-          ? 'Token rejected: that is not the token this Node printed.'
-          : errorText(reason),
-      )
-      return
-    }
-    setToken(trimmed)
+  // A stored session outranks the pairing state: a stale link must never tear down a working shell,
+  // so Pairing only ever stands in for the prompt.
+  if (token === null) {
+    return settling ? (
+      <p className="meta" role="status">
+        Pairing…
+      </p>
+    ) : (
+      <TokenPrompt
+        notice={notice ?? undefined}
+        onSubmit={async (raw) => setNotice(await connect(raw))}
+      />
+    )
   }
-
-  if (token === null) return <TokenPrompt notice={notice ?? undefined} onSubmit={verify} />
   return <Shell token={token} />
 }
 
