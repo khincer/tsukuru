@@ -82,6 +82,17 @@ export const api = {
   abort: async (sid: string) => {
     await request(`/sessions/${enc(sid)}/abort`, { method: 'POST', body: {}, idempotent: true })
   },
+  // token '' = send no Authorization: the code is the credential here, and a 401 must not clear a stored session
+  exchange: async (code: string) =>
+    read<Schemas['ExchangeResult']>(await request('/auth/exchange', { method: 'POST', body: { code }, token: '' })),
+  // 401/404 mean the device is already gone: the caller wanted it revoked, so that is success
+  revoke: async (id: string) => {
+    try {
+      await request(`/auth/devices/${enc(id)}`, { method: 'DELETE' })
+    } catch (e) {
+      if (!(e instanceof ApiError && (e.status === 401 || e.status === 404))) throw e
+    }
+  },
   // the head of the log as_of_seq, used to detect a reset
   probe: async (from: number) =>
     (await read<Schemas['EventsResponse']>(await request(`/events?from_seq=${from}&limit=1`))).as_of_seq,

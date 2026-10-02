@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { json, stubFetch } from '../test/fetch'
-import { getToken, setToken, subscribe } from '../token/token'
+import { getId, getToken, setCredential, setToken, subscribe } from '../token/token'
 import { api, ApiError } from './client'
 
 const T = 'tok-SECRET_123'
@@ -180,6 +180,48 @@ describe('requests', () => {
     await expect(api.abort('s1')).resolves.toBeUndefined()
     expect(spies[0]).not.toHaveBeenCalled()
     expect(spies[1]).not.toHaveBeenCalled()
+  })
+})
+
+describe('auth', () => {
+  const result = { id: 'd1', name: 'n', credential: 'cred-K' }
+
+  it('exchange POSTs the code with no Authorization even when a credential is stored', async () => {
+    setCredential({ credential: 'stored-K', id: 'd0' })
+    const calls = stubFetch(json(201, result))
+    await expect(api.exchange('C1')).resolves.toEqual(result)
+    expect([calls[0]?.method, calls[0]?.url, calls[0]?.body]).toEqual(['POST', '/api/v1/auth/exchange', '{"code":"C1"}'])
+    expect(calls[0]?.headers.has('Authorization')).toBe(false)
+    expect(calls[0]?.headers.get('Content-Type')).toBe('application/json')
+  })
+
+  it('a 401 from exchange throws and leaves the stored credential alone', async () => {
+    setCredential({ credential: 'stored-K', id: 'd0' })
+    stubFetch(envelope(401, 'unauthorized', 'invalid or used code'))
+    const e = await caught(api.exchange('C1'))
+    expect([e.status, e.code]).toEqual([401, 'unauthorized'])
+    expect([getToken(), getId()]).toEqual(['stored-K', 'd0'])
+  })
+
+  it('revoke DELETEs the encoded id with the stored credential; 204 resolves', async () => {
+    setCredential({ credential: 'stored-K', id: 'd0' })
+    const calls = stubFetch(new Response(null, { status: 204 }))
+    await expect(api.revoke('a/b')).resolves.toBeUndefined()
+    expect([calls[0]?.method, calls[0]?.url]).toEqual(['DELETE', '/api/v1/auth/devices/a%2Fb'])
+    expect(calls[0]?.headers.get('Authorization')).toBe('Bearer stored-K')
+  })
+
+  it.each([401, 404])('revoke treats %i as already revoked', async (status) => {
+    setCredential({ credential: 'stored-K', id: 'd0' })
+    stubFetch(envelope(status, 'x', 'gone'))
+    await expect(api.revoke('d0')).resolves.toBeUndefined()
+  })
+
+  it('revoke throws on a 500 and on a network failure', async () => {
+    setCredential({ credential: 'stored-K', id: 'd0' })
+    stubFetch(envelope(500, 'internal', 'internal error'), new TypeError('boom'))
+    expect((await caught(api.revoke('d0'))).status).toBe(500)
+    expect((await caught(api.revoke('d0'))).code).toBe('network')
   })
 })
 
