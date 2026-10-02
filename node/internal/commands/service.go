@@ -34,6 +34,14 @@ var (
 // Abort (including their provider calls) mutually exclusive, so events that arrive
 // while a command is DISPATCHED wait and are applied after Approve finishes.
 // Ingest never calls the provider, so this cannot deadlock.
+//
+// The cost is latency, accepted on purpose: while one call holds mu, the event stream
+// and every other POST wait. Each provider REST request is bounded at 10s by the
+// adapter's HTTP client and each call under mu by ProviderTimeout (30s), so Prompt and
+// Approve hold it up to ~10s and Abort, which makes 2+N requests, up to ~30s. Approve
+// must hold it across ReplyPermission (replied and idle can arrive before ACKNOWLEDGED
+// is written); Abort keeps it so a Prompt queued behind it cannot reach the provider
+// first. Narrowing Abort's hold is possible but changes that ordering.
 type Service struct {
 	// ProviderTimeout bounds each provider call made under mu; zero means 30s. Its clock
 	// starts once mu is held, so waiting for the lock never eats it, and it covers only
@@ -50,9 +58,10 @@ type Service struct {
 	prov  provider.Provider
 	clock func() time.Time
 
-	// injectFault runs at the top of advance, and in Abort between its two writes, before they commit,
-	// so the atomicity tests can fail an ingest or a recovery there. It is nil in
-	// production, so its cost is one nil check per event.
+	// injectFault runs at the top of advance (once per command), and in Abort after the
+	// cancellations and before node.abort, so the atomicity tests can fail an ingest,
+	// a recovery or an abort before anything commits. It is nil in production, so its
+	// cost is one nil check per event.
 	injectFault func() error
 
 	// afterRecoveryCommit runs right after one stranded command's transaction commits
@@ -142,10 +151,10 @@ func fail(code, msg string) func(*payload) {
 	return func(p *payload) { p.ErrorCode, p.ErrorMessage = code, msg }
 }
 
-// Ingest records a provider event and advances the session's open command. The
-// provider event and every command.transitioned row it causes are written in one
-// transaction, so the log gains either all of them or none and exactly one Changed
-// waiter wakes per event.
+// Ingest records a provider event and advances every open command of the session. The
+// provider event and every command.transitioned row it causes, for all of those
+// commands, are written in one transaction, so the log gains either all of them or none
+// and exactly one Changed waiter wakes per event.
 func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -157,13 +166,13 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 	if ev.Type == provider.PermissionAsked { // a request moves no command
 		return s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", p)
 	}
-	// The open command is resolved before the transaction opens: the store holds one
+	// The open commands are resolved before the transaction opens: the store holds one
 	// connection, so a Store read inside it would deadlock.
-	c, ok, err := s.openCmd(ctx, ev.SessionID)
+	cs, err := s.openCmds(ctx, ev.SessionID)
 	if err != nil {
 		return err
 	}
-	if !ok { // no command to keep atomic with
+	if len(cs) == 0 { // no command to keep atomic with
 		return s.append(ctx, nil, "provider."+ev.Type, ev.SessionID, "", p)
 	}
 	tx, err := s.store.Begin(ctx)
@@ -174,8 +183,10 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 	if err := s.append(ctx, tx, "provider."+ev.Type, ev.SessionID, "", p); err != nil {
 		return err
 	}
-	if err := s.advance(ctx, tx, c, ev); err != nil {
-		return err
+	for _, c := range cs {
+		if err := s.advance(ctx, tx, c, ev); err != nil {
+			return err
+		}
 	}
 	return s.store.Commit(tx)
 }
@@ -190,6 +201,12 @@ func (s *Service) advance(ctx context.Context, tx *sql.Tx, c *cmd, ev provider.E
 		}
 	}
 	if ev.Type == provider.SessionError {
+		// A command with no edge to FAILED (REQUESTED, ACCEPTED) is skipped, not an error:
+		// one such command must not roll back the whole Ingest or stop Run. The other
+		// events need no such guard, they only act on ACKNOWLEDGED/EXECUTING.
+		if !Can(c.State, Failed) {
+			return nil
+		}
 		var e struct {
 			Error struct{ Data struct{ Message string } }
 		}
@@ -214,21 +231,21 @@ func (s *Service) advance(ctx context.Context, tx *sql.Tx, c *cmd, ev provider.E
 	return nil // foreign replied, repeated idle, retry
 }
 
-// openCmd loads the session's newest non-terminal command with its latest state (mu held).
-func (s *Service) openCmd(ctx context.Context, session string) (*cmd, bool, error) {
-	id, ok, err := s.store.OpenCommandForSession(ctx, session)
-	if !ok || err != nil {
-		return nil, false, err
-	}
-	last, _, err := s.store.Latest(ctx, id)
+// openCmds loads every non-terminal command of the session with its latest state, in
+// the order of their newest rows (mu held; never inside a transaction).
+func (s *Service) openCmds(ctx context.Context, session string) ([]*cmd, error) {
+	rows, err := s.store.OpenCommands(ctx, session)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	c := &cmd{session: session}
-	if err := json.Unmarshal(last.Payload, &c.payload); err != nil {
-		return nil, false, err
+	cs := make([]*cmd, len(rows))
+	for i, r := range rows {
+		cs[i] = &cmd{session: session}
+		if err := json.Unmarshal(r.Payload, &cs[i].payload); err != nil {
+			return nil, err
+		}
 	}
-	return c, true, nil
+	return cs, nil
 }
 
 // nodeEvent appends a node.* event of the session.
@@ -381,7 +398,7 @@ func (s *Service) Prompt(ctx context.Context, sessionID, text string) error {
 	return nil
 }
 
-// Abort cancels the session's open command (reason "aborted") if any and records
+// Abort cancels every open command of the session (reason "aborted") and records
 // node.abort in one transaction, then calls the provider abort, all under mu. The
 // provider call stays outside the transaction so no tx is held open across provider
 // HTTP. The events the provider emits afterwards arrive through Ingest and change no
@@ -391,7 +408,7 @@ func (s *Service) Abort(ctx context.Context, sessionID string) error {
 	defer s.mu.Unlock()
 	// Resolved before the transaction opens: the store holds one connection, so a Store
 	// read inside it would deadlock.
-	c, ok, err := s.openCmd(ctx, sessionID)
+	cs, err := s.openCmds(ctx, sessionID)
 	if err != nil {
 		return err
 	}
@@ -400,7 +417,7 @@ func (s *Service) Abort(ctx context.Context, sessionID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if ok {
+	for _, c := range cs {
 		if err := s.step(ctx, tx, c, Cancelled, func(p *payload) { p.Reason = "aborted" }); err != nil {
 			return err
 		}

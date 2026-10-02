@@ -62,7 +62,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** A page of the event log, seq > from_seq ascending */
+        /**
+         * A page of the event log, seq > from_seq ascending
+         * @description A from_seq past the log head is not an error here: it returns 200 with an empty page. The WebSocket endpoint answers 400 for the same value instead.
+         */
         get: operations["listEvents"];
         put?: never;
         post?: never;
@@ -98,7 +101,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Cancel the session's open command, then abort the provider run */
+        /** Cancel every open command of the session, then abort the provider run */
         post: operations["abortSession"];
         delete?: never;
         options?: never;

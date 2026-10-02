@@ -549,6 +549,99 @@ func TestRunAllowedOrigins(t *testing.T) {
 	}
 }
 
+// TestRunInvalidOriginExits2: one bad entry refuses startup (the format rules live in
+// config's table); the reason names the entry, and nothing is created, bound or printed.
+func TestRunInvalidOriginExits2(t *testing.T) {
+	for _, bad := range []string{"*", "http://ui.example:80", "HTTP://ui.example"} {
+		t.Run(bad, func(t *testing.T) {
+			const tok = "aB_-aB_-aB_-aB_-aB_-aB_-aB_-aB_-"
+			addr := freeAddr(t)
+			n := configRefused(t, map[string]string{
+				"TSUKURU_ALLOWED_ORIGINS": "http://ok.example," + bad, "TSUKURU_ADDR": addr, "TSUKURU_TOKEN": tok,
+			})
+			out := n.out.String()
+			if !strings.Contains(out, "TSUKURU_ALLOWED_ORIGINS") || !strings.Contains(out, bad) {
+				t.Errorf("the refusal does not name the variable and the entry %q:\n%s", bad, out)
+			}
+			if strings.Contains(out, tok) || strings.Contains(out, "#token=") {
+				t.Errorf("the token reached stderr on the refusal path:\n%s", out)
+			}
+			if !refused(addr) {
+				t.Errorf("something listens on %s after the refusal", addr)
+			}
+		})
+	}
+}
+
+// dbFile is a fresh DB path whose directory does not exist yet.
+func dbFile(t *testing.T) string { return filepath.Join(t.TempDir(), "sub", "tsukuru.db") }
+
+func TestRunCreatesDBFile0600(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits do not exist on Windows; the ubuntu CI job enforces this")
+	}
+	db := dbFile(t)
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	n.url()
+	fi, err := os.Stat(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("DB file mode %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+func TestRunExistingDBFileLeftAlone(t *testing.T) {
+	db := dbFile(t)
+	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := events.Open(db) // a real DB holding one row: a truncating create would lose it
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Append(context.Background(), nil, events.Event{TS: time.Now().UTC().Format(time.RFC3339Nano), Type: "test.seed", Payload: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if err := os.Chmod(db, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	n.url() // an existing file must not stop startup
+	n.cancel()
+	n.exit()
+	if !slices.Contains(logLines(t, db), "test.seed") {
+		t.Error("the existing DB lost its row: the file was recreated or truncated")
+	}
+	if runtime.GOOS == "windows" {
+		return // chmod is a no-op there, so the mode cannot be observed; ubuntu CI enforces it
+	}
+	fi, err := os.Stat(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o644 {
+		t.Errorf("existing DB file mode %v, want it left at 0644", fi.Mode().Perm())
+	}
+}
+
+func TestRunDBFileCreateFailureExits1(t *testing.T) {
+	db := t.TempDir() // a directory: the file cannot be created at that path
+	addr := freeAddr(t)
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": db, "TSUKURU_ADDR": addr})
+	if code := n.exit(); code != 1 {
+		t.Fatalf("exit %d, want 1; stderr:\n%s", code, n.out)
+	}
+	if out := n.out.String(); !strings.Contains(out, "db file") {
+		t.Errorf("the reason does not say 'db file' (the store, not the pre-create, failed?):\n%s", out)
+	}
+	if urlRe.MatchString(n.out.String()) || !refused(addr) {
+		t.Errorf("something was printed or bound after the failure:\n%s", n.out)
+	}
+}
+
 func TestRunOpenCodeBadURLExit2(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "sub", "tsukuru.db")
 	n := start(t, map[string]string{
@@ -1232,5 +1325,33 @@ func call2(url, token string) {
 	req.Header.Set("Content-Type", "application/json")
 	if res, err := (&http.Client{Timeout: 10 * time.Second}).Do(req); err == nil {
 		res.Body.Close()
+	}
+}
+
+// The server's timing defaults are pinned here: nothing else observes them. Read and
+// Write timeouts stay zero because WS connections are hijacked and long-lived.
+func TestNewHTTPServerDefaults(t *testing.T) {
+	type key struct{}
+	base := context.WithValue(context.Background(), key{}, "base")
+	h := http.NewServeMux()
+	srv := newHTTPServer(h, base)
+	if srv.Handler != h {
+		t.Error("Handler is not the one passed")
+	}
+	for _, c := range []struct {
+		name      string
+		got, want time.Duration
+	}{
+		{"ReadHeaderTimeout", srv.ReadHeaderTimeout, 10 * time.Second},
+		{"IdleTimeout", srv.IdleTimeout, 120 * time.Second},
+		{"ReadTimeout", srv.ReadTimeout, 0},
+		{"WriteTimeout", srv.WriteTimeout, 0},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
+		}
+	}
+	if srv.BaseContext == nil || srv.BaseContext(nil) != base {
+		t.Error("BaseContext does not return the base context")
 	}
 }

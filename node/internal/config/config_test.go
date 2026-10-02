@@ -45,8 +45,8 @@ func TestNodeEnv(t *testing.T) {
 		if got := Token(); got != "" {
 			t.Fatalf("token %q, want empty (generate one)", got)
 		}
-		if got := AllowedOrigins(); len(got) != 0 {
-			t.Fatalf("origins %q, want none", got)
+		if got, err := AllowedOrigins(); err != nil || len(got) != 0 {
+			t.Fatalf("origins %q, %v, want none and no error", got, err)
 		}
 	})
 	t.Run("overrides", func(t *testing.T) {
@@ -64,8 +64,55 @@ func TestNodeEnv(t *testing.T) {
 			t.Fatalf("token %q", got)
 		}
 		want := []string{"http://a.example:1", "http://b.example"}
-		if got := AllowedOrigins(); !slices.Equal(got, want) {
-			t.Fatalf("origins %q, want %q (trimmed, empties dropped)", got, want)
+		if got, err := AllowedOrigins(); err != nil || !slices.Equal(got, want) {
+			t.Fatalf("origins %q, %v, want %q (trimmed, empties dropped)", got, err, want)
+		}
+	})
+}
+
+// TestAllowedOriginsTable pins the origin format: a browser sends lowercase
+// scheme://host[:port] with no path and never a default port, so anything else could
+// never match and is refused rather than silently ignored.
+func TestAllowedOriginsTable(t *testing.T) {
+	for _, tc := range []struct{ name, env string }{
+		{"wildcard", "*"}, {"null", "null"}, {"path", "http://ok.test/path"},
+		{"trailing slash", "http://ok.test/"}, {"scheme ftp", "ftp://x.test"},
+		{"no scheme", "ok.test"}, {"empty port", "http://x.test:"},
+		{"default port http", "http://x.test:80"}, {"default port https", "https://x.test:443"},
+		{"default port ipv6", "http://[::1]:80"},
+		{"uppercase", "HTTP://X.test"}, {"uppercase host", "http://X.test"},
+		{"userinfo", "http://u@x.test"}, {"query", "http://x.test?a=1"},
+		{"fragment", "http://x.test#f"}, {"wildcard host", "http://*.x.test"},
+		{"empty host", "http://"}, {"port only", "http://:5173"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TSUKURU_ALLOWED_ORIGINS", tc.env)
+			got, err := AllowedOrigins()
+			if err == nil {
+				t.Fatalf("%q accepted as %q, want an error", tc.env, got)
+			}
+			if !strings.Contains(err.Error(), tc.env) {
+				t.Errorf("error %q does not name the entry %q", err, tc.env)
+			}
+		})
+	}
+	t.Run("one bad entry refuses the whole list", func(t *testing.T) {
+		t.Setenv("TSUKURU_ALLOWED_ORIGINS", "http://ok.test,*")
+		if got, err := AllowedOrigins(); err == nil || !strings.Contains(err.Error(), `"*"`) {
+			t.Fatalf("got %q, %v, want an error naming \"*\"", got, err)
+		}
+	})
+	t.Run("valid", func(t *testing.T) {
+		t.Setenv("TSUKURU_ALLOWED_ORIGINS", " http://localhost:5173, https://a.example ,,https://b.example:8443,http://[::1]:5173")
+		want := []string{"http://localhost:5173", "https://a.example", "https://b.example:8443", "http://[::1]:5173"}
+		if got, err := AllowedOrigins(); err != nil || !slices.Equal(got, want) {
+			t.Fatalf("got %q, %v, want %q", got, err, want)
+		}
+	})
+	t.Run("80 and 443 are default only for their own scheme", func(t *testing.T) {
+		t.Setenv("TSUKURU_ALLOWED_ORIGINS", "http://x.test:443,https://x.test:80")
+		if got, err := AllowedOrigins(); err != nil || len(got) != 2 {
+			t.Fatalf("got %q, %v, want both accepted", got, err)
 		}
 	})
 }

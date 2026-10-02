@@ -45,11 +45,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
-	h := &handlers{svc: svc, st: st, p: p, log: c.Log,
-		sem:          make(chan struct{}, cmp.Or(c.MaxConns, 16)),
-		origins:      originPatterns(c),
-		writeTimeout: cmp.Or(c.WriteTimeout, 10*time.Second),
-		ping:         cmp.Or(c.PingInterval, 25*time.Second)}
+	h := newHandlers(c, svc, st, p)
 	m := newMux()
 	route(m, "GET", prefix+"/ws", h.ws)
 	route(m, "GET", prefix+"/approvals", h.approvals)
@@ -61,6 +57,16 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	s := newServer(c, m)
 	h.wg = &s.wg
 	return s
+}
+
+// newHandlers applies the WS defaults: 16 connections, a 10s write timeout and a 25s
+// ping. It is separate from New because the Server does not expose the handlers.
+func newHandlers(c Config, svc *commands.Service, st *events.Store, p provider.Provider) *handlers {
+	return &handlers{svc: svc, st: st, p: p, log: c.Log,
+		sem:          make(chan struct{}, cmp.Or(c.MaxConns, 16)),
+		origins:      originPatterns(c),
+		writeTimeout: cmp.Or(c.WriteTimeout, 10*time.Second),
+		ping:         cmp.Or(c.PingInterval, 25*time.Second)}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

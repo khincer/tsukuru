@@ -168,6 +168,8 @@ func TestTrackerFrame(t *testing.T) {
 		{"double idle", []string{stat("s1", "busy"), stat("s1", "idle"), fr("session.idle", `{"sessionID":"s1"}`)},
 			[]string{"session.status|s1|", "session.status|s1|"}},
 		{"repeated busy emits once", []string{stat("s1", "busy"), stat("s1", "busy")}, []string{"session.status|s1|"}},
+		{"repeated idle emits again", []string{stat("s1", "busy"), stat("s1", "idle"), stat("s1", "idle")},
+			[]string{"session.status|s1|", "session.status|s1|", "session.status|s1|"}},
 		{"busy idle busy all change", []string{stat("s1", "busy"), stat("s1", "idle"), stat("s1", "busy")},
 			[]string{"session.status|s1|", "session.status|s1|", "session.status|s1|"}},
 		{"retry ignored", []string{stat("s1", "busy"), stat("s1", "retry"), stat("s1", "busy")}, []string{"session.status|s1|"}},
@@ -252,6 +254,68 @@ func TestTrackerResync(t *testing.T) {
 		tr.resync([]perm{{"per_1", "s1"}}, st(map[string]string{"s1": "busy"}))
 		if got := run(tr, asked("per_1", "s1"), stat("s1", "busy")); len(got) != 0 {
 			t.Fatalf("got %q", got)
+		}
+	})
+}
+
+// TestTrackerBusyPruned: the busy map holds only live busy sessions, so it cannot grow
+// with the number of session ids seen. Idle (live or resync's synthetic one) deletes.
+func TestTrackerBusyPruned(t *testing.T) {
+	type statuses = map[string]struct{ Type string }
+	idle, absent := statuses{"s1": {"idle"}}, statuses{}
+	t.Run("live idle clears the entry", func(t *testing.T) {
+		tr := newTracker()
+		run(tr, stat("s1", "busy"))
+		if len(tr.busy) != 1 || !tr.busy["s1"] {
+			t.Fatalf("busy = %v, want {s1: true}", tr.busy)
+		}
+		run(tr, stat("s1", "idle"))
+		if len(tr.busy) != 0 {
+			t.Fatalf("busy = %v after idle, want empty", tr.busy)
+		}
+	})
+	for name, status := range map[string]statuses{"absent": absent, "idle": idle} {
+		t.Run("resync synthetic idle clears the entry, server "+name, func(t *testing.T) {
+			tr := newTracker()
+			run(tr, stat("s1", "busy"))
+			evs := tr.resync(nil, status)
+			if len(evs) != 1 || evs[0].Type != provider.SessionStatus || !strings.Contains(string(evs[0].Raw), `"idle"`) {
+				t.Fatalf("got %v, want one synthetic idle", render(evs))
+			}
+			if len(tr.busy) != 0 {
+				t.Fatalf("busy = %v after resync idle, want empty", tr.busy)
+			}
+			if again := tr.resync(nil, status); len(again) != 0 {
+				t.Fatalf("second resync emitted %v", render(again))
+			}
+			if got := run(tr, stat("s1", "busy")); len(got) != 1 {
+				t.Fatalf("busy after resync idle: got %q, want one event", got)
+			}
+		})
+	}
+	t.Run("resync leaves an unseen idle session out of the map", func(t *testing.T) {
+		tr := newTracker()
+		if evs := tr.resync(nil, idle); len(evs) != 0 || len(tr.busy) != 0 {
+			t.Fatalf("got %v, busy %v, want nothing", render(evs), tr.busy)
+		}
+	})
+	t.Run("resync busy then idle", func(t *testing.T) {
+		tr := newTracker()
+		if evs := tr.resync(nil, statuses{"s1": {"busy"}}); len(evs) != 1 || !tr.busy["s1"] || len(tr.busy) != 1 {
+			t.Fatalf("got %v, busy %v, want one busy and {s1: true}", render(evs), tr.busy)
+		}
+		if evs := tr.resync(nil, idle); len(evs) != 1 || len(tr.busy) != 0 {
+			t.Fatalf("got %v, busy %v, want one idle and empty", render(evs), tr.busy)
+		}
+	})
+	t.Run("many sessions leave the map empty", func(t *testing.T) {
+		tr := newTracker()
+		for i := range 200 {
+			sid := fmt.Sprintf("s%d", i)
+			run(tr, stat(sid, "busy"), stat(sid, "idle"))
+		}
+		if len(tr.busy) != 0 {
+			t.Fatalf("len(busy) = %d after 200 busy->idle sessions, want 0", len(tr.busy))
 		}
 	})
 }

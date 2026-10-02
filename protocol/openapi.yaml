@@ -52,6 +52,9 @@ paths:
     get:
       operationId: listEvents
       summary: A page of the event log, seq > from_seq ascending
+      description: >-
+        A from_seq past the log head is not an error here: it returns 200 with an empty page.
+        The WebSocket endpoint answers 400 for the same value instead.
       security: [{bearer: []}]
       parameters:
         - {name: from_seq, in: query, required: false, schema: {type: integer, minimum: 0, default: 0}}
@@ -84,7 +87,7 @@ paths:
   /api/v1/sessions/{session_id}/abort:
     post:
       operationId: abortSession
-      summary: Cancel the session's open command, then abort the provider run
+      summary: Cancel every open command of the session, then abort the provider run
       security: [{bearer: []}]
       parameters:
         - {name: session_id, in: path, required: true, schema: {type: string, minLength: 1}}

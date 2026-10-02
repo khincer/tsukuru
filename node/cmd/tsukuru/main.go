@@ -134,6 +134,16 @@ func newToken(supplied string) (tok string, generated bool, err error) {
 	return base64.RawURLEncoding.EncodeToString(b), true, nil
 }
 
+// newHTTPServer is the http.Server run serves on. Every request context derives from
+// base, so cancelling it reaches the handlers. There is no Read/WriteTimeout: WS
+// connections are hijacked and live as long as the client does.
+func newHTTPServer(h http.Handler, base context.Context) *http.Server {
+	return &http.Server{
+		Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return base },
+	}
+}
+
 // run is the Node. It returns 0 after a clean shutdown, 2 for a configuration
 // refused before anything was opened, and 1 for any runtime failure. Cancelling ctx
 // is the shutdown signal.
@@ -148,6 +158,10 @@ func run(ctx context.Context, stderr io.Writer) int {
 		return refuse(err)
 	}
 	tok, generated, err := newToken(config.Token())
+	if err != nil {
+		return refuse(err)
+	}
+	origins, err := config.AllowedOrigins()
 	if err != nil {
 		return refuse(err)
 	}
@@ -173,6 +187,14 @@ func run(ctx context.Context, stderr io.Writer) int {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return fail("db dir", err)
 	}
+	// Create the file at 0600 before SQLite does (it would use 0644), so the log is private
+	// from the first byte; SQLite gives -wal/-journal the DB file's mode. An existing file
+	// is the user's: it is opened, never chmodded.
+	f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fail("db file", err)
+	}
+	f.Close()
 	st, err := events.Open(dbPath)
 	if err != nil {
 		return fail("open store", err)
@@ -208,11 +230,8 @@ func run(ctx context.Context, stderr io.Writer) int {
 	// 4. Serve. The Port is the one actually bound: Host and Origin are checked against it.
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
-	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: config.AllowedOrigins(), Web: webFS(web), Log: log}, svc, st, p)
-	srv := &http.Server{
-		Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, // no Read/WriteTimeout: WS is hijacked
-		BaseContext: func(net.Listener) context.Context { return root },
-	}
+	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, Web: webFS(web), Log: log}, svc, st, p)
+	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
 	url := "http://" + l.Addr().String() + "/"

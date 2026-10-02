@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -588,4 +593,101 @@ func TestWSCloseCodes(t *testing.T) {
 			t.Fatalf("close status %d, want 1011", got)
 		}
 	})
+}
+
+// plant writes one non-test Go file per name under a fresh root and returns the root.
+func plant(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("package p\n"+src+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func TestScanSourcePlantedViolation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		bad   []string // files that must be reported, nothing else
+		sites int
+	}{
+		{"tls skip", map[string]string{"a.go": "var c = tls.Config{InsecureSkipVerify: true}"}, []string{"a.go"}, 0},
+		{"wildcard", map[string]string{"a.go": `var o = websocket.AcceptOptions{OriginPatterns: []string{"*"}}`}, []string{"a.go"}, 1},
+		{"subdomain wildcard", map[string]string{"a.go": `var o = websocket.AcceptOptions{OriginPatterns: []string{"ok.test", "*.evil.test"}}`}, []string{"a.go"}, 1},
+		{"raw string wildcard", map[string]string{"a.go": "var o = websocket.AcceptOptions{OriginPatterns: []string{`*`}}"}, []string{"a.go"}, 1},
+		{"derived patterns", map[string]string{"a.go": "var o = websocket.AcceptOptions{OriginPatterns: originPatterns(c)}"}, nil, 1},
+		{"fixed non-wildcard", map[string]string{"a.go": `var o = websocket.AcceptOptions{OriginPatterns: []string{"localhost:5173"}}`}, nil, 1},
+		{"comment only", map[string]string{"a.go": "// InsecureSkipVerify and OriginPatterns: []string{\"*\"} are forbidden\n\t// so is InsecureSkipVerify"}, nil, 0},
+		{"test files ignored", map[string]string{"a_test.go": "var c = tls.Config{InsecureSkipVerify: true}\nvar o = websocket.AcceptOptions{OriginPatterns: []string{\"*\"}}"}, nil, 0},
+		{"only the bad file", map[string]string{"ok.go": "var o = websocket.AcceptOptions{OriginPatterns: originPatterns(c)}", "bad.go": "var c = tls.Config{InsecureSkipVerify: true}"}, []string{"bad.go"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, sites := scanSource(plant(t, tc.files))
+			if len(got) != len(tc.bad) || sites != tc.sites {
+				t.Fatalf("violations %q (want %d), sites %d (want %d)", got, len(tc.bad), sites, tc.sites)
+			}
+			for i, f := range tc.bad {
+				if !strings.HasPrefix(got[i], f+":") {
+					t.Fatalf("violation %q does not name %s", got[i], f)
+				}
+			}
+		})
+	}
+}
+
+// Regression guard, not a proof: only the line holding OriginPatterns is inspected, so a
+// pattern literal split over several lines slips past. A false positive is fixed by
+// rewording the source, never by an allowlist here.
+func TestNoInsecureSkipVerifyOrWildcardOrigin(t *testing.T) {
+	bad, sites := scanSource(filepath.Join("..", ".."))
+	if sites == 0 {
+		t.Fatal("no OriginPatterns site found: the scan root is wrong, so this proves nothing")
+	}
+	if len(bad) != 0 {
+		t.Fatalf("TLS verification skipped or wildcard WebSocket origin:\n  %s", strings.Join(bad, "\n  "))
+	}
+}
+
+// wildcardLit matches a string literal (interpreted or raw) that holds a "*".
+var wildcardLit = regexp.MustCompile("\"[^\"]*[*][^\"]*\"|`[^`]*[*][^`]*`")
+
+// scanSource reports every non-test Go file under root that names the TLS-skip flag (in
+// coder/websocket's AcceptOptions the same name also disables the origin check) or puts a
+// wildcard string literal on an OriginPatterns line, plus how many OriginPatterns sites it
+// saw (a scan that saw none proves nothing). Full-line // comments are ignored.
+func scanSource(root string) (violations []string, sites int) {
+	needle := "Insecure" + "SkipVerify" // concatenated so no source file matches itself
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		for i, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "//") {
+				continue
+			}
+			at := fmt.Sprintf("%s:%d", filepath.ToSlash(rel), i+1)
+			if strings.Contains(line, needle) {
+				violations = append(violations, at+": "+needle)
+			}
+			if _, after, ok := strings.Cut(line, "OriginPatterns"); ok {
+				sites++
+				if wildcardLit.MatchString(after) {
+					violations = append(violations, at+": wildcard OriginPatterns literal")
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		violations = append(violations, "scan failed: "+err.Error())
+	}
+	return violations, sites
 }
