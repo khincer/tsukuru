@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"modernc.org/sqlite"
+
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
@@ -2135,6 +2137,8 @@ func TestAbortFaultTwoCommandsRollsBack(t *testing.T) {
 	}
 }
 
+const sqliteBusy = 5 // SQLITE_BUSY primary result code; extended codes keep it in the low byte
+
 // The fault hook has to fire while Abort's transaction holds the write lock: node.abort is
 // written and nothing is committed yet. A write from a second connection to the same file meets
 // SQLITE_BUSY exactly then, so a hook placed ahead of the first write, or after the commit, fails
@@ -2158,8 +2162,9 @@ func TestAbortFaultFiresWhileTheTransactionHoldsTheWriteLock(t *testing.T) {
 		return errors.New("stop")
 	}
 	svc.Abort(ctx, "s1")
-	if probed == nil || !strings.Contains(probed.Error(), "locked") {
-		t.Fatalf("a write beside Abort's open transaction got %v, want a locked database", probed)
+	var se *sqlite.Error
+	if !errors.As(probed, &se) || se.Code()&0xff != sqliteBusy {
+		t.Fatalf("a write beside Abort's open transaction got %v, want SQLITE_BUSY (%d)", probed, sqliteBusy)
 	}
 }
 

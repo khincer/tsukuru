@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -52,6 +53,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "POST", prefix+"/approvals/{permission_id}/reply", h.reply)
 	route(m, "GET", prefix+"/sessions", h.sessions)
 	route(m, "GET", prefix+"/events", h.eventsPage)
+	route(m, "GET", prefix+"/commands/{command_id}", h.command)
 	route(m, "POST", prefix+"/sessions/{session_id}/prompt", h.prompt)
 	route(m, "POST", prefix+"/sessions/{session_id}/abort", h.abort)
 	s := newServer(c, m)
@@ -219,11 +221,21 @@ func (h *handlers) eventsPage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	from, err := intParam(q, "from_seq", 0, 0)
 	limit, err2 := intParam(q, "limit", defaultLimit, 1) // 0 would mean unbounded to the store
-	if err = errors.Join(err, err2); err != nil {
+	var err3 error
+	if q.Has("correlation_id") && q.Get("correlation_id") == "" {
+		err3 = errors.New("correlation_id must not be empty")
+	}
+	if err = errors.Join(err, err2, err3); err != nil {
 		writeErr(w, 400, "bad_request", err.Error())
 		return
 	}
-	evs, err := h.st.ReadN(r.Context(), from, int(min(limit, maxLimit)))
+	var evs []events.Event
+	n := int(min(limit, maxLimit))
+	if q.Has("correlation_id") { // same paging and cap as the unfiltered page
+		evs, err = h.st.ByCorrelation(r.Context(), q.Get("correlation_id"), from, n)
+	} else {
+		evs, err = h.st.ReadN(r.Context(), from, n)
+	}
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -237,6 +249,39 @@ func (h *handlers) eventsPage(w http.ResponseWriter, r *http.Request) {
 		Events []events.Event `json:"events"`
 		AsOf   int64          `json:"as_of_seq"`
 	}{evs, head})
+}
+
+// commandID is what Approve generates ("cmd-" and lowercase hex). Anything else is answered
+// before the store is asked.
+var commandID = regexp.MustCompile(`^cmd-[0-9a-f]+$`)
+
+// command answers one command's trace: its view, its own rows and the rows they cite. A
+// malformed id, an operation id and an unknown command share one 404 body (no id echoed).
+func (h *handlers) command(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("command_id")
+	if !commandID.MatchString(id) {
+		writeErr(w, 404, "unknown_command", "unknown command")
+		return
+	}
+	rows, causes, err := h.st.CommandTrace(r.Context(), id)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if len(rows) == 0 {
+		writeErr(w, 404, "unknown_command", "unknown command")
+		return
+	}
+	v, err := commands.ViewOf(rows)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, struct {
+		Command  commands.View  `json:"command"`
+		Events   []events.Event `json:"events"`
+		CausedBy []events.Event `json:"caused_by"`
+	}{v, rows, causes})
 }
 
 func (h *handlers) prompt(w http.ResponseWriter, r *http.Request) {
