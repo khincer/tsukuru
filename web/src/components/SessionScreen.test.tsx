@@ -453,6 +453,28 @@ it('Abort is available on an idle session, and a 502 says the provider is down',
   expect(document.body.textContent).not.toContain(TOKEN)
 })
 
+it('idempotency keys never reach the DOM, including after a 422', async () => {
+  const reused = (status: number) =>
+    json(status, { error: { code: 'idempotency_key_reused', message: 'idempotency key reused for a different request' } })
+  const { calls } = boot(json(200, { command_id: 'cmd_1', state: 'ACKNOWLEDGED' }), reused(422), reused(422))
+  const refetch = vi.fn()
+  show({ approvals: [approval()], refetch })
+
+  click('Approve')
+  await waitFor(() => expect(within(card()).getByRole('button', { name: 'Approve' })).not.toBeDisabled())
+  await userEvent.type(promptBox(), 'hi')
+  fireEvent.click(send())
+  expect(await screen.findByText(/key reused/i)).toBeInTheDocument()
+  expect(send()).not.toBeDisabled() // the control re-enables after the 422
+  fireEvent.click(abortBtn())
+  await waitFor(() => expect(calls).toHaveLength(3))
+  await waitFor(() => expect(abortBtn()).not.toBeDisabled())
+
+  const keys = calls.map((c) => c.headers.get('Idempotency-Key') ?? '')
+  expect(keys.every((k) => k !== '')).toBe(true)
+  for (const k of keys) expect(document.body.textContent).not.toContain(k)
+})
+
 // --- the feed ---------------------------------------------------------------------------
 
 it('shows only this session, in ascending seq, a repeated seq once', () => {

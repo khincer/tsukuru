@@ -36,7 +36,7 @@ func TestLoopOutputValidates(t *testing.T) {
 	if err := svc.Ingest(ctx, <-ch); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Approve(ctx, "p1", provider.Once); err != nil {
+	if _, _, err := svc.ApproveKeyed(ctx, "k-approve", "p1", provider.Once); err != nil { // REQUESTED carries the key
 		t.Fatal(err)
 	}
 	drain := func() {
@@ -47,7 +47,7 @@ func TestLoopOutputValidates(t *testing.T) {
 		}
 	}
 	drain()
-	if err := svc.Prompt(ctx, "s1", "hello"); err != nil { // node.prompt, then busy and asked p-1
+	if _, _, err := svc.PromptKeyed(ctx, "k-prompt", "s1", "hello"); err != nil { // node.prompt carries the key, then busy and asked p-1
 		t.Fatal(err)
 	}
 	drain()
@@ -55,14 +55,18 @@ func TestLoopOutputValidates(t *testing.T) {
 	if err := svc.Prompt(ctx, "s1", "again"); !errors.Is(err, commands.ErrProvider) { // node.prompt, node.error
 		t.Fatalf("failing Prompt = %v, want ErrProvider", err)
 	}
-	if err := svc.Abort(ctx, "s1"); err != nil { // node.abort, then session.error, idle, replied p-1
+	if _, _, err := svc.AbortKeyed(ctx, "k-abort", "s1"); err != nil { // node.abort carries the key, then session.error, idle, replied p-1
 		t.Fatal(err)
 	}
 	drain()
 	evs, _ := st.Read(ctx, 0)
 	seen := map[string]bool{}
+	keyed := 0
 	for _, e := range evs {
 		seen[e.Type] = true
+		if strings.Contains(string(e.Payload), `"idempotency_key"`) {
+			keyed++
+		}
 		b, _ := json.Marshal(e)
 		if err := valid(t, "Event", b); err != nil {
 			t.Fatalf("seq %d: %v", e.Seq, err)
@@ -73,6 +77,9 @@ func TestLoopOutputValidates(t *testing.T) {
 		if !seen[typ] {
 			t.Errorf("event type %s never produced (seen %v)", typ, seen)
 		}
+	}
+	if keyed != 3 { // REQUESTED, node.prompt, node.abort: the three keyed first rows, each schema-valid above
+		t.Errorf("%d rows carry idempotency_key, want 3", keyed)
 	}
 }
 
@@ -145,6 +152,34 @@ func TestEventIsOneOf(t *testing.T) {
 func TestUnknownTypeFails(t *testing.T) {
 	if valid(t, "Event", event("node.bogus", `{"session_id":"s"}`)) == nil {
 		t.Fatal("unknown type validated")
+	}
+}
+
+// the key is declared on the three origin payloads only, and holds one shared pattern
+func TestIdempotencyKeyBranches(t *testing.T) {
+	keyed := func(typ, key string) error {
+		k, _ := json.Marshal(key)
+		p := branches[typ]
+		return valid(t, "Event", event(typ, p[:len(p)-1]+`,"idempotency_key":`+string(k)+`}`))
+	}
+	for _, typ := range []string{"command.transitioned", "node.prompt", "node.abort"} {
+		for _, key := range []string{"k-1", "~", "!", strings.Repeat("a", 255)} {
+			if err := keyed(typ, key); err != nil {
+				t.Errorf("%s with key %.20q: %v", typ, key, err)
+			}
+		}
+		for name, key := range map[string]string{"256 chars": strings.Repeat("a", 256), "empty": "", "space": "a b",
+			"tab": "a\tb", "non-ASCII": "é", "DEL": "a\x7fb"} {
+			if keyed(typ, key) == nil {
+				t.Errorf("%s with a %s key validated", typ, name)
+			}
+		}
+	}
+	for _, typ := range []string{"node.error", "provider.session.status", "provider.permission.asked",
+		"provider.permission.replied", "provider.session.error"} {
+		if keyed(typ, "k-1") == nil {
+			t.Errorf("%s accepted an idempotency_key", typ)
+		}
 	}
 }
 

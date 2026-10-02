@@ -930,3 +930,234 @@ func TestE2ESlowConsumer(t *testing.T) {
 		t.Fatalf("after the drop: seq %d, want %d", f.Seq, total+1)
 	}
 }
+
+// keyOf is the idempotency_key of an event payload ("" when it has none).
+func keyOf(payload json.RawMessage) string {
+	var p struct {
+		Key string `json:"idempotency_key"`
+	}
+	json.Unmarshal(payload, &p)
+	return p.Key
+}
+
+// firstRowsOnly: in the whole log only an operation's first row (REQUESTED, node.prompt,
+// node.abort) carries an idempotency_key, and no key is carried twice. Returns the key holders.
+func firstRowsOnly(t *testing.T, r *rig) (holders []events.Event) {
+	t.Helper()
+	seen := map[string]int64{}
+	for _, e := range r.all() {
+		k := keyOf(e.Payload)
+		if k == "" {
+			continue
+		}
+		first := e.Type == "node.prompt" || e.Type == "node.abort" || (e.Type == "command.transitioned" && r.payload(e).State == "REQUESTED")
+		if !first {
+			t.Fatalf("seq %d %s carries idempotency_key %q: only an operation's first row may", e.Seq, e.Type, k)
+		}
+		if prev, dup := seen[k]; dup {
+			t.Fatalf("key %q on seq %d and %d", k, prev, e.Seq)
+		}
+		seen[k] = e.Seq
+		holders = append(holders, e)
+	}
+	return holders
+}
+
+// A keyed approval over HTTP, its replay (also against a fresh Service over the same log), a
+// conflicting reuse, the key in the stream, /events and the trace but never in the command view,
+// and only the REQUESTED row carrying it, on both backends.
+func TestE2EIdempotentReply(t *testing.T) {
+	const key = "e2e-key-1"
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		ws := n.mustDial(t, 0)
+		var seen []frame
+		read := func(stop func(frame) bool) { seen = append(seen, ws.until(stop)...) }
+		r.b.Ask("s1", "p1")
+		read(typed("provider.permission.asked"))
+
+		post := func(n *node, reply string, hdr ...string) (int, http.Header, []byte) {
+			t.Helper()
+			code, h, b, err := n.reqH("POST", "/approvals/p1/reply", `{"reply":"`+reply+`"}`, hdr...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return code, h, b
+		}
+		code, h, b := post(n, "once", "Idempotency-Key", key)
+		var first replyResp
+		if code != 200 {
+			t.Fatalf("keyed reply: %d %s", code, b)
+		}
+		decode(t, "ReplyResponse", b, &first)
+		if _, has := h["Idempotency-Replayed"]; has {
+			t.Fatalf("the first call carries Idempotency-Replayed: %q", h)
+		}
+		read(func(f frame) bool { return inState(f, first.CommandID, "SUCCEEDED") })
+
+		// the stream carries the key on the REQUESTED frame and no other
+		for _, f := range seen {
+			if got, want := keyOf(f.Payload), map[bool]string{true: key}[f.Type == "command.transitioned" && f.State == "REQUESTED"]; got != want {
+				t.Fatalf("frame seq %d %s %s: key %q, want %q", f.Seq, f.Type, f.State, got, want)
+			}
+		}
+
+		// replay: same command, the state now, the header, no new row, no new provider call
+		head := r.all()[len(r.all())-1].Seq
+		code, h, b = post(n, "once", "Idempotency-Key", key)
+		var again replyResp
+		decode(t, "ReplyResponse", b, &again)
+		if code != 200 || h.Get("Idempotency-Replayed") != "true" || again.CommandID != first.CommandID || again.State != "SUCCEEDED" {
+			t.Fatalf("replay: %d %q %+v, want 200 true and %s SUCCEEDED", code, h, again, first.CommandID)
+		}
+		// the same over a fresh Service on the same log (a restart): the key lives in the log
+		n.stop()
+		r2 := *r
+		r2.svc = commands.New(r.st, r.b.Provider(), func() time.Time { return time.Unix(0, 0) })
+		n2 := serve(t, &r2, nil)
+		code, h, b = post(n2, "once", "Idempotency-Key", key)
+		decode(t, "ReplyResponse", b, &again)
+		if code != 200 || h.Get("Idempotency-Replayed") != "true" || again.CommandID != first.CommandID {
+			t.Fatalf("replay after restart: %d %q %+v", code, h, again)
+		}
+		// a different request under the same key is refused and writes nothing
+		code, h, b = post(n2, "reject", "Idempotency-Key", key)
+		var e struct {
+			Error struct{ Code, Message string }
+		}
+		decode(t, "Error", b, &e)
+		if code != 422 || e.Error.Code != "idempotency_key_reused" || h.Get("Idempotency-Replayed") != "" || strings.Contains(string(b), key) {
+			t.Fatalf("conflict: %d %q %s", code, h, b)
+		}
+		if after := r.all(); after[len(after)-1].Seq != head || r.b.Replies() != 1 {
+			t.Fatalf("replays and the 422 must write nothing and call nothing: head %d -> %d, replies %d", head, after[len(after)-1].Seq, r.b.Replies())
+		}
+
+		// /events and the trace show the key on the first row; the command view never does
+		code, b = n2.do(t, "GET", "/events?correlation_id="+first.CommandID, "")
+		var page struct{ Events []events.Event }
+		if code != 200 {
+			t.Fatalf("GET /events: %d %s", code, b)
+		}
+		decode(t, "EventsResponse", b, &page)
+		if len(page.Events) == 0 || keyOf(page.Events[0].Payload) != key {
+			t.Fatalf("/events REQUESTED row: %+v", page.Events)
+		}
+		tr := n2.trace(t, first.CommandID)
+		if len(tr.Events) == 0 || keyOf(tr.Events[0].Payload) != key {
+			t.Fatalf("trace events[0]: %+v", tr.Events)
+		}
+		if v, _ := json.Marshal(tr.Command); strings.Contains(string(v), key) || strings.Contains(string(v), "idempotency") {
+			t.Fatalf("the command view exposes the key: %s", v)
+		}
+		if hs := firstRowsOnly(t, r); len(hs) != 1 || hs[0].CorrelationID != first.CommandID {
+			t.Fatalf("key holders %+v, want exactly the REQUESTED row of %s", hs, first.CommandID)
+		}
+	})
+}
+
+// A keyed prompt and a keyed abort over HTTP and their replays: 202 / 204 with the header, no new
+// row, no second provider call, a command opened after the abort left alone, keys visible in
+// /events, and only node.prompt / node.abort carrying them, on both backends. A header set after
+// the status line is lost on a real connection; only this test sees that.
+func TestE2EIdempotentPromptAbort(t *testing.T) {
+	const pk, ak = "e2e-prompt-1", "e2e-abort-1"
+	each(t, func(t *testing.T, r *rig) {
+		n := serve(t, r, nil)
+		ws := n.mustDial(t, 0)
+		post := func(path, body, key string) (int, http.Header, []byte) {
+			t.Helper()
+			code, h, b, err := n.reqH("POST", path, body, "Idempotency-Key", key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return code, h, b
+		}
+		count := func(typ string) (c int) {
+			for _, e := range r.all() {
+				if e.Type == typ {
+					c++
+				}
+			}
+			return c
+		}
+		// the rows the node itself writes; provider events arrive asynchronously and are not a replay's doing
+		own := func() (c int) {
+			for _, e := range r.all() {
+				if !strings.HasPrefix(e.Type, "provider.") {
+					c++
+				}
+			}
+			return c
+		}
+
+		code, h, b := post("/sessions/s1/prompt", `{"text":"hi"}`, pk)
+		if code != 202 || len(b) != 0 || len(h.Values("Idempotency-Replayed")) != 0 {
+			t.Fatalf("keyed prompt: %d %q %q, want 202, no body, no Idempotency-Replayed", code, b, h)
+		}
+		ws.until(typed("node.prompt"))
+		head := own()
+		code, h, b = post("/sessions/s1/prompt", `{"text":"hi"}`, pk)
+		if code != 202 || len(b) != 0 || !slices.Equal(h.Values("Idempotency-Replayed"), []string{"true"}) {
+			t.Fatalf("prompt replay: %d %q %q, want 202, no body, Idempotency-Replayed: true", code, b, h)
+		}
+		if code, h, b = post("/sessions/s1/prompt", `{"text":"bye"}`, pk); code != 422 || len(h.Values("Idempotency-Replayed")) != 0 || strings.Contains(string(b), pk) {
+			t.Fatalf("prompt reused with other text: %d %q %s, want 422 without the header or the key", code, h, b)
+		}
+		if got := own(); got != head || count("node.prompt") != 1 || r.b.Prompts() != 1 {
+			t.Fatalf("prompt replay and 422 must write and call nothing: node rows %d -> %d, node.prompt rows %d, provider prompts %d", head, got, count("node.prompt"), r.b.Prompts())
+		}
+
+		code, h, b = post("/sessions/s1/abort", `{}`, ak)
+		if code != 204 || len(b) != 0 || len(h.Values("Idempotency-Replayed")) != 0 {
+			t.Fatalf("keyed abort: %d %q %q, want 204, no body, no Idempotency-Replayed", code, b, h)
+		}
+		ws.until(typed("node.abort"))
+		r.b.Ask("s1", "p2") // a command opened after the abort: a replay must leave it alone
+		ws.until(func(f frame) bool { return f.Type == "provider.permission.asked" && f.PermissionID == "p2" })
+		head = own()
+		code, h, b = post("/sessions/s1/abort", `{}`, ak)
+		if code != 204 || len(b) != 0 || !slices.Equal(h.Values("Idempotency-Replayed"), []string{"true"}) {
+			t.Fatalf("abort replay: %d %q %q, want 204, no body, Idempotency-Replayed: true", code, b, h)
+		}
+		if got := own(); got != head || count("node.abort") != 1 {
+			t.Fatalf("abort replay must write nothing: node rows %d -> %d, node.abort rows %d", head, got, count("node.abort"))
+		}
+		if _, apps := n.approvals(t); len(apps) != 1 || apps[0].PermissionID != "p2" { // a re-sent provider abort would have rejected p2
+			t.Fatalf("approvals after the abort replay: %+v, want p2 still pending", apps)
+		}
+
+		code, b = n.do(t, "GET", "/events", "")
+		var page struct{ Events []events.Event }
+		if code != 200 {
+			t.Fatalf("GET /events: %d %s", code, b)
+		}
+		decode(t, "EventsResponse", b, &page)
+		keys := map[string]string{}
+		for _, e := range page.Events {
+			if k := keyOf(e.Payload); k != "" {
+				keys[e.Type] = k
+			}
+		}
+		if keys["node.prompt"] != pk || keys["node.abort"] != ak || len(keys) != 2 {
+			t.Fatalf("keys visible in /events: %v", keys)
+		}
+		if hs := firstRowsOnly(t, r); len(hs) != 2 {
+			t.Fatalf("key holders %+v, want exactly node.prompt and node.abort", hs)
+		}
+		fb, isFake := r.b.(fakeBackend)
+		if !isFake { // only the fake can be scripted to fail a prompt
+			return
+		}
+		// a failed original replays as 502 again, and the header must reach the wire on that path too
+		fb.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("boom-secret") }
+		code, h, b = post("/sessions/s1/prompt", `{"text":"x"}`, "e2e-fail-1")
+		if code != 502 || len(h.Values("Idempotency-Replayed")) != 0 {
+			t.Fatalf("failing keyed prompt: %d %q %s, want 502 without the header", code, h, b)
+		}
+		code, h, b = post("/sessions/s1/prompt", `{"text":"x"}`, "e2e-fail-1")
+		if code != 502 || !slices.Equal(h.Values("Idempotency-Replayed"), []string{"true"}) || strings.Contains(string(b), "boom") || r.b.Prompts() != 2 {
+			t.Fatalf("failed prompt replay: %d %q %s prompts %d, want 502, Idempotency-Replayed: true, one more provider call only", code, h, b, r.b.Prompts())
+		}
+	})
+}

@@ -2,7 +2,9 @@ package events
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"path/filepath"
 	"reflect"
@@ -114,7 +116,8 @@ func TestStateQueries(t *testing.T) {
 // permission whose newest command ended FAILED or CANCELLED can reach ACCEPTED
 // again. THE DATABASE NO LONGER ENFORCES "at most one approval per permission":
 // two ACCEPTED rows for one permission id are legal, and the exclusivity is an
-// application invariant only once Approve checks FindNonTerminalCommand.
+// application invariant only once Approve checks FindNonTerminalCommand. 003 constrains
+// keyed rows only; two keyless ACCEPTED rows stay legal.
 func TestSecondAcceptedSamePermissionAllowed(t *testing.T) {
 	s := open(t, ":memory:")
 	accept := func(cmd string) error {
@@ -132,8 +135,8 @@ func TestSecondAcceptedSamePermissionAllowed(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT count(*) FROM events WHERE json_extract(payload,'$.state')='ACCEPTED'`).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("%d ACCEPTED rows (%v), want 2", n, err)
 	}
-	// ErrUnique has no index behind it any more, but its mapping must stay
-	// narrow: a CHECK violation is not a unique violation.
+	// ErrUnique's only index is ux_idem_key, and its mapping must stay narrow: a
+	// CHECK violation is not a unique violation.
 	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "x", Payload: []byte(`not json`)}); err == nil || errors.Is(err, ErrUnique) {
 		t.Fatalf("CHECK failure must not map to ErrUnique, got %v", err)
 	}
@@ -637,8 +640,8 @@ func TestPendingEmpty(t *testing.T) {
 
 // --- migration evolution (spec: event-log / Migration evolution) ------------
 
-// schemaVersion is the user_version this release converges to: 001 plus 002.
-const schemaVersion = 2
+// schemaVersion is the user_version this release converges to: 001, 002 and 003.
+const schemaVersion = 3
 
 // v1db builds the database the previous release left behind: only 001 applied,
 // user_version 1, holding a permission whose newest command is FAILED. It goes
@@ -706,18 +709,21 @@ func hasObject(t *testing.T, s *Store, name string) bool {
 
 func dumpSchema(ss []string) string { return strings.Join(ss, "\n") }
 
-// TestExistingDatabaseUpgrades: migrate discovers 002 on its own. Nothing in
-// migrate() knows about 002; it only reads migrations/*.sql above user_version.
+// TestExistingDatabaseUpgrades: migrate discovers 002 and 003 on its own. Nothing in
+// migrate() knows about them; it only reads migrations/*.sql above user_version.
 func TestExistingDatabaseUpgrades(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.db")
 	v1db(t, path)
 
 	s := open(t, path)
 	if v := userVersion(t, s); v != schemaVersion {
-		t.Fatalf("user_version = %d, want %d: migrate did not discover 002", v, schemaVersion)
+		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 and 003", v, schemaVersion)
 	}
 	if hasObject(t, s, "ux_perm_resolved") {
 		t.Fatal("ux_perm_resolved survived the upgrade")
+	}
+	if !hasObject(t, s, "ux_idem_key") {
+		t.Fatal("ux_idem_key missing after the upgrade")
 	}
 	if h, _ := s.Head(ctx); h != 2 {
 		t.Fatalf("upgrade lost rows: head = %d, want 2", h)
@@ -754,7 +760,120 @@ func TestFreshConvergesWithUpgraded(t *testing.T) {
 	}
 }
 
-// TestNoReapplication: a v2 database is left alone on reopen.
+// v2db builds the database the release before 003 leaves behind: 001 and 002 applied,
+// user_version 2, holding a command that ended FAILED, a prompt and an abort, none with a key.
+func v2db(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var qs []string
+	for _, f := range []string{"001_init.sql", "002_scope_perm_resolved.sql"} {
+		body, err := migrations.ReadFile("migrations/" + f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qs = append(qs, string(body))
+	}
+	qs = append(qs,
+		`INSERT INTO events(ts,type,project_id,session_id,correlation_id,payload) VALUES('t1','command.transitioned','p','s1','cmd-v2','{"command_id":"cmd-v2","state":"REQUESTED","permission_id":"per_1"}')`,
+		`INSERT INTO events(ts,type,project_id,session_id,correlation_id,causation_id,payload) VALUES('t2','command.transitioned','p','s1','cmd-v2',1,'{"command_id":"cmd-v2","state":"FAILED","permission_id":"per_1"}')`,
+		`INSERT INTO events(ts,type,session_id,correlation_id,payload) VALUES('t3','node.prompt','s1','op-0000000000000001','{"text":"hi"}')`,
+		`INSERT INTO events(ts,type,session_id,correlation_id,payload) VALUES('t4','node.abort','s1','op-0000000000000002','{}')`,
+		`PRAGMA user_version = 2`)
+	for _, q := range qs {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// rawRows reads every column of every row, NULLs spelled out by quote(), so two reads are
+// equal only when the rows are byte for byte equal.
+func rawRows(t *testing.T, db *sql.DB) [][8]string {
+	t.Helper()
+	rows, err := db.Query(`SELECT seq,ts,type,quote(project_id),quote(session_id),quote(correlation_id),quote(causation_id),payload FROM events ORDER BY seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out [][8]string
+	for rows.Next() {
+		var r [8]string
+		if err := rows.Scan(&r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7]); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestUpgradeFromV2WithRows is spec scenarios "Upgrade with rows", "Fresh database converges"
+// and "Only 003 is new": a v2 database with rows gains 003 and nothing else.
+func TestUpgradeFromV2WithRows(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "v2.db")
+	v2db(t, path)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := rawRows(t, raw)
+	raw.Close()
+	if len(before) != 4 {
+		t.Fatalf("fixture has %d rows, want 4", len(before))
+	}
+
+	s := open(t, path)
+	if v := userVersion(t, s); v != 3 {
+		t.Fatalf("user_version = %d after the upgrade, want 3", v)
+	}
+	if !hasObject(t, s, "ux_idem_key") {
+		t.Fatal("003 did not run: ux_idem_key missing")
+	}
+	if after := rawRows(t, s.db); !reflect.DeepEqual(before, after) {
+		t.Fatalf("existing rows changed:\nbefore %q\nafter  %q", before, after)
+	}
+	// keyless and keyed appends keep working on the upgraded database
+	put(t, s, "node.prompt", "s1", "op-0000000000000003", `{"text":"again"}`)
+	put(t, s, "node.prompt", "s1", "op-0000000000000004", `{"text":"keyed","idempotency_key":"k1"}`)
+	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "node.prompt", Payload: []byte(`{"idempotency_key":"k1"}`)}); !errors.Is(err, ErrUnique) {
+		t.Fatalf("duplicate key on an upgraded database: %v, want ErrUnique", err)
+	}
+
+	fresh := open(t, filepath.Join(dir, "new.db"))
+	for i := 0; i < 2; i++ { // so both databases carry sqlite_sequence
+		put(t, fresh, "x", "", "", `{}`)
+	}
+	if a, b := schemaOf(t, fresh), schemaOf(t, s); !reflect.DeepEqual(a, b) {
+		t.Fatalf("fresh and upgraded schemas differ:\nfresh:\n%s\n\nupgraded:\n%s", dumpSchema(a), dumpSchema(b))
+	}
+}
+
+// TestOldMigrationsUnchanged is spec scenario "Files untouched": 001 and 002 are already
+// applied to existing databases, so their bytes are frozen. The constants are the sha256 of
+// the files as of release 209c5fb (git show, raw bytes).
+func TestOldMigrationsUnchanged(t *testing.T) {
+	for f, want := range map[string]string{
+		"001_init.sql":                "14327a4e5341ee20606a1cd9afefbf5937a32fac6d517ca88450093d3367a6c8",
+		"002_scope_perm_resolved.sql": "bf4b2cab7fa6a1358684b03ffe39776085644406c87fa75df59f661fdfb5b4dd",
+	} {
+		body, err := migrations.ReadFile("migrations/" + f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum := sha256.Sum256(body); hex.EncodeToString(sum[:]) != want {
+			t.Errorf("%s changed: sha256 %x, want %s", f, sum, want)
+		}
+	}
+}
+
+// TestNoReapplication: a v3 database is left alone on reopen.
 func TestNoReapplication(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.db")
 	s := open(t, path)
@@ -956,5 +1075,135 @@ func TestSessionStatus(t *testing.T) {
 	}
 	if asOf, got, err := open(t, ":memory:").SessionStatus(ctx); err != nil || asOf != 0 || got == nil || len(got) != 0 {
 		t.Fatalf("empty: %d %v %v", asOf, got, err)
+	}
+}
+
+// --- idempotency key (spec: event-log / Idempotency index, Read by idempotency key) ---
+
+// putSeq is put returning the new row's seq.
+func putSeq(t *testing.T, s *Store, typ, sid, corr, payload string) int64 {
+	t.Helper()
+	seq, err := s.Append(ctx, nil, Event{TS: "t", Type: typ, SessionID: sid, CorrelationID: corr, Payload: []byte(payload)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return seq
+}
+
+// TestFindByIdempotencyKey: the origin row of a key, whatever its type; a key nobody used,
+// the empty key, a different case, a prefix and a key nested deeper in the payload are all
+// "not found" with a nil error.
+func TestFindByIdempotencyKey(t *testing.T) {
+	s := open(t, ":memory:")
+	putSeq(t, s, "x", "", "", `{}`) // a keyless row first, so "first row" is never the answer
+	req := putSeq(t, s, "command.transitioned", "s1", "cmd-1", `{"command_id":"cmd-1","state":"REQUESTED","idempotency_key":"k-req"}`)
+	prompt := putSeq(t, s, "node.prompt", "s1", "op-0000000000000001", `{"text":"hi","idempotency_key":"k-prompt"}`)
+	abort := putSeq(t, s, "node.abort", "s2", "op-0000000000000002", `{"idempotency_key":"k-abort"}`)
+	putSeq(t, s, "node.error", "s1", "op-0000000000000001", `{"error":"boom"}`)
+	putSeq(t, s, "provider.permission.asked", "s1", "", `{"raw":{"idempotency_key":"k-nested"}}`)
+	for _, c := range []struct {
+		key  string
+		seq  int64
+		typ  string
+		sid  string
+		corr string
+	}{
+		{"k-req", req, "command.transitioned", "s1", "cmd-1"},
+		{"k-prompt", prompt, "node.prompt", "s1", "op-0000000000000001"},
+		{"k-abort", abort, "node.abort", "s2", "op-0000000000000002"},
+	} {
+		got, ok, err := s.FindByIdempotencyKey(ctx, c.key)
+		if err != nil || !ok || got.Seq != c.seq || got.Type != c.typ || got.SessionID != c.sid || got.CorrelationID != c.corr {
+			t.Fatalf("%s: got %+v ok=%v err=%v, want seq %d %s", c.key, got, ok, err, c.seq, c.typ)
+		}
+		if !strings.Contains(string(got.Payload), `"idempotency_key":"`+c.key+`"`) {
+			t.Fatalf("%s: payload %s", c.key, got.Payload)
+		}
+	}
+	for _, key := range []string{"unknown", "", "K-REQ", "k-re", "k-req ", "k-nested"} {
+		got, ok, err := s.FindByIdempotencyKey(ctx, key)
+		if err != nil || ok || got.Seq != 0 {
+			t.Fatalf("%q: got %+v ok=%v err=%v, want not found", key, got, ok, err)
+		}
+	}
+}
+
+// TestIdempotencyKeyUnique: a second row with a used key is ErrUnique, alone and inside a
+// transaction (which then leaves no row); rows without a key never collide. The empty string
+// IS a key to the index, which is why writers omit the field instead of writing "".
+func TestIdempotencyKeyUnique(t *testing.T) {
+	s := open(t, ":memory:")
+	// the duplicate differs from the first row in everything but the key (type, ts, session)
+	appendKey := func(tx *sql.Tx, key string) error {
+		_, err := s.Append(ctx, tx, Event{TS: "t2", Type: "node.abort", SessionID: "s9", Payload: []byte(`{"idempotency_key":"` + key + `"}`)})
+		return err
+	}
+	dup := func(tx *sql.Tx) error { return appendKey(tx, "k1") }
+	put(t, s, "node.prompt", "s1", "op-1", `{"text":"hi","idempotency_key":"k1"}`)
+	if err := dup(nil); !errors.Is(err, ErrUnique) {
+		t.Fatalf("autocommit duplicate: %v, want ErrUnique", err)
+	}
+	if h, _ := s.Head(ctx); h != 1 {
+		t.Fatalf("head %d after a rejected duplicate, want 1", h)
+	}
+
+	tx, err := s.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append(ctx, tx, Event{TS: "t", Type: "x", Payload: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dup(tx); !errors.Is(err, ErrUnique) {
+		t.Fatalf("in-tx duplicate: %v, want ErrUnique", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := s.Head(ctx); h != 1 {
+		t.Fatalf("head %d after the rolled-back tx, want 1: it left a row", h)
+	}
+
+	put(t, s, "node.prompt", "s1", "op-2", `{"text":"hi","idempotency_key":"k2"}`) // another key
+	put(t, s, "node.prompt", "s1", "op-3", `{"text":"hi","idempotency_key":"K1"}`) // case differs
+	for i := 0; i < 5; i++ {
+		put(t, s, "x", "", "", `{}`)
+		put(t, s, "x", "", "", `{"idempotency_key":null}`)
+	}
+	if err := appendKey(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendKey(nil, ""); !errors.Is(err, ErrUnique) {
+		t.Fatalf("two empty-string keys: %v, want ErrUnique (writers must omit the field)", err)
+	}
+	if h, _ := s.Head(ctx); h != 14 {
+		t.Fatalf("head %d, want 14 (k1 + k2 + K1 + 10 keyless + empty key)", h)
+	}
+}
+
+// TestFindByIdempotencyKeyPlan: the lookup is a SEARCH on ux_idem_key, never a table scan
+// (an aliased scan reads "SCAN x", so any SCAN step fails).
+func TestFindByIdempotencyKeyPlan(t *testing.T) {
+	got := plan(t, open(t, ":memory:"), qByKey, "k")
+	t.Logf("plan: %q", got)
+	indexed := false
+	for _, d := range got {
+		indexed = indexed || (strings.HasPrefix(d, "SEARCH") && strings.Contains(d, "ux_idem_key"))
+		if strings.HasPrefix(d, "SCAN") {
+			t.Errorf("unexpected scan: %q", d)
+		}
+	}
+	if !indexed {
+		t.Fatalf("plan is not a SEARCH on ux_idem_key: %q", got)
+	}
+}
+
+// TestIdempotencyIndexShape: ux_idem_key is UNIQUE and partial (keyless rows are not indexed),
+// read back from SQLite's own catalogue rather than from the migration text.
+func TestIdempotencyIndexShape(t *testing.T) {
+	var unique, partial int
+	err := open(t, ":memory:").db.QueryRow(`SELECT "unique", partial FROM pragma_index_list('events') WHERE name='ux_idem_key'`).Scan(&unique, &partial)
+	if err != nil || unique != 1 || partial != 1 {
+		t.Fatalf("ux_idem_key unique=%d partial=%d err=%v, want a unique partial index", unique, partial, err)
 	}
 }

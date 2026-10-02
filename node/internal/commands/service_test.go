@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,7 +52,8 @@ func auditLog(t *testing.T, st *events.Store) {
 
 // auditProblems lists the rows that break the invariant: provider telemetry carries no ids, a
 // command row cites an earlier row, node.prompt / node.abort open an operation (an op- id, no
-// cause) and a node.error closes one (the same op id, citing the node.prompt / node.abort row).
+// cause) and a node.error closes one (the same op id, citing the node.prompt / node.abort row). An
+// idempotency_key appears only on an operation's first row: REQUESTED, node.prompt or node.abort.
 func auditProblems(st *events.Store) (out []string) {
 	evs, err := st.Read(ctx, 0)
 	if err != nil { // ponytail: a store the test closed cannot be read back, so it goes unaudited
@@ -59,6 +64,17 @@ func auditProblems(st *events.Store) (out []string) {
 		bySeq[e.Seq] = e
 	}
 	for _, e := range evs {
+		// A key lives on an operation's first row only: a REQUESTED command row, node.prompt or
+		// node.abort. A separate if, so a row can break this rule and one below.
+		var k struct {
+			Key   string `json:"idempotency_key"`
+			State State  `json:"state"`
+		}
+		decoded := json.Unmarshal(e.Payload, &k) == nil
+		first := e.Type == "node.prompt" || e.Type == "node.abort" || (e.Type == transitioned && k.State == Requested)
+		if decoded && k.Key != "" && !first {
+			out = append(out, fmt.Sprintf("seq %d %s carries idempotency_key; only an operation's first row may", e.Seq, e.Type))
+		}
 		switch {
 		case e.Type == "node.prompt" || e.Type == "node.abort":
 			if !opIDRe.MatchString(e.CorrelationID) || e.CausationID != 0 {
@@ -303,9 +319,26 @@ func TestAuditFindsBrokenRows(t *testing.T) {
 	row("node.error", opA, 22, "")                   // 27 cites a node.error, not an operation
 	row("node.error", opB, 21, "")                   // 28 ok: cites its node.abort
 	row("node.error", opB, 30, "")                   // 29 cites a later row
+	// An idempotency_key belongs on an operation's first row only. Each key is distinct because
+	// ux_idem_key is live here, and each row breaks no other rule.
+	const opC, opD = "op-cccccccccccccccc", "op-dddddddddddddddd"
+	rowK := func(typ, corr string, cause int64, s State, key string) {
+		b, _ := json.Marshal(payload{CommandID: "c2", State: s, IdempotencyKey: key})
+		if _, err := st.Append(ctx, nil, events.Event{TS: "t", Type: typ, SessionID: "s1", CorrelationID: corr, CausationID: cause, Payload: b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rowK(transitioned, "c2", 1, Requested, "k1")     // 30 ok: a command's first row
+	rowK(transitioned, "c2", 30, Accepted, "k2")     // 31 key on a later command row
+	rowK("node.prompt", opC, 0, "", "k3")            // 32 ok: a prompt's first row
+	rowK("node.abort", opD, 0, "", "k4")             // 33 ok: an abort's first row
+	rowK("node.error", opC, 32, "", "k5")            // 34 key on the row that closes an operation
+	rowK("provider.session.status", "", 0, "", "k6") // 35 key on provider telemetry
+	rowK(transitioned, "c2", 30, Cancelled, "k7")    // 36 key on a cancellation
 	got := auditProblems(st)
 	wantSeqs := []string{"seq 2 ", "seq 3 ", "seq 5 ", "seq 6 ", "seq 7 ", "seq 9 ", "seq 10 ", "seq 11 ", "seq 12 ", "seq 14 ",
-		"seq 17 ", "seq 18 ", "seq 19 ", "seq 20 ", "seq 23 ", "seq 24 ", "seq 25 ", "seq 26 ", "seq 27 ", "seq 29 "}
+		"seq 17 ", "seq 18 ", "seq 19 ", "seq 20 ", "seq 23 ", "seq 24 ", "seq 25 ", "seq 26 ", "seq 27 ", "seq 29 ",
+		"seq 31 ", "seq 34 ", "seq 35 ", "seq 36 "}
 	for i, seq := range wantSeqs {
 		if i >= len(got) || !strings.HasPrefix(got[i], seq) {
 			t.Fatalf("problems %q, want exactly rows %s", got, wantSeqs)
@@ -1212,12 +1245,20 @@ func TestProviderTimeoutStartsAfterLock(t *testing.T) {
 // busy), and the log holds the asked row plus one transition per state in the chain.
 func crashThrough(t *testing.T, svc *Service, f *fake.Fake, pid string, chain ...State) string {
 	t.Helper()
+	return crashThroughKeyed(t, svc, f, pid, "", chain...)
+}
+
+// crashThroughKeyed is crashThrough with key written on the FIRST row of the chain, as ApproveKeyed
+// writes it on REQUESTED: start the chain at Requested, because the audit rejects a key anywhere
+// else. key "" writes none.
+func crashThroughKeyed(t *testing.T, svc *Service, f *fake.Fake, pid, key string, chain ...State) string {
+	t.Helper()
 	f.Ask("s1", pid)
 	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: pid}); err != nil {
 		t.Fatal(err)
 	}
 	id := "cmd-" + pid
-	stepAll(t, svc, &cmd{payload: payload{CommandID: id, Kind: kind, PermissionID: pid, Reply: provider.Once}, session: "s1"}, chain)
+	stepChain(t, svc, &cmd{payload: payload{CommandID: id, Kind: kind, PermissionID: pid, Reply: provider.Once}, session: "s1"}, key, chain)
 	return id
 }
 
@@ -1225,13 +1266,23 @@ func crashThrough(t *testing.T, svc *Service, f *fake.Fake, pid string, chain ..
 // row of its permission (read outside a transaction), each later one the previous row.
 func stepAll(t *testing.T, svc *Service, c *cmd, chain []State) {
 	t.Helper()
+	stepChain(t, svc, c, "", chain)
+}
+
+// stepChain is stepAll writing key (when not "") on the first row only, through mod.
+func stepChain(t *testing.T, svc *Service, c *cmd, key string, chain []State) {
+	t.Helper()
 	asked, ok, err := svc.store.FindByPermission(ctx, "provider.permission.asked", c.PermissionID)
 	if err != nil || !ok {
 		t.Fatalf("no permission.asked row for %s: ok=%v err=%v", c.PermissionID, ok, err)
 	}
 	cause := asked.Seq
-	for _, to := range chain {
-		if err := svc.step(ctx, nil, c, to, cause, nil); err != nil {
+	for i, to := range chain {
+		var mod func(*payload)
+		if i == 0 && key != "" {
+			mod = func(p *payload) { p.IdempotencyKey = key }
+		}
+		if err := svc.step(ctx, nil, c, to, cause, mod); err != nil {
 			t.Fatal(err)
 		}
 		cause = c.lastSeq
@@ -2567,5 +2618,1128 @@ func TestRecoveryTruthQueryDeadlines(t *testing.T) {
 	}
 	for _, name := range []string{"UnresolvedPermissions", "SessionStatusMap"} {
 		d.wantWindow(t, name, 9*time.Second, 10*time.Second) // RecoveryTimeout, not ProviderTimeout
+	}
+}
+
+// --- idempotency keys (p1-idempotency, batch A2a) ----------------------------
+
+// noWrite snapshots the whole log (head, row count) and the Changed channel; the returned func
+// fails t when anything was written since or a waiter woke.
+func noWrite(t *testing.T, st *events.Store) func() {
+	t.Helper()
+	head, err := st.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	woken := st.Changed()
+	return func() {
+		t.Helper()
+		h, _ := st.Head(ctx)
+		now, _ := st.Read(ctx, 0)
+		if h != head || len(now) != len(all) {
+			t.Fatalf("the call wrote rows: head %d -> %d, rows %d -> %d", head, h, len(all), len(now))
+		}
+		if isClosed(woken) {
+			t.Fatal("the call woke a Changed waiter")
+		}
+	}
+}
+
+// keyHolders lists every row whose payload carries idempotency_key (even an empty one), in log
+// order, as "type[:state]=key".
+func keyHolders(t *testing.T, st *events.Store) (out []string) {
+	t.Helper()
+	evs, err := st.Read(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		var p struct {
+			Key   *string `json:"idempotency_key"`
+			State State   `json:"state"`
+		}
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Key == nil {
+			continue
+		}
+		row := e.Type
+		if e.Type == transitioned {
+			row += ":" + string(p.State)
+		}
+		out = append(out, row+"="+*p.Key)
+	}
+	return out
+}
+
+func wantKeyHolders(t *testing.T, st *events.Store, want ...string) {
+	t.Helper()
+	if got := keyHolders(t, st); !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows carrying idempotency_key\n got %v\nwant %v", got, want)
+	}
+}
+
+// A key lives on an operation's first row and nowhere else, whichever writer adds the later
+// rows: step clears it before mod, so a row loaded from the log never re-emits it.
+func TestKeyedCommandEveryWriter(t *testing.T) {
+	const first = "command.transitioned:"
+	t.Run("ingest SUCCEEDED", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThroughKeyed(t, svc, f, "p1", "K1", toAck...)
+		if err := svc.Ingest(ctx, statusEvent("s1", "idle")); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged, Executing, Succeeded)
+		wantKeyHolders(t, st, first+"REQUESTED=K1")
+	})
+	t.Run("ingest session.error FAILED", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThroughKeyed(t, svc, f, "p1", "K1", toAck...)
+		boom := provider.Event{Type: provider.SessionError, SessionID: "s1", Raw: []byte(`{"error":{"data":{"message":"boom"}}}`)}
+		if err := svc.Ingest(ctx, boom); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged, Failed)
+		wantKeyHolders(t, st, first+"REQUESTED=K1")
+	})
+	t.Run("recovery interrupted", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThroughKeyed(t, svc, f, "p1", "K1", Requested, Accepted, Dispatched)
+		if err := svc.RunRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Failed)
+		wantKeyHolders(t, st, first+"REQUESTED=K1")
+	})
+	t.Run("recovery idle", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThroughKeyed(t, svc, f, "p1", "K1", Requested, Accepted, Dispatched)
+		f.ResolveExternally("p1")
+		idleAt(f, "s1")
+		if err := svc.RunRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged, Executing, Succeeded)
+		wantKeyHolders(t, st, first+"REQUESTED=K1")
+	})
+	t.Run("keyless Abort cancels a keyed command", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThroughKeyed(t, svc, f, "p1", "K1", Requested)
+		if err := svc.Abort(ctx, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Cancelled)
+		wantKeyHolders(t, st, first+"REQUESTED=K1")
+	})
+	t.Run("keyed abort over keyed command", func(t *testing.T) { // the key lands on node.abort, never on CANCELLED
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThroughKeyed(t, svc, f, "p1", "K1", Requested)
+		abortKeyed(t, svc, "K2", "s1")
+		wantTrail(t, st, id, Requested, Cancelled)
+		wantKeyHolders(t, st, first+"REQUESTED=K1", "node.abort=K2")
+	})
+	t.Run("keyless command", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		crashThrough(t, svc, f, "p1", toAck...)
+		if err := svc.Ingest(ctx, statusEvent("s1", "idle")); err != nil {
+			t.Fatal(err)
+		}
+		wantKeyHolders(t, st) // no key anywhere, not even an empty one
+	})
+}
+
+func ask(t *testing.T, svc *Service, sid, pid string) {
+	t.Helper()
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: sid, PermissionID: pid}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func approveKeyed(t *testing.T, svc *Service, key, pid string, r provider.Reply) (id string, replayed bool) {
+	t.Helper()
+	id, replayed, err := svc.ApproveKeyed(ctx, key, pid, r)
+	if err != nil {
+		t.Fatalf("ApproveKeyed(%q, %q, %s): %v", key, pid, r, err)
+	}
+	return id, replayed
+}
+
+// quiet is a fake whose replies release no events, so a command stays where the call left it.
+func quiet() *fake.Fake {
+	f := fake.New()
+	f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, nil }
+	return f
+}
+
+const reqK1 = "command.transitioned:REQUESTED=K1"
+
+// The same key and parameters again is the same request: no row, no provider call, the first
+// command's id, replayed=true.
+func TestApproveReplay(t *testing.T) {
+	t.Run("exact replay", func(t *testing.T) {
+		f := quiet()
+		svc, st := newService(t, f)
+		ask(t, svc, "s1", "p1")
+		id, replayed := approveKeyed(t, svc, "K1", "p1", provider.Once)
+		if replayed {
+			t.Fatal("the first call reported a replay")
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged)
+		wantKeyHolders(t, st, reqK1)
+		check := noWrite(t, st)
+		id2, replayed := approveKeyed(t, svc, "K1", "p1", provider.Once)
+		check()
+		if id2 != id || !replayed {
+			t.Fatalf("replay = (%s, %v), want (%s, true)", id2, replayed, id)
+		}
+		if len(f.Calls) != 1 {
+			t.Fatalf("provider calls %+v, want the one reply of the first call", f.Calls)
+		}
+	})
+	t.Run("current not frozen", func(t *testing.T) {
+		f := quiet()
+		svc, st := newService(t, f)
+		ask(t, svc, "s1", "p1")
+		id, _ := approveKeyed(t, svc, "K1", "p1", provider.Once)
+		if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionReplied, SessionID: "s1", PermissionID: "p1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Ingest(ctx, statusEvent("s1", "idle")); err != nil {
+			t.Fatal(err)
+		}
+		wantState(t, st, id, Succeeded)
+		check := noWrite(t, st)
+		id2, replayed := approveKeyed(t, svc, "K1", "p1", provider.Once)
+		check()
+		if id2 != id || !replayed {
+			t.Fatalf("replay = (%s, %v), want (%s, true)", id2, replayed, id)
+		}
+		wantState(t, st, id2, Succeeded) // what the caller reads next is the current state, not ACKNOWLEDGED
+	})
+	t.Run("long ago", func(t *testing.T) { // the lookup is the index, not a window over recent rows
+		f := quiet()
+		svc, st := newService(t, f)
+		ask(t, svc, "s1", "p1")
+		id, _ := approveKeyed(t, svc, "K1", "p1", provider.Once)
+		svc.clock = time.Now
+		for range 2100 {
+			if err := svc.Ingest(ctx, statusEvent("s9", "busy")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check := noWrite(t, st)
+		id2, replayed := approveKeyed(t, svc, "K1", "p1", provider.Once)
+		check()
+		if id2 != id || !replayed {
+			t.Fatalf("replay = (%s, %v), want (%s, true)", id2, replayed, id)
+		}
+	})
+}
+
+// A key outlives the process: it lives in the log, so a new Service over the same file replays.
+func TestApproveReplayAfterRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.db")
+	f := quiet()
+	open := func() (*Service, *events.Store) {
+		t.Helper()
+		st, err := events.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		t.Cleanup(func() { auditLog(t, st) })
+		return New(st, f, func() time.Time { return time.Unix(0, 0) }), st
+	}
+	svc, st := open()
+	ask(t, svc, "s1", "p1")
+	id, _ := approveKeyed(t, svc, "K1", "p1", provider.Once)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	svc2, st2 := open()
+	check := noWrite(t, st2)
+	id2, replayed := approveKeyed(t, svc2, "K1", "p1", provider.Once)
+	check()
+	if id2 != id || !replayed || len(f.Calls) != 1 {
+		t.Fatalf("replay after restart = (%s, %v) with %d provider calls, want (%s, true) and 1", id2, replayed, len(f.Calls), id)
+	}
+}
+
+// The same key with another reply or another permission is a different request: it is refused
+// without a row, without a provider call, and without naming the key.
+func TestApproveReplayConflict(t *testing.T) {
+	const key = "secret-key-77"
+	for name, c := range map[string]struct {
+		pid string
+		r   provider.Reply
+	}{"other reply": {"p1", provider.Reject}, "other permission": {"p2", provider.Once},
+		"unknown permission": {"p-unknown", provider.Once}} { // the key is checked before the permission, so this is 422, not 404
+		t.Run(name, func(t *testing.T) {
+			f := quiet()
+			svc, st := newService(t, f)
+			ask(t, svc, "s1", "p1")
+			ask(t, svc, "s1", "p2")
+			approveKeyed(t, svc, key, "p1", provider.Once)
+			check := noWrite(t, st)
+			id, replayed, err := svc.ApproveKeyed(ctx, key, c.pid, c.r)
+			check()
+			if !errors.Is(err, ErrIdempotencyConflict) || id != "" || replayed {
+				t.Fatalf("ApproveKeyed = (%q, %v, %v), want ErrIdempotencyConflict and nothing else", id, replayed, err)
+			}
+			if strings.Contains(err.Error(), key) {
+				t.Fatalf("the error names the key: %v", err)
+			}
+			if len(f.Calls) != 1 {
+				t.Fatalf("provider calls %+v, want only the first call's reply", f.Calls)
+			}
+		})
+	}
+}
+
+// A key stored by another kind of operation is a conflict even when its parameters would match:
+// the row's type alone decides, so the fixtures carry the permission and reply on purpose.
+func TestApproveReplayConflictOtherKind(t *testing.T) {
+	for _, typ := range []string{"node.prompt", "node.abort"} {
+		t.Run(typ, func(t *testing.T) {
+			f := quiet()
+			svc, st := newService(t, f)
+			ask(t, svc, "s1", "p1")
+			b := `{"session_id":"s1","permission_id":"p1","reply":"once","idempotency_key":"K1"}`
+			if _, err := st.Append(ctx, nil, events.Event{TS: "t", Type: typ, SessionID: "s1", CorrelationID: "op-0123456789abcdef", Payload: []byte(b)}); err != nil {
+				t.Fatal(err)
+			}
+			check := noWrite(t, st)
+			if id, replayed, err := svc.ApproveKeyed(ctx, "K1", "p1", provider.Once); !errors.Is(err, ErrIdempotencyConflict) || id != "" || replayed {
+				t.Fatalf("ApproveKeyed = (%q, %v, %v), want ErrIdempotencyConflict", id, replayed, err)
+			}
+			check()
+			if len(f.Calls) != 0 {
+				t.Fatalf("provider calls %+v, want none", f.Calls)
+			}
+		})
+	}
+}
+
+// A replay of a command that FAILED reports that outcome and retries nothing; a new key is how
+// the caller asks again, and that one reaches the provider.
+func TestApproveReplayFailed(t *testing.T) {
+	f := fake.New()
+	f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, errors.New("provider 500") }
+	svc, st := newService(t, f)
+	ask(t, svc, "s1", "p1")
+	id, _ := approveKeyed(t, svc, "K1", "p1", provider.Once)
+	wantTrail(t, st, id, Requested, Accepted, Dispatched, Failed)
+	check := noWrite(t, st)
+	id2, replayed := approveKeyed(t, svc, "K1", "p1", provider.Once)
+	check()
+	if id2 != id || !replayed || len(f.Calls) != 1 {
+		t.Fatalf("replay = (%s, %v) with %d provider calls, want the FAILED (%s, true) and no retry", id2, replayed, len(f.Calls), id)
+	}
+	wantState(t, st, id2, Failed)
+	f.OnReply = func(fake.Call) ([]provider.Event, error) { return nil, nil }
+	id3, replayed := approveKeyed(t, svc, "K2", "p1", provider.Once)
+	if id3 == id || replayed || len(f.Calls) != 2 {
+		t.Fatalf("new key = (%s, %v) with %d provider calls, want a new command and a second reply", id3, replayed, len(f.Calls))
+	}
+	wantTrail(t, st, id3, Requested, Accepted, Dispatched, Acknowledged)
+	wantKeyHolders(t, st, reqK1, "command.transitioned:REQUESTED=K2")
+}
+
+// A command REJECTED already_resolved replays as that same outcome, writing nothing.
+func TestApproveReplayRejected(t *testing.T) {
+	f := quiet()
+	svc, st := newService(t, f)
+	ask(t, svc, "s1", "p1")
+	if _, err := svc.Approve(ctx, "p1", provider.Once); err != nil { // the live winner
+		t.Fatal(err)
+	}
+	id, _ := approveKeyed(t, svc, "K1", "p1", provider.Once)
+	wantTrail(t, st, id, Requested, Rejected)
+	check := noWrite(t, st)
+	id2, replayed := approveKeyed(t, svc, "K1", "p1", provider.Once)
+	check()
+	if id2 != id || !replayed || len(f.Calls) != 1 {
+		t.Fatalf("replay = (%s, %v) with %d provider calls, want (%s, true) and the winner's single reply", id2, replayed, len(f.Calls), id)
+	}
+	if p := latestPayload(t, st, id); p.State != Rejected || p.Reason != "already_resolved" {
+		t.Fatalf("latest %+v, want REJECTED already_resolved", p)
+	}
+}
+
+// An unknown permission is a 404 that writes nothing, so it does not spend the key: the same
+// key works once the permission exists.
+func TestApproveUnknownPermissionKeepsKey(t *testing.T) {
+	f := quiet()
+	svc, st := newService(t, f)
+	check := noWrite(t, st)
+	if _, replayed, err := svc.ApproveKeyed(ctx, "K1", "p1", provider.Once); !errors.Is(err, ErrUnknownPermission) || replayed {
+		t.Fatalf("ApproveKeyed = (%v, %v), want ErrUnknownPermission", replayed, err)
+	}
+	check()
+	ask(t, svc, "s1", "p1")
+	id, replayed := approveKeyed(t, svc, "K1", "p1", provider.Once)
+	if replayed {
+		t.Fatal("the first real call reported a replay")
+	}
+	wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged)
+	wantKeyHolders(t, st, reqK1)
+}
+
+// gated is a provider whose ReplyPermission announces itself on entered and then blocks until
+// release is closed, so a test can hold a call inside the provider.
+type gated struct {
+	*fake.Fake
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g gated) ReplyPermission(c context.Context, sid, pid string, r provider.Reply) error {
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	<-g.release
+	return g.Fake.ReplyPermission(c, sid, pid, r)
+}
+
+// together runs f(0..n-1) on n goroutines released at the same instant and waits for all of them.
+func together(n int, f func(i int)) {
+	var ready, done sync.WaitGroup
+	ready.Add(n)
+	done.Add(n)
+	start := make(chan struct{})
+	for i := range n {
+		go func() {
+			defer done.Done()
+			ready.Done() // not deferred: the barrier must open before f
+			<-start
+			f(i)
+		}()
+	}
+	ready.Wait()
+	close(start)
+	done.Wait()
+}
+
+// Eight callers released together with one key make one command: one REQUESTED row carrying the
+// key, one provider reply, one non-replay, and the same id everywhere.
+func TestApproveConcurrentSameKey(t *testing.T) {
+	t.Run("eight at once", func(t *testing.T) {
+		f := quiet()
+		var reached atomic.Int32
+		svc, st := newService(t, probe{Fake: f, onReply: func() { reached.Add(1) }})
+		ask(t, svc, "s1", "p1")
+		const n = 8
+		ids, replays, errs := make([]string, n), make([]bool, n), make([]error, n)
+		together(n, func(i int) { ids[i], replays[i], errs[i] = svc.ApproveKeyed(ctx, "K1", "p1", provider.Once) })
+		firsts := 0
+		for i := range n {
+			if errs[i] != nil || ids[i] != ids[0] {
+				t.Fatalf("caller %d = (%s, %v), want the id %s and no error", i, ids[i], errs[i], ids[0])
+			}
+			if !replays[i] {
+				firsts++
+			}
+		}
+		if firsts != 1 || reached.Load() != 1 {
+			t.Fatalf("%d non-replayed calls and %d provider replies, want exactly 1 of each", firsts, reached.Load())
+		}
+		wantKeyHolders(t, st, reqK1)
+		wantTrail(t, st, ids[0], Requested, Accepted, Dispatched, Acknowledged)
+	})
+	t.Run("duplicate waits for in-flight provider call", func(t *testing.T) {
+		g := gated{quiet(), make(chan struct{}, 1), make(chan struct{})}
+		svc, st := newService(t, g)
+		ask(t, svc, "s1", "p1")
+		type res struct {
+			id       string
+			replayed bool
+			err      error
+		}
+		first, second := make(chan res, 1), make(chan res, 1)
+		go func() { id, r, err := svc.ApproveKeyed(ctx, "K1", "p1", provider.Once); first <- res{id, r, err} }()
+		select { // the original is inside the provider, holding mu
+		case <-g.entered:
+		case r := <-first:
+			t.Fatalf("the original returned without reaching the provider: %+v", r)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the original never reached the provider")
+		}
+		go func() { id, r, err := svc.ApproveKeyed(ctx, "K1", "p1", provider.Once); second <- res{id, r, err} }()
+		select {
+		case r := <-second:
+			t.Fatalf("the duplicate returned while the original was in the provider: %+v", r)
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(g.release)
+		a, b := <-first, <-second
+		if a.err != nil || b.err != nil || a.replayed || !b.replayed || a.id != b.id {
+			t.Fatalf("original %+v, duplicate %+v, want the same id, the duplicate a replay, no error", a, b)
+		}
+		if len(g.Calls) != 1 {
+			t.Fatalf("provider calls %+v, want exactly one", g.Calls)
+		}
+		wantKeyHolders(t, st, reqK1)
+		wantTrail(t, st, a.id, Requested, Accepted, Dispatched, Acknowledged)
+	})
+}
+
+// One key, two replies, released together: one wins and stores its parameters; its group replays
+// the one command and the other group is refused.
+func TestApproveConcurrentSameKeyDifferentParams(t *testing.T) {
+	f := quiet()
+	var reached atomic.Int32
+	svc, st := newService(t, probe{Fake: f, onReply: func() { reached.Add(1) }})
+	ask(t, svc, "s1", "p1")
+	replies := []provider.Reply{provider.Once, provider.Once, provider.Once, provider.Once,
+		provider.Reject, provider.Reject, provider.Reject, provider.Reject}
+	ids, replays, errs := make([]string, len(replies)), make([]bool, len(replies)), make([]error, len(replies))
+	together(len(replies), func(i int) { ids[i], replays[i], errs[i] = svc.ApproveKeyed(ctx, "K1", "p1", replies[i]) })
+	wantKeyHolders(t, st, reqK1)
+	row, ok, err := st.FindByIdempotencyKey(ctx, "K1")
+	if err != nil || !ok {
+		t.Fatalf("no origin row: ok=%v err=%v", ok, err)
+	}
+	var won payload
+	if err := json.Unmarshal(row.Payload, &won); err != nil {
+		t.Fatal(err)
+	}
+	firsts := 0
+	for i, r := range replies {
+		if r != won.Reply {
+			if !errors.Is(errs[i], ErrIdempotencyConflict) || ids[i] != "" {
+				t.Fatalf("caller %d (%s, lost) = (%q, %v), want ErrIdempotencyConflict", i, r, ids[i], errs[i])
+			}
+			continue
+		}
+		if errs[i] != nil || ids[i] != row.CorrelationID {
+			t.Fatalf("caller %d (%s, won) = (%q, %v), want the winner's id %s", i, r, ids[i], errs[i], row.CorrelationID)
+		}
+		if !replays[i] {
+			firsts++
+		}
+	}
+	if firsts != 1 || reached.Load() != 1 {
+		t.Fatalf("%d non-replayed calls and %d provider replies, want exactly 1 of each", firsts, reached.Load())
+	}
+}
+
+// --- idempotency guards (p1-idempotency, batch A2b) --------------------------
+
+// A replay and a refused request write nothing: the whole log (head and row count) and the Changed
+// channel are the same afterwards, and the provider hears nothing more.
+func TestReplayWritesNothing(t *testing.T) {
+	for name, c := range map[string]struct {
+		key, pid string
+		r        provider.Reply
+		want     error // nil = a replay
+	}{
+		"replay":                 {"K1", "p1", provider.Once, nil},
+		"conflicting reply":      {"K1", "p1", provider.Reject, ErrIdempotencyConflict},
+		"conflicting permission": {"K1", "p2", provider.Once, ErrIdempotencyConflict},
+		"conflicting kind":       {"K9", "p1", provider.Once, ErrIdempotencyConflict}, // K9 belongs to a node.prompt row
+		"unknown permission":     {"K2", "p-unknown", provider.Once, ErrUnknownPermission},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var reached atomic.Int32 // counts attempts, which the fake's own call log hides for a resolved permission
+			svc, st := newService(t, probe{Fake: quiet(), onReply: func() { reached.Add(1) }})
+			ask(t, svc, "s1", "p1")
+			ask(t, svc, "s1", "p2")
+			approveKeyed(t, svc, "K1", "p1", provider.Once)
+			b := `{"session_id":"s1","permission_id":"p1","reply":"once","idempotency_key":"K9"}`
+			if _, err := st.Append(ctx, nil, events.Event{TS: "t", Type: "node.prompt", SessionID: "s1", CorrelationID: "op-0123456789abcdef", Payload: []byte(b)}); err != nil {
+				t.Fatal(err)
+			}
+			check := noWrite(t, st)
+			_, replayed, err := svc.ApproveKeyed(ctx, c.key, c.pid, c.r)
+			check()
+			if !errors.Is(err, c.want) || replayed != (c.want == nil) {
+				t.Fatalf("ApproveKeyed = (replayed %v, %v), want error %v", replayed, err, c.want)
+			}
+			if reached.Load() != 1 {
+				t.Fatalf("%d provider reply attempts, want only the first call's", reached.Load())
+			}
+		})
+	}
+}
+
+// Rule (S1): a Service method never reads the store while its transaction is open. The store holds
+// one connection, so a read inside a transaction deadlocks; every read happens before Begin.
+//
+// scanTxReads checks it on the AST of internal/commands/service.go under root. A transaction region
+// is the statement of a block that calls store.Begin (or BeginTx) through the receiver, up to the
+// next statement of that block that calls store.Commit. Inside it, and in the whole body of the
+// tx-taking helpers append, step and advance, only a short list of calls rooted at the receiver is
+// allowed; calls not rooted at it (slices.Contains, fail, newID, fmt.*, tx.Rollback) are ordinary
+// and pass. It also reports a Begin without a Commit in the same block, and any non-test file
+// outside service.go and store.go that calls .Begin( / .BeginTx(.
+//
+// It is a guard against drift, not a proof. Known false negatives: an alias made before Begin
+// (st := s.store), a function value captured earlier and called inside, a package-level function
+// handed s or s.store as an argument, a goroutine, and a read two calls deep below append, step or
+// advance. A new legitimate s.* call inside a region fails until it is added below (intended friction).
+var (
+	txCalls     = []string{"store.Begin", "store.BeginTx", "store.Commit", "append", "step", "advance", "injectFault"}
+	helperCalls = []string{"append", "step", "injectFault", "clock", "store.Append"}
+	txHelpers   = []string{"append", "step", "advance"}
+	beginFiles  = []string{"internal/commands/service.go", "internal/events/store.go"}
+)
+
+// rootedPath is the dotted selector path of e when it starts at the identifier recv ("store.Commit"
+// for s.store.Commit, "step" for s.step), and false for anything else.
+func rootedPath(e ast.Expr, recv string) (string, bool) {
+	switch x := e.(type) {
+	case *ast.Ident:
+		return "", x.Name == recv
+	case *ast.SelectorExpr:
+		p, ok := rootedPath(x.X, recv)
+		if !ok {
+			return "", false
+		}
+		if p == "" {
+			return x.Sel.Name, true
+		}
+		return p + "." + x.Sel.Name, true
+	}
+	return "", false
+}
+
+// callsIn reports every call rooted at recv inside n. With direct set it does not descend into
+// nested blocks or function literals, so it answers "does this statement itself call it".
+func callsIn(n ast.Node, recv string, direct bool, f func(path string, pos token.Pos)) {
+	ast.Inspect(n, func(x ast.Node) bool {
+		switch x := x.(type) {
+		case *ast.BlockStmt, *ast.FuncLit:
+			return !direct
+		case *ast.CallExpr:
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+				if p, ok := rootedPath(sel, recv); ok {
+					f(p, x.Pos())
+				}
+			}
+		}
+		return true
+	})
+}
+
+func directlyCalls(n ast.Node, recv string, paths ...string) (hit bool) {
+	callsIn(n, recv, true, func(p string, _ token.Pos) { hit = hit || slices.Contains(paths, p) })
+	return hit
+}
+
+func stmtList(n ast.Node) []ast.Stmt {
+	switch x := n.(type) {
+	case *ast.BlockStmt:
+		return x.List
+	case *ast.CaseClause:
+		return x.Body
+	case *ast.CommClause:
+		return x.Body
+	}
+	return nil
+}
+
+// scanTxReads returns the violations found under root and the number of transaction regions it
+// checked (the caller decides how many it expects, so a scan that matches nothing cannot pass).
+func scanTxReads(root string) (found []string, regions int) {
+	svc := filepath.Join(root, "internal", "commands", "service.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, svc, nil, 0)
+	if err != nil {
+		return []string{"cannot parse service.go: " + err.Error()}, 0
+	}
+	for _, d := range file.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok || fd.Recv == nil || len(fd.Recv.List) == 0 || len(fd.Recv.List[0].Names) == 0 || fd.Body == nil {
+			continue
+		}
+		recv, name := fd.Recv.List[0].Names[0].Name, fd.Name.Name
+		bad := func(pos token.Pos, what string) {
+			found = append(found, fmt.Sprintf("%s (line %d): %s", name, fset.Position(pos).Line, what))
+		}
+		if slices.Contains(txHelpers, name) {
+			callsIn(fd.Body, recv, false, func(p string, pos token.Pos) {
+				if !slices.Contains(helperCalls, p) {
+					bad(pos, "s."+p+" inside a tx-taking helper")
+				}
+			})
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			list := stmtList(n)
+			for i := 0; i < len(list); i++ {
+				if !directlyCalls(list[i], recv, "store.Begin", "store.BeginTx") {
+					continue
+				}
+				j := slices.IndexFunc(list[i+1:], func(s ast.Stmt) bool { return directlyCalls(s, recv, "store.Commit") })
+				if j < 0 {
+					bad(list[i].Pos(), "Begin without a Commit in the same block")
+					continue
+				}
+				regions++
+				j += i + 1
+				for _, s := range list[i : j+1] {
+					callsIn(s, recv, false, func(p string, pos token.Pos) {
+						if !slices.Contains(txCalls, p) {
+							bad(pos, "s."+p+" inside a transaction")
+						}
+					})
+				}
+				i = j
+			}
+			return true
+		})
+	}
+	begins := []string{".Be" + "gin(", ".Be" + "ginTx("}
+	werr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(begins, func(s string) bool { return strings.Contains(string(b), s) }) && !slices.Contains(beginFiles, rel) {
+			found = append(found, rel+": opens a transaction; only commands/service.go and events/store.go may")
+		}
+		return nil
+	})
+	if werr != nil {
+		found = append(found, "walk: "+werr.Error())
+	}
+	return found, regions
+}
+
+func TestNoStoreReadInsideTx(t *testing.T) {
+	// txBody is a service.go whose one method holds a transaction and runs inside in it.
+	txBody := func(inside string) string {
+		return "package commands\n\nfunc (s *Service) Run(ctx context.Context) error {\n\ttx, err := s.store.Begin(ctx)\n" +
+			"\tif err != nil {\n\t\treturn err\n\t}\n\tdefer tx.Rollback()\n\t" + inside + "\n\treturn s.store.Commit(tx)\n}\n"
+	}
+	plant := func(t *testing.T, files map[string]string) string {
+		t.Helper()
+		root := t.TempDir()
+		for rel, src := range files {
+			p := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return root
+	}
+	svcFile := "internal/commands/service.go"
+
+	t.Run("real service.go is clean", func(t *testing.T) {
+		found, regions := scanTxReads(filepath.Join("..", ".."))
+		// Ingest, recover, Abort and Approve: fewer means the scan stopped seeing them.
+		if regions < 4 {
+			t.Fatalf("found %d transaction regions, want at least 4: the scan proves nothing", regions)
+		}
+		if len(found) != 0 {
+			t.Fatalf("store reads inside a transaction (read before Begin: the store holds one connection):\n  %s", strings.Join(found, "\n  "))
+		}
+	})
+	t.Run("ordinary calls pass", func(t *testing.T) {
+		inside := `_ = slices.Contains(xs, "a"); _ = fail("c", "m"); _ = []byte("x"); _ = newID("c-"); _ = fmt.Sprint(1)
+	if err := s.step(ctx, tx, c, Requested, 0, nil); err != nil {
+		return err
+	}`
+		root := plant(t, map[string]string{
+			svcFile:                      txBody(inside),
+			"internal/events/store.go":   "package events\nfunc f() { _, _ = s.db.Begin() }\n",
+			"internal/api/other_test.go": "package api\nfunc f() { st.Begin(ctx) }\n",
+			"internal/api/handlers.go":   "package api\nfunc f() { st.Commit(tx) }\n",
+		})
+		if found, regions := scanTxReads(root); len(found) != 0 || regions != 1 {
+			t.Fatalf("found %q in %d regions, want nothing in 1", found, regions)
+		}
+	})
+	t.Run("planted violation fails", func(t *testing.T) {
+		for name, c := range map[string]struct{ src, want string }{
+			"store read":        {txBody(`s.store.FindByIdempotencyKey(ctx, "k")`), "s.store.FindByIdempotencyKey inside a transaction"},
+			"replay":            {txBody(`s.replay(ctx, "k", "t", nil)`), "s.replay inside a transaction"},
+			"resolved":          {txBody(`s.resolved(ctx, "p")`), "s.resolved inside a transaction"},
+			"in a func literal": {txBody(`func() { s.openCmds(ctx, "s") }()`), "s.openCmds inside a transaction"},
+			"in a helper body":  {"package commands\nfunc (s *Service) step() { s.store.Latest(ctx) }\n", "step (line 2): s.store.Latest inside a tx-taking helper"},
+			"begin, no commit":  {"package commands\nfunc (s *Service) Run() { tx, _ := s.store.Begin(ctx); _ = tx }\n", "Begin without a Commit"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				found, _ := scanTxReads(plant(t, map[string]string{svcFile: c.src}))
+				if len(found) != 1 || !strings.Contains(found[0], c.want) {
+					t.Fatalf("found %q, want exactly one containing %q", found, c.want)
+				}
+			})
+		}
+	})
+	t.Run("planted Begin in another file fails", func(t *testing.T) {
+		root := plant(t, map[string]string{svcFile: txBody(""), "internal/api/handlers.go": "package api\nfunc f() { st.Begin(ctx) }\n"})
+		found, _ := scanTxReads(root)
+		if len(found) != 1 || !strings.HasPrefix(found[0], "internal/api/handlers.go: opens a transaction") {
+			t.Fatalf("found %q, want the handlers.go Begin", found)
+		}
+	})
+}
+
+// --- idempotency keys on prompt and abort (p1-idempotency, batch B1a) --------
+
+// callsTo counts the provider calls of one method the fake recorded.
+func callsTo(f *fake.Fake, method string) (n int) {
+	for _, c := range f.Calls {
+		if c.Method == method {
+			n++
+		}
+	}
+	return n
+}
+
+func promptKeyed(t *testing.T, svc *Service, key, sid, text string) (op string, replayed bool) {
+	t.Helper()
+	op, replayed, err := svc.PromptKeyed(ctx, key, sid, text)
+	if err != nil {
+		t.Fatalf("PromptKeyed(%q, %q): %v", key, sid, err)
+	}
+	return op, replayed
+}
+
+func abortKeyed(t *testing.T, svc *Service, key, sid string) (op string, replayed bool) {
+	t.Helper()
+	op, replayed, err := svc.AbortKeyed(ctx, key, sid)
+	if err != nil {
+		t.Fatalf("AbortKeyed(%q, %q): %v", key, sid, err)
+	}
+	return op, replayed
+}
+
+// A prompt replayed under its key writes nothing, does not reach the provider again and hands back
+// the first call's operation id.
+func TestPromptReplay(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	op, replayed := promptKeyed(t, svc, "K1", "s1", "hi")
+	if replayed || !opIDRe.MatchString(op) {
+		t.Fatalf("first call = (%q, %v), want a new op- id and no replay", op, replayed)
+	}
+	wantKeyHolders(t, st, "node.prompt=K1")
+	check := noWrite(t, st)
+	op2, replayed := promptKeyed(t, svc, "K1", "s1", "hi")
+	check()
+	if op2 != op || !replayed {
+		t.Fatalf("replay = (%q, %v), want (%q, true)", op2, replayed, op)
+	}
+	if n := callsTo(f, "SendPrompt"); n != 1 {
+		t.Fatalf("%d SendPrompt calls, want the first call's only", n)
+	}
+}
+
+// The key is one more field of the node.prompt / node.abort payload, present only when given.
+func TestPromptKeyPayload(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	promptKeyed(t, svc, "K1", "s1", "hi")
+	promptKeyed(t, svc, "", "s1", "hi")
+	abortKeyed(t, svc, "K2", "s1")
+	abortKeyed(t, svc, "", "s1")
+	var got []string
+	for _, typ := range []string{"node.prompt", "node.abort"} {
+		got = append(got, payloads(t, st, typ)...)
+	}
+	want := []string{
+		`{"idempotency_key":"K1","session_id":"s1","text":"hi"}`, `{"session_id":"s1","text":"hi"}`,
+		`{"idempotency_key":"K2","session_id":"s1"}`, `{"session_id":"s1"}`,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("payloads\n got %v\nwant %v", got, want)
+	}
+}
+
+// A replay of a prompt the provider refused reports that failure again: the node.error is found
+// under the operation id, nothing is written and the provider is not called a second time.
+func TestPromptReplayProviderFailure(t *testing.T) {
+	f := fake.New()
+	boom := errors.New("boom")
+	f.OnPrompt = func(fake.Call) ([]provider.Event, error) { return nil, boom }
+	svc, st := newService(t, f)
+	op, replayed, err := svc.PromptKeyed(ctx, "K1", "s1", "hi")
+	if !errors.Is(err, ErrProvider) || replayed || !opIDRe.MatchString(op) {
+		t.Fatalf("first call = (%q, %v, %v), want an op- id and ErrProvider", op, replayed, err)
+	}
+	check := noWrite(t, st)
+	op2, replayed, err := svc.PromptKeyed(ctx, "K1", "s1", "hi")
+	check()
+	if op2 != op || !replayed || !errors.Is(err, ErrProvider) || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("replay = (%q, %v, %v), want (%q, true, ErrProvider boom)", op2, replayed, err, op)
+	}
+	if n := callsTo(f, "SendPrompt"); n != 1 {
+		t.Fatalf("%d SendPrompt calls, want 1", n)
+	}
+	prompts, errs := rowsOf(t, st, "node.prompt"), rowsOf(t, st, "node.error")
+	if len(errs) != 1 || errs[0].CausationID != prompts[0].Seq {
+		t.Fatalf("node.error rows %+v, want one citing node.prompt seq %d", errs, prompts[0].Seq)
+	}
+	wantKeyHolders(t, st, "node.prompt=K1") // never on the node.error
+}
+
+// The same key with another text or another session is a different request: refused, nothing
+// written, nothing sent, and the error names neither the key nor the text.
+func TestPromptReplayConflict(t *testing.T) {
+	const key, text = "secret-key-77", "secret prompt text"
+	for name, c := range map[string]struct{ sid, text string }{
+		"other text": {"s1", "bye"}, "other session": {"s2", text},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := fake.New()
+			svc, st := newService(t, f)
+			promptKeyed(t, svc, key, "s1", text)
+			check := noWrite(t, st)
+			op, replayed, err := svc.PromptKeyed(ctx, key, c.sid, c.text)
+			check()
+			if !errors.Is(err, ErrIdempotencyConflict) || op != "" || replayed {
+				t.Fatalf("PromptKeyed = (%q, %v, %v), want ErrIdempotencyConflict and nothing else", op, replayed, err)
+			}
+			if strings.Contains(err.Error(), key) || strings.Contains(err.Error(), text) {
+				t.Fatalf("the error names the key or the text: %v", err)
+			}
+			if n := callsTo(f, "SendPrompt"); n != 1 {
+				t.Fatalf("%d SendPrompt calls, want the first call's only", n)
+			}
+		})
+	}
+}
+
+// A replayed abort is inert: it cancels nothing, even a command opened after the first call, and
+// the provider hears the abort once.
+func TestAbortReplayCancelsNothing(t *testing.T) {
+	f := quiet()
+	svc, st := newService(t, f)
+	ask(t, svc, "s1", "p1")
+	ask(t, svc, "s1", "p2")
+	first, _ := approveKeyed(t, svc, "", "p1", provider.Once)
+	op, replayed := abortKeyed(t, svc, "K1", "s1")
+	if replayed || !opIDRe.MatchString(op) {
+		t.Fatalf("first abort = (%q, %v), want a new op- id and no replay", op, replayed)
+	}
+	wantState(t, st, first, Cancelled)
+	second, _ := approveKeyed(t, svc, "", "p2", provider.Once) // opened after the abort
+	wantState(t, st, second, Acknowledged)
+	check := noWrite(t, st)
+	op2, replayed := abortKeyed(t, svc, "K1", "s1")
+	check()
+	if op2 != op || !replayed {
+		t.Fatalf("replay = (%q, %v), want (%q, true)", op2, replayed, op)
+	}
+	wantState(t, st, second, Acknowledged)
+	if n := callsTo(f, "Abort"); n != 1 {
+		t.Fatalf("%d provider Abort calls, want 1", n)
+	}
+}
+
+// A replay of an abort the provider refused reports that failure again, with no row and no call.
+func TestAbortReplayProviderFailure(t *testing.T) {
+	var attempts int
+	boom := errors.New("boom")
+	svc, st := newService(t, abortProbe{Fake: fake.New(), onAbort: func() { attempts++ }, err: boom})
+	op, replayed, err := svc.AbortKeyed(ctx, "K1", "s1")
+	if !errors.Is(err, ErrProvider) || replayed || !opIDRe.MatchString(op) {
+		t.Fatalf("first call = (%q, %v, %v), want an op- id and ErrProvider", op, replayed, err)
+	}
+	check := noWrite(t, st)
+	op2, replayed, err := svc.AbortKeyed(ctx, "K1", "s1")
+	check()
+	if op2 != op || !replayed || !errors.Is(err, ErrProvider) || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("replay = (%q, %v, %v), want (%q, true, ErrProvider boom)", op2, replayed, err, op)
+	}
+	if attempts != 1 {
+		t.Fatalf("%d provider Abort attempts, want 1", attempts)
+	}
+	wantKeyHolders(t, st, "node.abort=K1")
+}
+
+// The same key aborting another session is refused: that session's open command stays open and the
+// provider is not asked again.
+func TestAbortReplayConflictOtherSession(t *testing.T) {
+	const key = "secret-key-77"
+	f := quiet()
+	svc, st := newService(t, f)
+	ask(t, svc, "s2", "p2")
+	other, _ := approveKeyed(t, svc, "", "p2", provider.Once)
+	abortKeyed(t, svc, key, "s1")
+	check := noWrite(t, st)
+	op, replayed, err := svc.AbortKeyed(ctx, key, "s2")
+	check()
+	if !errors.Is(err, ErrIdempotencyConflict) || op != "" || replayed {
+		t.Fatalf("AbortKeyed = (%q, %v, %v), want ErrIdempotencyConflict and nothing else", op, replayed, err)
+	}
+	if strings.Contains(err.Error(), key) {
+		t.Fatalf("the error names the key: %v", err)
+	}
+	wantState(t, st, other, Acknowledged)
+	if n := callsTo(f, "Abort"); n != 1 {
+		t.Fatalf("%d provider Abort calls, want the first call's only", n)
+	}
+}
+
+// One key never serves two kinds of operation: each ordered pair of reply, prompt and abort is
+// refused with no row, no provider call and an error that names neither the key nor the text.
+func TestIdempotencyCrossEndpointConflict(t *testing.T) {
+	const key, text = "secret-key-77", "secret prompt text"
+	ops := map[string]func(svc *Service) error{
+		"reply":  func(svc *Service) error { _, _, err := svc.ApproveKeyed(ctx, key, "p1", provider.Once); return err },
+		"prompt": func(svc *Service) error { _, _, err := svc.PromptKeyed(ctx, key, "s1", text); return err },
+		"abort":  func(svc *Service) error { _, _, err := svc.AbortKeyed(ctx, key, "s1"); return err },
+	}
+	for first, a := range ops {
+		for second, b := range ops {
+			if first == second {
+				continue
+			}
+			t.Run(first+" then "+second, func(t *testing.T) {
+				f := quiet()
+				svc, st := newService(t, f)
+				ask(t, svc, "s1", "p1")
+				if err := a(svc); err != nil {
+					t.Fatal(err)
+				}
+				calls := len(f.Calls)
+				check := noWrite(t, st)
+				err := b(svc)
+				check()
+				if !errors.Is(err, ErrIdempotencyConflict) {
+					t.Fatalf("second operation = %v, want ErrIdempotencyConflict", err)
+				}
+				if strings.Contains(err.Error(), key) || strings.Contains(err.Error(), text) {
+					t.Fatalf("the error names the key or the text: %v", err)
+				}
+				if len(f.Calls) != calls {
+					t.Fatalf("provider calls %+v, want none after the first", f.Calls)
+				}
+			})
+		}
+	}
+}
+
+// Without a key nothing is deduplicated: "" is not a key, so identical keyless calls each make their
+// own operation and none of them carries a key field.
+func TestKeylessCallsNeverCollide(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	seen := map[string]bool{}
+	for range 2 {
+		for _, op := range []func() (string, bool){
+			func() (string, bool) { return promptKeyed(t, svc, "", "s1", "hi") },
+			func() (string, bool) { return abortKeyed(t, svc, "", "s1") },
+		} {
+			id, replayed := op()
+			if replayed || seen[id] {
+				t.Fatalf("keyless call = (%q, %v), want a fresh operation", id, replayed)
+			}
+			seen[id] = true
+		}
+	}
+	if err := svc.Prompt(ctx, "s1", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := types(t, st); len(got) != 6 || callsTo(f, "SendPrompt") != 3 || callsTo(f, "Abort") != 3 {
+		t.Fatalf("rows %v and calls %+v, want 6 rows and 3 prompts and 3 aborts sent", got, f.Calls)
+	}
+	wantKeyHolders(t, st) // no key anywhere, not even an empty one
+}
+
+// Eight prompts and eight aborts released together, one key per group: one origin row each, one
+// provider call each, the same op id everywhere, and exactly one caller per group that is not a replay.
+func TestConcurrentPromptsAndAborts(t *testing.T) {
+	f := fake.New()
+	svc, st := newService(t, f)
+	const n = 8
+	ops, replays, errs := make([]string, 2*n), make([]bool, 2*n), make([]error, 2*n)
+	together(2*n, func(i int) {
+		if i < n {
+			ops[i], replays[i], errs[i] = svc.PromptKeyed(ctx, "KP", "s1", "hi")
+		} else {
+			ops[i], replays[i], errs[i] = svc.AbortKeyed(ctx, "KA", "s1")
+		}
+	})
+	for _, g := range [][2]int{{0, n}, {n, 2 * n}} {
+		firsts := 0
+		for i := g[0]; i < g[1]; i++ {
+			if errs[i] != nil || ops[i] != ops[g[0]] {
+				t.Fatalf("caller %d = (%q, %v), want the op %q and no error", i, ops[i], errs[i], ops[g[0]])
+			}
+			if !replays[i] {
+				firsts++
+			}
+		}
+		if firsts != 1 {
+			t.Fatalf("group %v: %d non-replayed calls, want exactly 1", g, firsts)
+		}
+	}
+	if got := keyHolders(t, st); len(got) != 2 || !slices.Contains(got, "node.prompt=KP") || !slices.Contains(got, "node.abort=KA") { // the groups interleave
+		t.Fatalf("rows carrying idempotency_key %v, want one node.prompt and one node.abort", got)
+	}
+	if len(rowsOf(t, st, "node.prompt")) != 1 || len(rowsOf(t, st, "node.abort")) != 1 {
+		t.Fatalf("rows %v, want one node.prompt and one node.abort", types(t, st))
+	}
+	if callsTo(f, "SendPrompt") != 1 || callsTo(f, "Abort") != 1 {
+		t.Fatalf("provider calls %+v, want one prompt and one abort", f.Calls)
+	}
+}
+
+// A replay and a refused request of a prompt or abort write nothing: the whole log and the Changed
+// channel are the same afterwards, and the provider hears nothing more.
+func TestReplayWritesNothingPromptAbort(t *testing.T) {
+	for name, c := range map[string]struct {
+		do   func(svc *Service) (replayed bool, err error)
+		want error // nil = a replay
+	}{
+		"prompt replay": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KP", "s1", "hi"); return r, err }, nil},
+		"prompt other text": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KP", "s1", "bye"); return r, err },
+			ErrIdempotencyConflict},
+		"prompt other session": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KP", "s2", "hi"); return r, err },
+			ErrIdempotencyConflict},
+		"abort replay": {func(svc *Service) (bool, error) { _, r, err := svc.AbortKeyed(ctx, "KA", "s1"); return r, err }, nil},
+		"abort other session": {func(svc *Service) (bool, error) { _, r, err := svc.AbortKeyed(ctx, "KA", "s2"); return r, err },
+			ErrIdempotencyConflict},
+		"prompt key on abort": {func(svc *Service) (bool, error) { _, r, err := svc.AbortKeyed(ctx, "KP", "s1"); return r, err },
+			ErrIdempotencyConflict},
+		"abort key on prompt": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KA", "s1", "hi"); return r, err },
+			ErrIdempotencyConflict},
+		"reply key on prompt": {func(svc *Service) (bool, error) { _, r, err := svc.PromptKeyed(ctx, "KR", "s1", "hi"); return r, err },
+			ErrIdempotencyConflict},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := quiet()
+			svc, st := newService(t, f)
+			ask(t, svc, "s1", "p1")
+			approveKeyed(t, svc, "KR", "p1", provider.Once)
+			promptKeyed(t, svc, "KP", "s1", "hi")
+			abortKeyed(t, svc, "KA", "s1")
+			calls := len(f.Calls)
+			check := noWrite(t, st)
+			replayed, err := c.do(svc)
+			check()
+			if !errors.Is(err, c.want) || replayed != (c.want == nil) {
+				t.Fatalf("call = (replayed %v, %v), want error %v", replayed, err, c.want)
+			}
+			if len(f.Calls) != calls {
+				t.Fatalf("provider calls %+v, want none after the setup's", f.Calls)
+			}
+		})
 	}
 }

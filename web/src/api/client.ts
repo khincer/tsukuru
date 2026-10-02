@@ -22,9 +22,15 @@ export class ApiError extends Error {
 const enc = encodeURIComponent
 
 // Never put the token anywhere but the Authorization header: not the URL, not an error message.
-async function request(path: string, o: { method?: string; body?: unknown; token?: string } = {}): Promise<Response> {
+// idempotent: a fresh Idempotency-Key per call, i.e. per user action (a retry after a 502 is a new action).
+// A missing crypto.randomUUID throws here, before fetch: no weaker fallback key. The key is header-only.
+async function request(
+  path: string,
+  o: { method?: string; body?: unknown; token?: string; idempotent?: boolean } = {},
+): Promise<Response> {
   const token = o.token ?? getToken()
   const headers: Record<string, string> = {}
+  if (o.idempotent) headers['Idempotency-Key'] = crypto.randomUUID()
   if (token) headers.Authorization = `Bearer ${token}`
   if (o.body !== undefined) headers['Content-Type'] = 'application/json'
   let res: Response
@@ -67,14 +73,14 @@ export const api = {
   sessions: async (token?: string) => read<SessionsResponse>(await request('/sessions', { token })),
   approvals: async () => read<ApprovalsResponse>(await request('/approvals?state=pending')),
   reply: async (pid: string, reply: Reply) =>
-    read<ReplyResponse>(await request(`/approvals/${enc(pid)}/reply`, { method: 'POST', body: { reply } })),
+    read<ReplyResponse>(await request(`/approvals/${enc(pid)}/reply`, { method: 'POST', body: { reply }, idempotent: true })),
   // 202 and 204 carry no body: it is not read
   prompt: async (sid: string, text: string) => {
-    await request(`/sessions/${enc(sid)}/prompt`, { method: 'POST', body: { text } })
+    await request(`/sessions/${enc(sid)}/prompt`, { method: 'POST', body: { text }, idempotent: true })
   },
   // the Node decodes a JSON body on abort as well, so send `{}`
   abort: async (sid: string) => {
-    await request(`/sessions/${enc(sid)}/abort`, { method: 'POST', body: {} })
+    await request(`/sessions/${enc(sid)}/abort`, { method: 'POST', body: {}, idempotent: true })
   },
   // the head of the log as_of_seq, used to detect a reset
   probe: async (from: number) =>
