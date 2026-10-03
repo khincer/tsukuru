@@ -1462,8 +1462,15 @@ func TestOpenCommandsPlan(t *testing.T) {
 // ts order and the seq order agree.
 func putT(t *testing.T, s *Store, sid, corr, state string) {
 	t.Helper()
+	putTP(t, s, "", sid, corr, state)
+}
+
+// putTP is putT with a project id. A "" projectID is stored as NULL, so putTP with it is
+// exactly putT; the project-scoped read needs rows that do carry one.
+func putTP(t *testing.T, s *Store, projectID, sid, corr, state string) {
+	t.Helper()
 	p := `{"command_id":"` + corr + `","state":"` + state + `","permission_id":"p1"}`
-	if _, err := s.Append(ctx, nil, Event{TS: state, Type: "command.transitioned", SessionID: sid, CorrelationID: corr, Payload: []byte(p)}); err != nil {
+	if _, err := s.Append(ctx, nil, Event{TS: state, Type: "command.transitioned", ProjectID: projectID, SessionID: sid, CorrelationID: corr, Payload: []byte(p)}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1521,6 +1528,52 @@ func TestSessionKnown(t *testing.T) {
 	for _, sid := range []string{"s2", "", "s-1"} {
 		if known, err := s.SessionKnown(ctx, sid); err != nil || known {
 			t.Errorf("SessionKnown(%q) = %v, %v, want false", sid, known, err)
+		}
+	}
+}
+
+// TestProjectTransitions: EVERY command.transitioned row carrying the project id, terminal ones
+// included and across every session of that project, ascending by seq — the same shape as
+// TestSessionTransitions, so commands.ViewOf still sees a complete group per command. Rows
+// with a NULL project id (stored "") belong to no project and are never returned, and an
+// unknown project is an empty non-nil slice.
+func TestProjectTransitions(t *testing.T) {
+	s := open(t, ":memory:")
+	putTP(t, s, "prj-1", "s1", "cmd-a", "REQUESTED")  // 1
+	putTP(t, s, "prj-1", "s2", "cmd-b", "REQUESTED")  // 2 another session, same project
+	putTP(t, s, "prj-2", "s1", "cmd-x", "SUCCEEDED")  // 3 another project
+	putTP(t, s, "", "s1", "cmd-n", "SUCCEEDED")       // 4 no project at all
+	putTP(t, s, "prj-1", "s1", "cmd-a", "SUCCEEDED")  // 5 terminal row is kept
+	putTP(t, s, "prj-1", "s2", "cmd-b", "DISPATCHED") // 6 open row is kept
+	got, err := s.ProjectTransitions(ctx, "prj-1")
+	if err != nil || got == nil || !reflect.DeepEqual(seqs(got), []int64{1, 2, 5, 6}) {
+		t.Fatalf("ProjectTransitions(prj-1) = %v, %v, want every row of prj-1 ascending [1 2 5 6]", seqs(got), err)
+	}
+	for i, e := range got {
+		if e.ProjectID != "prj-1" || e.Type != "command.transitioned" {
+			t.Errorf("row %d is %s/%s, not a transition of prj-1", e.Seq, e.ProjectID, e.Type)
+		}
+		if i > 0 && e.Seq <= got[i-1].Seq {
+			t.Errorf("row %d is out of order", e.Seq)
+		}
+	}
+	if empty, err := s.ProjectTransitions(ctx, "missing"); err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("an unknown project is an empty non-nil slice, got %v, %v", empty, err)
+	}
+}
+
+// TestProjectKnown: a project is known once ANY row carries its id, transition row or not,
+// and unknown otherwise. It is the same weak-but-honest notion SessionKnown uses: there is
+// no projects table, so "known" only means the log has carried this id at least once.
+func TestProjectKnown(t *testing.T) {
+	s := open(t, ":memory:")
+	putP(t, s, "s1", "prj-1") // 1 no command.transitioned row, still known
+	if known, err := s.ProjectKnown(ctx, "prj-1"); err != nil || !known {
+		t.Fatalf("ProjectKnown(prj-1) = %v, %v, want true", known, err)
+	}
+	for _, pid := range []string{"prj-2", "", "s1"} {
+		if known, err := s.ProjectKnown(ctx, pid); err != nil || known {
+			t.Errorf("ProjectKnown(%q) = %v, %v, want false", pid, known, err)
 		}
 	}
 }
