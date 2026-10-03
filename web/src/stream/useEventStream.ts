@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { components } from '../api/schema'
 import { openStream, type StreamStatus } from './stream'
 
@@ -16,7 +16,9 @@ export function useEventStream(
 ): StreamStatus {
   const [status, setStatus] = useState<StreamStatus>('connecting')
   const handlers = useRef({ onEvent, onReset })
-  useEffect(() => {
+  // Layout, not passive: a frame can arrive between a commit and its passive effects, and it must
+  // reach the handler of the render the DOM already shows, not the one before it.
+  useLayoutEffect(() => {
     handlers.current = { onEvent, onReset }
   })
 

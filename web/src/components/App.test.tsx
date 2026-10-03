@@ -930,3 +930,24 @@ it('an event for an unknown session id triggers a coalesced sessions refetch', a
     '/api/v1/sessions',
   ])
 })
+
+// A frame can land between the commit that shows a snapshot and the passive effects after it. The
+// MutationObserver fires in that gap (a microtask after the DOM write, before React's scheduled
+// effects), so the stream must already hold the handler that knows the snapshot's sessions.
+it('a frame right after the snapshot commits is matched against that snapshot', async () => {
+  const { calls, sockets } = boot(snap(0, [one()]), approvalsRes(0))
+  const landed = new Promise<void>((resolve) => {
+    const mo = new MutationObserver(() => {
+      if (!document.body.textContent?.includes('i18n work')) return
+      mo.disconnect()
+      lastSocket(sockets).message(statusEvent(1, 'idle', 's1'))
+      resolve()
+    })
+    mo.observe(document.body, { childList: true, subtree: true, characterData: true })
+  })
+  render(<App />)
+  await landed
+  await act(async () => {})
+
+  expect(calls.map((c) => c.url)).toEqual(['/api/v1/sessions', '/api/v1/approvals?state=pending'])
+})
