@@ -44,6 +44,14 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 
 ### Phase 1, slice 5 — `p1-hardening` (shipped)
 
+### Phase 1, slice 6 — p1-web-session (shipped)
+
+- Web: pair on load (strips #code= before render), session-only when storage blocked, Sign out in bar.
+- Security: pairing code never leaks to URLs/logs/DOM; legacy #token= removed; setCredential rejects malformed 201s.
+- Node: no generated token printed on startup (pairing code only on terminal); CLI harness uses open() + token shim.
+- PRs #17 and #18 merged (main e0a78a4); web 230/230, node 417 pass/0 fail/2 skip, all gates green.
+
+
 - Provider events and `Abort` now reach every open command of a session, in one
   transaction (approving two permissions on one session no longer strands the first).
   `OpenCommandForSession` is gone, replaced by `Store.OpenCommands`.
