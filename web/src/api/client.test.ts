@@ -102,6 +102,34 @@ describe('requests', () => {
     ])
   })
 
+  it('gitStatus reads one session tree: GET, encoded session_id, no key, parsed back', async () => {
+    const tree = {
+      status: ' M src/main.go\n?? notes.txt\n',
+      files: [{ path: 'src/main.go', status: ' M' }],
+      diff_stat: ' src/main.go | 1 +\n',
+      diff: 'diff --git a/src/main.go b/src/main.go\n',
+      truncated: false,
+      not_git_repo: false,
+    }
+    const calls = stubFetch(json(200, tree))
+    await expect(api.gitStatus('a/b c')).resolves.toEqual(tree)
+    expect([calls[0]?.method, calls[0]?.url, calls[0]?.body]).toEqual([
+      'GET',
+      '/api/v1/git/status?session_id=a%2Fb%20c',
+      null,
+    ])
+    // a read: it must never carry an Idempotency-Key, and the token stays header-only
+    expect(calls[0]?.headers.has('Idempotency-Key')).toBe(false)
+    expect(calls[0]?.headers.get('Authorization')).toBe(`Bearer ${T}`)
+    expect(calls[0]?.url).not.toContain(T)
+  })
+
+  it('gitStatus surfaces the not_git_repo answer as data, not an error', async () => {
+    const empty = { status: '', files: [], diff_stat: '', diff: '', truncated: false, not_git_repo: true }
+    stubFetch(json(200, empty))
+    await expect(api.gitStatus('s1')).resolves.toEqual(empty)
+  })
+
   it('sessions(t) uses the explicit token; without one it uses the stored token', async () => {
     const calls = stubFetch(json(200, { as_of_seq: 1, sessions: [] }), json(200, { as_of_seq: 1, sessions: [] }))
     await api.sessions('pasted')
@@ -233,10 +261,11 @@ describe('errors', () => {
     [413, 'payload_too_large', 'request body over 64 KiB'],
     [415, 'unsupported_media_type', 'Content-Type must be application/json'],
     [502, 'provider_error', 'provider call failed'],
+    [503, 'git_unavailable', 'git is not on PATH'],
     [500, 'internal', 'internal error'],
   ])('%i surfaces the envelope and keeps the token', async (status, code, message) => {
     stubFetch(envelope(status, code, message))
-    const e = await caught(api.approvals())
+    const e = await caught(api.gitStatus('s1'))
     expect(e).toBeInstanceOf(ApiError)
     expect([e.status, e.code, e.message]).toEqual([status, code, message])
     expect(getToken()).toBe(T)

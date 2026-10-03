@@ -6,6 +6,7 @@ export type SessionsResponse = Schemas['SessionsResponse']
 export type ApprovalsResponse = Schemas['ApprovalsResponse']
 export type ReplyResponse = Schemas['ReplyResponse']
 export type Reply = Schemas['Reply']
+export type GitStatus = Schemas['GitStatus']
 
 // status 0 / code 'network' when fetch rejects; a body that is not the error envelope is `http_<status>`.
 export class ApiError extends Error {
@@ -72,6 +73,9 @@ async function read<T>(res: Response): Promise<T> {
 export const api = {
   sessions: async (token?: string) => read<SessionsResponse>(await request('/sessions', { token })),
   approvals: async () => read<ApprovalsResponse>(await request('/approvals?state=pending')),
+  // a read, so no Idempotency-Key; not_git_repo is a 200 answer, not a failure to catch
+  gitStatus: async (sid: string) =>
+    read<GitStatus>(await request(`/git/status?session_id=${enc(sid)}`)),
   reply: async (pid: string, reply: Reply) =>
     read<ReplyResponse>(await request(`/approvals/${enc(pid)}/reply`, { method: 'POST', body: { reply }, idempotent: true })),
   // 202 and 204 carry no body: it is not read

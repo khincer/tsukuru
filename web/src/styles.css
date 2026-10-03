@@ -482,6 +482,54 @@ body {
   cursor: default;
 }
 
+/* The work tree, folded away until asked for: a summary line, the changed paths, the diff. */
+.changes {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.changes > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.changes-actions {
+  margin: 12px 0;
+}
+
+.changes-files {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.changes-files li {
+  display: flex;
+  gap: 12px;
+  padding: 2px 0;
+}
+
+.changes-code {
+  min-width: 2ch;
+  color: var(--muted);
+}
+
+.changes-diff {
+  margin: 8px 0 0;
+  padding: 12px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
 /* The prompt row is the quiet end of the screen: one field and two border buttons, no accent. */
 .controls {
   display: flex;

@@ -1,5 +1,5 @@
-import { useId, useState, type FormEvent } from 'react'
-import { api, type Reply, type ReplyResponse } from '../api/client'
+import { useEffect, useId, useState, type FormEvent } from 'react'
+import { api, type GitStatus, type Reply, type ReplyResponse } from '../api/client'
 import type { components } from '../api/schema'
 import { projectHref } from '../route'
 import type { State } from '../state/reducer'
@@ -91,6 +91,7 @@ export function SessionScreen({ session, events, status, commands, approvals, re
         refetch={refetch}
       />
       <Feed rows={chronicle(events, session.id)} />
+      <ChangesTab session={session} />
       <Controls session={session} />
     </section>
   )
@@ -457,5 +458,89 @@ function Feed({ rows }: { rows: Event[] }) {
         )
       })}
     </ul>
+  )
+}
+
+// --- the work tree ---------------------------------------------------------------------------
+// A disclosure, not a tab: a real tablist would put the chronicle and the approvals behind it, and
+// those are what this screen exists for. The tree is three git processes, so it is read when the
+// operator opens the panel and again on Refresh, never on every render of the screen.
+
+const FILES = (n: number): string => `${n} ${n === 1 ? 'file' : 'files'} changed`
+
+export function ChangesTab({ session }: { session: Session }) {
+  const [open, setOpen] = useState(false)
+  const [nonce, setNonce] = useState(0) // Refresh: a new read of the same tree
+  const [tree, setTree] = useState<GitStatus | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  // Nothing held and nothing failed between reads means a read is in flight; storing that too would
+  // be a third way of saying "no answer yet" and one of them would eventually disagree.
+  const loading = open && tree === null && error === null
+
+  // A different session is a different tree: the old one must never sit under the new name, so a
+  // session change drops what is on screen. A refresh does not — see below.
+  useEffect(() => {
+    setTree(null)
+    setError(null)
+  }, [session.id])
+
+  // One effect owns every read: the panel opened, the route moved to another session, or the operator
+  // pressed Refresh. `stale` drops an answer that arrives after any of them, so one session's diff can
+  // never be painted under another one's name.
+  useEffect(() => {
+    if (!open) return
+    let stale = false
+    // A failure leaves the tree alone on purpose: an operator reading a diff would rather see the last
+    // read plus the reason it is out of date than a blank panel that may as well be empty.
+    api
+      .gitStatus(session.id)
+      .then((next) => {
+        if (!stale) {
+          setTree(next)
+          setError(null)
+        }
+      })
+      .catch((reason: unknown) => {
+        if (!stale) setError(errorText(reason))
+      })
+    return () => {
+      stale = true
+    }
+  }, [open, session.id, nonce])
+
+  const files = tree?.files ?? []
+  return (
+    <details className="changes" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>Changes</summary>
+      <div className="changes-body">
+        <div className="changes-actions">
+          <button type="button" className="quiet" disabled={loading} onClick={() => setNonce((n) => n + 1)}>
+            Refresh
+          </button>
+        </div>
+        {error ? <p className="notice" role="alert">{error}</p> : null}
+        {loading ? <p className="meta">Reading the work tree…</p> : null}
+        {tree?.not_git_repo ? <p className="meta">This directory is not a git repository.</p> : null}
+        {tree && !tree.not_git_repo && files.length === 0 ? <p className="meta">No changes.</p> : null}
+        {tree && !tree.not_git_repo && files.length > 0 ? (
+          <>
+            <p className="meta">{FILES(files.length)}</p>
+            <ul className="changes-files">
+              {files.map((f) => (
+                <li key={f.path}>
+                  {/* The porcelain code and the path, both as text: a work tree can hold a file named
+                      like markup, and this is the one place a repository names itself. */}
+                  <span className="changes-code">{f.status}</span>
+                  <span className="changes-path">{f.path}</span>
+                </li>
+              ))}
+            </ul>
+            {tree.diff_stat ? <pre className="changes-diff">{tree.diff_stat}</pre> : null}
+            {tree.truncated ? <p className="notice">The diff was cut — this is not the whole change.</p> : null}
+            {tree.diff ? <pre className="changes-diff">{tree.diff}</pre> : null}
+          </>
+        ) : null}
+      </div>
+    </details>
   )
 }

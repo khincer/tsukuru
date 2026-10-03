@@ -11,6 +11,8 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -64,6 +66,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "GET", prefix+"/commands/{command_id}", h.command)
 	route(m, "POST", prefix+"/sessions/{session_id}/prompt", h.prompt)
 	route(m, "POST", prefix+"/sessions/{session_id}/abort", h.abort)
+	route(m, "GET", prefix+"/git/status", h.gitStatus)
 	if h.creds != nil { // the carve-out in auth exists only together with this route
 		route(m, "POST", prefix+"/auth/exchange", h.exchange)
 		route(m, "GET", prefix+"/auth/devices", h.devices)
@@ -467,4 +470,134 @@ func (h *handlers) abort(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- /git/status ---------------------------------------------------------------------------------
+
+const (
+	maxDiffLines = 500 // a diff past this is cut for the operator, not for the browser
+	maxDiffBytes = 50 << 10
+)
+
+// changedFile is one porcelain entry. Path is repository-root-relative on purpose: an absolute path
+// would publish the operator's directory layout in a response the token already guards.
+type changedFile struct {
+	Path   string `json:"path"`
+	Status string `json:"status"`
+}
+
+// gitStatusView is the read-only working tree of one session. Status is the raw porcelain output,
+// kept verbatim so nothing the parsed list misses is lost; Files is the convenience view of it.
+type gitStatusView struct {
+	Status     string        `json:"status"`
+	Files      []changedFile `json:"files"`
+	DiffStat   string        `json:"diff_stat"`
+	Diff       string        `json:"diff"`
+	Truncated  bool          `json:"truncated"`
+	NotGitRepo bool          `json:"not_git_repo"`
+}
+
+// gitStatus reports what a session's work tree looks like. It only ever runs read-only git
+// plumbing, so there is nothing here to approve and nothing an attacker could ask it to write.
+func (h *handlers) gitStatus(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	if id == "" {
+		writeErr(w, 400, "bad_request", "session_id must not be empty")
+		return
+	}
+	ss, err := h.p.Sessions(r.Context())
+	if err != nil {
+		h.fail(w, r, fmt.Errorf("%w: %w", commands.ErrProvider, err))
+		return
+	}
+	var dir string
+	var found bool
+	for _, s := range ss {
+		if s.ID == id {
+			dir, found = s.Directory, true
+			break
+		}
+	}
+	if !found {
+		writeErr(w, 404, "not_found", "no such session")
+		return
+	}
+	ctx := r.Context()
+	porcelain, err := git(ctx, dir, "status", "--porcelain")
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			writeErr(w, 503, "git_unavailable", "git is not on PATH")
+			return
+		}
+		// git refused the directory. Whether it is a plain folder or a tree we cannot read, the
+		// answer the operator needs is the same: there is no work tree here to show. Matching on
+		// git's stderr would buy nothing but a translation and a locale dependency.
+		writeJSON(w, 200, gitStatusView{Files: []changedFile{}, NotGitRepo: true})
+		return
+	}
+	stat, statErr := git(ctx, dir, "diff", "--stat")
+	diff, diffErr := git(ctx, dir, "diff")
+	if statErr != nil || diffErr != nil {
+		h.fail(w, r, errors.Join(statErr, diffErr))
+		return
+	}
+	capped, cut := capDiff(diff)
+	writeJSON(w, 200, gitStatusView{porcelain, parsePorcelain(porcelain), stat, capped, cut, false})
+}
+
+// parsePorcelain reads `git status --porcelain`: two status characters, a space, then the path.
+// A rename prints "old -> new" and the new path is the one that matters, so the arrow is dropped.
+func parsePorcelain(out string) []changedFile {
+	files := make([]changedFile, 0, 8)
+	for line := range strings.Lines(out) {
+		if len(line) < 4 {
+			continue
+		}
+		path := strings.TrimSpace(line[3:])
+		if _, moved, found := strings.Cut(path, " -> "); found {
+			path = moved
+		}
+		if path != "" {
+			files = append(files, changedFile{path, strings.TrimSpace(line[:2])})
+		}
+	}
+	return files
+}
+
+// capDiff cuts the diff at the earlier of maxDiffLines lines or maxDiffBytes bytes, always on a
+// line boundary so the client never renders half a line. It reports whether anything was cut.
+func capDiff(diff string) (string, bool) {
+	out := diff
+	if len(out) > maxDiffBytes {
+		if i := strings.LastIndexByte(out[:maxDiffBytes], '\n'); i >= 0 {
+			out = out[:i+1]
+		} else { // not even one line fits
+			out = ""
+		}
+	}
+	if strings.Count(out, "\n") <= maxDiffLines {
+		return out, out != diff
+	}
+	var b strings.Builder
+	n := 0
+	for line := range strings.Lines(out) {
+		if n == maxDiffLines {
+			break
+		}
+		b.WriteString(line)
+		n++
+	}
+	return strings.TrimSuffix(b.String(), "\n"), true
+}
+
+// git runs one read-only git command in dir. The pager is off and the global and system config are
+// blanked so a user's pager, editor or credential helper cannot reach this process's stdout or
+// block it waiting on a terminal; GIT_TERMINAL_PROMPT keeps a private remote from hanging the
+// request on a password prompt. Only git's exit status crosses back — its stderr is discarded, so
+// a path or a URL in there can never reach a response.
+func git(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "--no-pager"}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=", "GIT_CONFIG_SYSTEM=", "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.Output()
+	return string(out), err
 }
