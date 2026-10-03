@@ -44,14 +44,6 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 
 ### Phase 1, slice 5 — `p1-hardening` (shipped)
 
-### Phase 1, slice 6 — p1-web-session (shipped)
-
-- Web: pair on load (strips #code= before render), session-only when storage blocked, Sign out in bar.
-- Security: pairing code never leaks to URLs/logs/DOM; legacy #token= removed; setCredential rejects malformed 201s.
-- Node: no generated token printed on startup (pairing code only on terminal); CLI harness uses open() + token shim.
-- PRs #17 and #18 merged (main e0a78a4); web 230/230, node 417 pass/0 fail/2 skip, all gates green.
-
-
 - Provider events and `Abort` now reach every open command of a session, in one
   transaction (approving two permissions on one session no longer strands the first).
   `OpenCommandForSession` is gone, replaced by `Store.OpenCommands`.
@@ -96,6 +88,40 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 - Left for later: an optional `p1-projects-ui` slice (a readable project name,
   header counts); the first prompt of a brand-new session has no project by design.
 
+### Phase 1, slice 8 — `p1-identity-auth` (shipped, PRs #14–#16)
+
+- `p1-node-identity` (#14): the Node identifies itself with a machine id and signs its
+  requests, replacing the anonymous loopback assumption.
+- `p1-device-credentials` (#15, #16): real authentication replacing the static token;
+  session persistence and process tracking.
+- Carried to Phase 2: any remote access now depends on this being complete.
+
+### Phase 1, slice 9 — `p1-web-session` (shipped, PRs #17–#18)
+
+- Web: pair on load (strips `#code=` before render), session-only when storage is blocked,
+  Sign out in the bar.
+- Security: the pairing code never reaches a URL, log, DOM or error message; the legacy
+  `#token=` reader is gone; `setCredential` rejects a malformed 201 before it mutates
+  storage (a half-credential would otherwise read back as a silent sign-out).
+- Node: no longer generates or prints a token on startup — the pairing code is the only
+  secret a terminal sees. The CLI test harness gained an `open()` helper and a documented
+  `url()` shim so the 19 existing call sites keep working.
+- Verify obs #756: 28/28 web scenarios traced to concrete assertions, AM1–AM4 covered,
+  leak audit proven non-vacuous against a header-smuggling mutant.
+
+### Phase 1, slice 10 — `p1-git` (shipped, PR #19)
+
+- `GET /api/v1/git/status?session_id=` returns porcelain status, diff stat and a truncated
+  diff (500 lines / 50 KiB, `truncated` flag); non-work-trees answer `not_git_repo`.
+  Repo-relative paths only, read-only, auth-protected.
+- Web: `api.gitStatus()` plus a native `<details>` Changes disclosure in `SessionScreen`.
+- The disclosure fetches **on open**, not on mount — mounting would add a queued fetch to
+  every session-screen render and spawn a Git process per view.
+- `not_git_repo` is detected from `git status`'s exit code, not by parsing stderr.
+- Delivered as one PR under an explicit `size:exception`: 704 authored lines against a
+  400-line budget. The task estimate said 257 and the phase carried no test allowance.
+- Left for later: write operations, real-time watching, multi-repo worktrees, history.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -135,8 +161,8 @@ Order is by dependency. Each row becomes one SDD change.
 | 1b | `p1-resync-errors` | a `session.error` missed during an SSE disconnect resyncs as success, and startup recovery has the same blind spot; the only candidate signal is `GET /session/{id}/message` `info.error`, whose shape was never verified live — run the live smoke first | split out of hardening: needs real OpenCode evidence |
 | 2 | ~~`p1-command-ledger`~~ | shipped (see Done) | — |
 | 3 | ~~`p1-projects`~~ | shipped (see Done) | — |
-| 4 | `p1-identity-auth` | machine identity, real authentication replacing the static token, session persistence, process tracking | prerequisite for any remote access |
-| 5 | `p1-git` | git status, changed files and diff in the Node; a Changes view in the web client | independent of 2–4, can move earlier if wanted |
+| 4 | ~~`p1-identity-auth`~~ | shipped (see Done, PRs #14–#16) | — |
+| 5 | ~~`p1-git`~~ | shipped (see Done, PR #19) | — |
 | 6 | `p1-replay-read-models` | replay tooling, state reconstruction from the log, read models | easiest once ids and projects exist |
 
 Also open, to decide inside the changes above: write-time redaction of secrets in
