@@ -167,3 +167,24 @@ func TestSessionsAuthFailure(t *testing.T) {
 		t.Fatalf("right password: %+v %v", got, err)
 	}
 }
+
+func TestMessages(t *testing.T) {
+	stub := ocstub.New("")
+	defer stub.Close()
+	stub.Ask("s1", "p1")
+	stub.Fail("s1")
+	c := newClient(stub.URL(), "")
+	msgs, err := c.Messages(bg, "s1")
+	if err != nil || len(msgs) != 2 || msgs[0].Info.Role != "user" || msgs[1].Info.Role != "assistant" ||
+		!strings.Contains(string(msgs[1].Info.Error), "MessageAbortedError") {
+		t.Fatalf("%+v %v", msgs, err)
+	}
+	_, err = c.Messages(bg, "nope")
+	if !errors.Is(err, errNotFound) || !strings.HasPrefix(err.Error(), "opencode: GET /session/nope/message: status 404") {
+		t.Fatalf("404: %v", err)
+	}
+	stub.FailMessages(500)
+	if _, err = c.Messages(bg, "s1"); err == nil || errors.Is(err, errNotFound) {
+		t.Fatalf("500: %v", err)
+	}
+}

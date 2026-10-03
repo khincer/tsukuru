@@ -225,3 +225,48 @@ func TestAddSessionInAndListings(t *testing.T) {
 		t.Fatalf("listings %d, want 2", s.Listings())
 	}
 }
+
+func TestMessages(t *testing.T) {
+	s := New("")
+	defer s.Close()
+	if code, _, _ := do(t, s, "GET", "/session/nope/message", "", ""); code != 404 {
+		t.Fatalf("unknown session: %d", code)
+	}
+	s.Ask("s1", "p1")
+	roles := func() (string, string) {
+		_, body, _ := do(t, s, "GET", "/session/s1/message", "", "")
+		var msgs []struct {
+			Info struct {
+				Role  string
+				Error json.RawMessage
+			}
+		}
+		if err := json.Unmarshal([]byte(body), &msgs); err != nil || len(msgs) != 2 {
+			t.Fatalf("messages %s: %v", body, err)
+		}
+		return msgs[0].Info.Role + "," + msgs[1].Info.Role, string(msgs[1].Info.Error)
+	}
+	if r, e := roles(); r != "user,assistant" || e != "" {
+		t.Fatalf("clean: %s %q", r, e)
+	}
+	s.Fail("s1")
+	if _, e := roles(); !strings.Contains(e, `"name":"MessageAbortedError"`) {
+		t.Fatalf("after Fail: %q", e)
+	}
+	s.Ask("s1", "p2") // a new run clears the error
+	if _, e := roles(); e != "" {
+		t.Fatalf("after busy: %q", e)
+	}
+	do(t, s, "POST", "/session/s1/abort", "", "")
+	if _, e := roles(); e == "" {
+		t.Fatal("abort must record the error")
+	}
+	s.FailMessages(500)
+	if code, _, _ := do(t, s, "GET", "/session/s1/message", "", ""); code != 500 {
+		t.Fatalf("FailMessages(500): %d", code)
+	}
+	s.FailMessages(404)
+	if code, _, _ := do(t, s, "GET", "/session/s1/message", "", ""); code != 404 {
+		t.Fatalf("FailMessages(404): %d", code)
+	}
+}

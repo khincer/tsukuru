@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -76,6 +77,15 @@ func (c *client) send(ctx context.Context, hc *http.Client, method, path string,
 	return resp, nil
 }
 
+// errNotFound marks a 404 other than a lost permission race.
+var errNotFound = errors.New("not found")
+
+// notFound keeps the status text unchanged while matching errNotFound.
+type notFound string
+
+func (e notFound) Error() string        { return string(e) }
+func (e notFound) Is(target error) bool { return target == errNotFound }
+
 // statusErr never includes headers or bodies, only status and the body's _tag.
 func statusErr(method, path string, resp *http.Response) error {
 	var b struct {
@@ -88,6 +98,9 @@ func statusErr(method, path string, resp *http.Response) error {
 	}
 	if resp.StatusCode == http.StatusNotFound && b.Tag == "PermissionNotFoundError" {
 		return fmt.Errorf("%s: %w", msg, provider.ErrAlreadyResolved)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return notFound(msg)
 	}
 	return fmt.Errorf("%s", msg)
 }
@@ -169,6 +182,18 @@ func (c *client) subscribe(ctx context.Context) (io.ReadCloser, error) {
 // Permissions lists the unresolved permission requests (GET /permission).
 func (c *client) Permissions(ctx context.Context) (perms []perm, err error) {
 	return perms, c.call(ctx, "GET", "/permission", nil, &perms)
+}
+
+type message struct {
+	Info struct {
+		Role  string          `json:"role"`
+		Error json.RawMessage `json:"error"`
+	} `json:"info"`
+}
+
+// Messages lists a session's messages, oldest first (GET /session/{id}/message).
+func (c *client) Messages(ctx context.Context, sid string) (msgs []message, err error) {
+	return msgs, c.call(ctx, "GET", "/session/"+url.PathEscape(sid)+"/message", nil, &msgs)
 }
 
 // SessionStatus returns the status of every non-idle session (GET /session/status).
