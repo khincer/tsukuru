@@ -142,6 +142,26 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   or a cursor (only if the 1000 cap truncates a list someone needs), and web client wiring —
   nothing in the client calls these endpoints yet.
 
+### Phase 1, slice 12 — `p1-scrub-permission-payloads` (shipped, PR #22)
+
+- `provider.permission.asked` stores the provider's `properties` verbatim, so a bash permission
+  carries `patterns` — agent-authored shell text that can hold credentials. The log is
+  append-only, so a secret written there is permanent.
+- `scrub()` in `node/internal/commands/scrub.go` strips node-known secrets (`config.Token()`,
+  `config.OpenCodePassword()`, `creds.Code()`) and common secret shapes at the **single** write
+  site: `Service.Ingest`'s `PermissionAsked` branch. `Service.Secrets` carries the values.
+- Deliberate rule choices: bare `key=` is **not** scrubbed (it matches `--key=name`,
+  `PRIMARY KEY=`, `KEY=value`); `sk-` is word-bounded so `task-`/`desk-`/`flask-` survive.
+- The cap applies to string values **inside** `raw`, never to payload bytes: byte-level capping
+  yields an invalid `json.RawMessage`, which fails `json.Marshal` at `service.go:134` and stops
+  `Run`. A payload needing neither scrub nor cap is returned byte-identical — an unconditional
+  re-marshal reordered keys, HTML-escaped `<>&`, and rounded integers past 2^53.
+- The credential-in-log invariant is **reduced, not closed**: regex cannot catch every secret
+  shape in arbitrary shell text. A `ponytail:` comment at the scrub site says so.
+- Left for later: the same treatment for `session.error` payloads (also free text, still
+  unscrubbed); a web-side `describeApproval` assertion; a stronger static guard (the current one
+  is file-granular and would miss a `"permission.asked"` string literal or another package).
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -185,10 +205,10 @@ Order is by dependency. Each row becomes one SDD change.
 | 5 | ~~`p1-git`~~ | shipped (see Done, PR #19) | — |
 | 6 | ~~`p1-replay-read-models`~~ | shipped (see Done, PRs #20–#21) | — |
 
-Also open, to decide inside the changes above: write-time redaction of secrets in
-`permission.asked` raw payloads (the log is append-only, so it cannot be purged later);
-ghost approvals after a restart (confirm whether recovery covers permissions resolved
-while the Node was down); `RecoveryTimeout` stays a struct field (decided: no env var).
+Also open, to decide inside the changes above: ghost approvals after a restart (confirm whether
+recovery covers permissions resolved while the Node was down); `RecoveryTimeout` stays a struct
+field (decided: no env var). Write-time redaction of secrets in `permission.asked` payloads is
+done — see slice 12; `session.error` remains open.
 
 ### Phase 2 — remote web
 
