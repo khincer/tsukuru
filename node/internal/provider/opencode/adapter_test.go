@@ -212,7 +212,7 @@ func TestTrackerResync(t *testing.T) {
 	}
 	t.Run("fresh tracker synthesizes permissions first, sorted", func(t *testing.T) {
 		tr := newTracker()
-		got := tr.resync([]perm{{"per_2", "s1"}, {"per_1", "s1"}}, st(map[string]string{"s2": "busy", "s1": "retry"}))
+		got := tr.resync([]perm{{"per_2", "s1"}, {"per_1", "s1"}}, st(map[string]string{"s2": "busy", "s1": "retry"}), nil)
 		want := []string{"permission.asked|s1|per_1", "permission.asked|s1|per_2", "session.status|s1|", "session.status|s2|"}
 		if !reflect.DeepEqual(render(got), want) {
 			t.Fatalf("got %q want %q", render(got), want)
@@ -226,19 +226,19 @@ func TestTrackerResync(t *testing.T) {
 	t.Run("vanished permission and absent status", func(t *testing.T) {
 		tr := newTracker()
 		run(tr, asked("per_1", "s1"), stat("s1", "busy"))
-		got := render(tr.resync(nil, st(nil)))
+		got := render(tr.resync(nil, st(nil), nil))
 		want := []string{"permission.replied|s1|per_1", "session.status|s1|"}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %q want %q", got, want)
 		}
-		if ev := tr.resync(nil, st(nil)); len(ev) != 0 {
+		if ev := tr.resync(nil, st(nil), nil); len(ev) != 0 {
 			t.Fatalf("second resync must dedupe, got %v", render(ev))
 		}
 	})
 	t.Run("idle is synthesized with status idle", func(t *testing.T) {
 		tr := newTracker()
 		run(tr, stat("s1", "busy"))
-		evs := tr.resync(nil, st(map[string]string{"s1": "idle"}))
+		evs := tr.resync(nil, st(map[string]string{"s1": "idle"}), nil)
 		if len(evs) != 1 || !strings.Contains(string(evs[0].Raw), `"idle"`) {
 			t.Fatalf("got %v", evs)
 		}
@@ -246,13 +246,39 @@ func TestTrackerResync(t *testing.T) {
 	t.Run("unchanged state emits nothing", func(t *testing.T) {
 		tr := newTracker()
 		run(tr, asked("per_1", "s1"), stat("s1", "busy"))
-		if evs := tr.resync([]perm{{"per_1", "s1"}}, st(map[string]string{"s1": "busy"})); len(evs) != 0 {
+		if evs := tr.resync([]perm{{"per_1", "s1"}}, st(map[string]string{"s1": "busy"}), nil); len(evs) != 0 {
+			t.Fatalf("got %v", render(evs))
+		}
+	})
+	t.Run("failed busy to idle emits session.error then idle", func(t *testing.T) {
+		tr := newTracker()
+		run(tr, stat("s1", "busy"))
+		e := json.RawMessage(`{"name":"MessageAbortedError","data":{"message":"Aborted"}}`)
+		got := tr.resync(nil, st(nil), map[string]json.RawMessage{"s1": e})
+		if r := render(got); !reflect.DeepEqual(r, []string{"session.error|s1|", "session.status|s1|"}) {
+			t.Fatalf("got %q", r)
+		}
+		for _, ev := range got {
+			if !synthetic(ev) {
+				t.Errorf("%s raw %s lacks synthetic", ev.Type, ev.Raw)
+			}
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(got[0].Raw, &raw); err != nil || len(raw) != 3 ||
+			string(raw["sessionID"]) != `"s1"` || string(raw["error"]) != string(e) || string(raw["synthetic"]) != "true" {
+			t.Fatalf("raw %s: %v", got[0].Raw, err)
+		}
+	})
+	t.Run("failed entry for a still-busy session emits nothing", func(t *testing.T) {
+		tr := newTracker()
+		run(tr, stat("s1", "busy"))
+		if evs := tr.resync(nil, st(map[string]string{"s1": "busy"}), map[string]json.RawMessage{"s1": json.RawMessage(`{}`)}); len(evs) != 0 {
 			t.Fatalf("got %v", render(evs))
 		}
 	})
 	t.Run("frames after a resync are deduped against it", func(t *testing.T) {
 		tr := newTracker()
-		tr.resync([]perm{{"per_1", "s1"}}, st(map[string]string{"s1": "busy"}))
+		tr.resync([]perm{{"per_1", "s1"}}, st(map[string]string{"s1": "busy"}), nil)
 		if got := run(tr, asked("per_1", "s1"), stat("s1", "busy")); len(got) != 0 {
 			t.Fatalf("got %q", got)
 		}
@@ -279,14 +305,14 @@ func TestTrackerBusyPruned(t *testing.T) {
 		t.Run("resync synthetic idle clears the entry, server "+name, func(t *testing.T) {
 			tr := newTracker()
 			run(tr, stat("s1", "busy"))
-			evs := tr.resync(nil, status)
+			evs := tr.resync(nil, status, nil)
 			if len(evs) != 1 || evs[0].Type != provider.SessionStatus || !strings.Contains(string(evs[0].Raw), `"idle"`) {
 				t.Fatalf("got %v, want one synthetic idle", render(evs))
 			}
 			if len(tr.busy) != 0 {
 				t.Fatalf("busy = %v after resync idle, want empty", tr.busy)
 			}
-			if again := tr.resync(nil, status); len(again) != 0 {
+			if again := tr.resync(nil, status, nil); len(again) != 0 {
 				t.Fatalf("second resync emitted %v", render(again))
 			}
 			if got := run(tr, stat("s1", "busy")); len(got) != 1 {
@@ -296,16 +322,16 @@ func TestTrackerBusyPruned(t *testing.T) {
 	}
 	t.Run("resync leaves an unseen idle session out of the map", func(t *testing.T) {
 		tr := newTracker()
-		if evs := tr.resync(nil, idle); len(evs) != 0 || len(tr.busy) != 0 {
+		if evs := tr.resync(nil, idle, nil); len(evs) != 0 || len(tr.busy) != 0 {
 			t.Fatalf("got %v, busy %v, want nothing", render(evs), tr.busy)
 		}
 	})
 	t.Run("resync busy then idle", func(t *testing.T) {
 		tr := newTracker()
-		if evs := tr.resync(nil, statuses{"s1": {"busy"}}); len(evs) != 1 || !tr.busy["s1"] || len(tr.busy) != 1 {
+		if evs := tr.resync(nil, statuses{"s1": {"busy"}}, nil); len(evs) != 1 || !tr.busy["s1"] || len(tr.busy) != 1 {
 			t.Fatalf("got %v, busy %v, want one busy and {s1: true}", render(evs), tr.busy)
 		}
-		if evs := tr.resync(nil, idle); len(evs) != 1 || len(tr.busy) != 0 {
+		if evs := tr.resync(nil, idle, nil); len(evs) != 1 || len(tr.busy) != 0 {
 			t.Fatalf("got %v, busy %v, want one idle and empty", render(evs), tr.busy)
 		}
 	})
@@ -991,4 +1017,79 @@ func TestAdapterSessionErrors(t *testing.T) {
 	if got, err := c.SessionErrors(bg, []string{"s1"}); err == nil || got != nil {
 		t.Fatalf("bad json: %v %v", got, err)
 	}
+}
+
+// quiet asserts nothing arrives within a short window.
+func quiet(t *testing.T, ch <-chan provider.Event) {
+	t.Helper()
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected event %+v", ev)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func askedBusy(t *testing.T) (*ocstub.Stub, <-chan provider.Event) {
+	t.Helper()
+	stub, _, ch := connectedWith(t, "", fast)
+	stub.Ask("s1", "p1")
+	recv(t, ch)
+	recv(t, ch)
+	return stub, ch
+}
+
+func wantIdle(t *testing.T, ch <-chan provider.Event) {
+	t.Helper()
+	if ev := recv(t, ch); ev.Type != provider.SessionStatus || !synthetic(ev) || !strings.Contains(string(ev.Raw), `"idle"`) {
+		t.Fatalf("want synthetic idle, got %+v", ev)
+	}
+}
+
+func wantSessionError(t *testing.T, ch <-chan provider.Event) {
+	t.Helper()
+	ev := recv(t, ch)
+	if ev.Type != provider.SessionError || ev.SessionID != "s1" || !synthetic(ev) ||
+		!strings.Contains(string(ev.Raw), `"name":"MessageAbortedError"`) {
+		t.Fatalf("want synthetic session.error, got %+v (%s)", ev, ev.Raw)
+	}
+}
+
+func TestReconnectMissedFailure(t *testing.T) {
+	t.Run("failed session emits error then idle", func(t *testing.T) {
+		stub, ch := askedBusy(t)
+		stub.DropStream(func() { stub.Fail("s1") })
+		wantSessionError(t, ch)
+		wantIdle(t, ch)
+	})
+	t.Run("errored then retried emits only idle", func(t *testing.T) {
+		stub, ch := askedBusy(t)
+		stub.DropStream(func() {
+			stub.Fail("s1")
+			stub.Ask("s1", "p2")
+			stub.ResolveExternally("p2")
+			stub.Idle("s1")
+		})
+		wantIdle(t, ch)
+	})
+	t.Run("message read failure retries until restored", func(t *testing.T) {
+		stub, ch := askedBusy(t)
+		stub.DropStream(func() { stub.Fail("s1"); stub.FailMessages(500) })
+		quiet(t, ch)
+		stub.FailMessages(0)
+		wantSessionError(t, ch)
+		wantIdle(t, ch)
+	})
+	t.Run("no busy to idle transition reads no messages", func(t *testing.T) {
+		stub, ch := askedBusy(t)
+		stub.FailMessages(500)
+		stub.DropStream(func() { stub.ResolveExternally("p1") })
+		if ev := recv(t, ch); ev.Type != provider.PermissionReplied {
+			t.Fatalf("got %+v", ev)
+		}
+	})
+	t.Run("missing session counts as no error", func(t *testing.T) {
+		stub, ch := askedBusy(t)
+		stub.DropStream(func() { stub.Fail("s1"); stub.FailMessages(404) })
+		wantIdle(t, ch)
+	})
 }
