@@ -63,6 +63,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "POST", prefix+"/approvals/{permission_id}/reply", h.reply)
 	route(m, "GET", prefix+"/sessions", h.sessions)
 	route(m, "GET", prefix+"/sessions/{session_id}/commands", h.sessionCommands)
+	route(m, "GET", prefix+"/projects/{project_id}/commands", h.projectCommands)
 	route(m, "GET", prefix+"/events", h.eventsPage)
 	route(m, "GET", prefix+"/commands/{command_id}", h.command)
 	route(m, "POST", prefix+"/sessions/{session_id}/prompt", h.prompt)
@@ -424,9 +425,9 @@ func (h *handlers) command(w http.ResponseWriter, r *http.Request) {
 	}{v, rows, causes})
 }
 
-// maxSessionCommands caps one session's command list. Every transition appends a row, so a
-// long run holds thousands of commands and an uncapped list is not a list a human reads.
-// ponytail: a flat cap on commands; page from a cursor if a real session ever needs one.
+// maxSessionCommands caps one command list. Every transition appends a row, so a long run holds
+// thousands of commands and an uncapped list is not a list a human reads.
+// ponytail: a flat cap on commands; page from a cursor if a real scope ever needs one.
 const maxSessionCommands = 1000
 
 // sessionCommands lists every command of a session, each rebuilt from its own COMPLETE group of
@@ -450,6 +451,37 @@ func (h *handlers) sessionCommands(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
+	h.writeCommandList(w, r, rows)
+}
+
+// projectCommands is sessionCommands for a project: the same envelope, the same cap and the
+// same complete-group rebuild, but across EVERY session of the project, in creation order. There
+// is no projects table, so a project the log has never carried is 404 — the same weak-but-honest
+// notion a session uses — and a project with no commands is 200 and an empty array.
+func (h *handlers) projectCommands(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	pid := r.PathValue("project_id")
+	known, err := h.st.ProjectKnown(ctx, pid)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if !known {
+		writeErr(w, 404, "not_found", "no such project")
+		return
+	}
+	rows, err := h.st.ProjectTransitions(ctx, pid)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	h.writeCommandList(w, r, rows)
+}
+
+// writeCommandList renders one command list from rows already scoped to a session or a project:
+// every command rebuilt from its own COMPLETE group of transition rows, in creation order, capped
+// at maxSessionCommands with truncated saying so. It reads only, so as_of_seq cannot move.
+func (h *handlers) writeCommandList(w http.ResponseWriter, r *http.Request, rows []events.Event) {
 	groups := groupByCorrelation(rows)
 	views := make([]commands.View, 0, min(len(groups), maxSessionCommands))
 	for i, g := range groups {
@@ -463,7 +495,7 @@ func (h *handlers) sessionCommands(w http.ResponseWriter, r *http.Request) {
 		}
 		views = append(views, v)
 	}
-	head, err := h.st.Head(ctx)
+	head, err := h.st.Head(r.Context())
 	if err != nil {
 		h.fail(w, r, err)
 		return

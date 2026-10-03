@@ -372,6 +372,39 @@ func (s *Store) SessionKnown(ctx context.Context, sessionID string) (bool, error
 	return err == nil, err
 }
 
+const qProjectTransitions = `SELECT ` + cols + ` FROM events
+WHERE type='command.transitioned' AND project_id=?
+ORDER BY seq`
+
+// ProjectTransitions returns EVERY command.transitioned row carrying projectID, terminal and
+// open alike, ascending by seq, exactly as SessionTransitions does per session but across
+// every session of the project; never a nil slice. The equality predicate is enough on its own:
+// cols COALESCEs project_id to ” so a NULL project reaches Go as "" and matches no project.
+// Unlike ix_session there is no index on project_id, so this is a scan: a project with a lot of
+// history is the reason a project_id index is a measured follow-up, not a guess. Must be called
+// outside a transaction.
+func (s *Store) ProjectTransitions(ctx context.Context, projectID string) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, qProjectTransitions, projectID)
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows)
+}
+
+const qProjectKnown = `SELECT 1 FROM events WHERE project_id=? LIMIT 1`
+
+// ProjectKnown reports whether any row of the log carries projectID (transitions or not): the
+// last false is sql.ErrNoRows, not an error. There is no projects table, so this is the same
+// weak-but-honest notion SessionKnown is for a session. Must be called outside a transaction.
+func (s *Store) ProjectKnown(ctx context.Context, projectID string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, qProjectKnown, projectID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // FindNonTerminalCommand returns a command carrying permissionID whose own newest
 // state is non-terminal (REQUESTED…DISPATCHED), if there is one. It holds the
 // "at most one live approval per permission" invariant that 002 removed from the

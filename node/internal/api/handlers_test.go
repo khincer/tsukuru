@@ -1281,8 +1281,8 @@ func TestPathsDefined(t *testing.T) {
 	want := map[string]string{
 		"/api/v1/approvals": "get", "/api/v1/approvals/{permission_id}/reply": "post", "/api/v1/sessions": "get",
 		"/api/v1/events": "get", "/api/v1/sessions/{session_id}/prompt": "post", "/api/v1/sessions/{session_id}/abort": "post",
-		"/api/v1/sessions/{session_id}/commands": "get",
-		"/api/v1/ws":                             "get", "/api/v1/commands/{command_id}": "get", "/api/v1/node": "get",
+		"/api/v1/sessions/{session_id}/commands": "get", "/api/v1/projects/{project_id}/commands": "get",
+		"/api/v1/ws": "get", "/api/v1/commands/{command_id}": "get", "/api/v1/node": "get",
 		"/api/v1/auth/exchange": "post", "/api/v1/auth/devices": "get", "/api/v1/auth/devices/{id}": "delete",
 	}
 	for p, m := range want {
@@ -1299,10 +1299,11 @@ func TestPathsDefined(t *testing.T) {
 	}
 	// every documented operation is actually routed: an unrouted one answers the 404/405 envelope
 	g := newRig(t)
-	// Path parameters are replaced by x below, so give x a row in the log: a routed endpoint that
-	// owns a documented 404 then answers its own way and reads as routed. An unrouted path still
-	// answers "no such route", whose code is not_found too, so this weakens nothing.
-	if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "node.abort", SessionID: "x", Payload: []byte(`{}`)}); err != nil {
+	// Path parameters are replaced by x below, so give x a row in the log carrying BOTH ids: a
+	// routed endpoint that owns a documented 404 then answers its own way and reads as routed. An
+	// unrouted path still answers "no such route", whose code is not_found too, so this weakens
+	// nothing.
+	if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "node.abort", ProjectID: "x", SessionID: "x", Payload: []byte(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
 	param := regexp.MustCompile(`\{[^}]+\}`)
@@ -2109,11 +2110,27 @@ func TestGitStatusNeedsTheToken(t *testing.T) {
 // command's created_at (its first row) and updated_at (its newest row) can be told apart.
 func (g *rig) seedCmd(sid, corr, state, ts string) {
 	g.t.Helper()
+	g.appendCmd("", sid, corr, state, ts)
+}
+
+// seedPCmd is seedCmd for a project: the project-scoped list needs rows that carry a project
+// id, and seedCmd's never do.
+func (g *rig) seedPCmd(pid, sid, corr, state, ts string) {
+	g.t.Helper()
+	g.appendCmd(pid, sid, corr, state, ts)
+}
+
+func (g *rig) appendCmd(pid, sid, corr, state, ts string) {
+	g.t.Helper()
 	p := `{"command_id":"` + corr + `","kind":"reply_permission","permission_id":"p1","state":"` + state + `"`
 	if state == "FAILED" {
 		p += `,"error_code":"provider_error","error_message":"boom"`
 	}
-	if _, err := g.st.Append(ctx, nil, events.Event{TS: ts, Type: "command.transitioned", SessionID: sid, CorrelationID: corr, Payload: []byte(p + `}`)}); err != nil {
+	e := events.Event{TS: ts, Type: "command.transitioned", SessionID: sid, CorrelationID: corr, Payload: []byte(p + `}`)}
+	if pid != "" {
+		e.ProjectID = pid
+	}
+	if _, err := g.st.Append(ctx, nil, e); err != nil {
 		g.t.Fatal(err)
 	}
 }
@@ -2294,5 +2311,155 @@ func TestSessionCommandsSchema(t *testing.T) {
 		if err := schematest.Valid(t, "CommandsResponse", []byte(tc.body)); (err == nil) != tc.ok {
 			t.Errorf("%s: valid = %v, want %v (%v)", tc.name, err == nil, tc.ok, err)
 		}
+	}
+}
+
+// projList reads the project list and checks the status. It reuses CommandsResponse, already
+// schema-checked by TestSessionCommandsSchema: both endpoints return the same envelope.
+func (g *rig) projList(pid string) (b commandsBody, raw string) {
+	g.t.Helper()
+	rec := g.call("GET", "/projects/"+pid+"/commands", "")
+	if rec.Code != 200 {
+		g.t.Fatalf("status %d, want 200 (body %q)", rec.Code, rec.Body)
+	}
+	decode(g.t, rec, &b)
+	if strings.Contains(rec.Body.String(), tok) {
+		g.t.Fatalf("the body carries the token: %q", rec.Body)
+	}
+	return b, rec.Body.String()
+}
+
+// TestProjectCommands: every command of the project, across every session of it, in creation
+// order — the project-scoped twin of TestSessionCommands.
+func TestProjectCommands(t *testing.T) {
+	g := newRig(t)
+	g.seedPCmd("prj-1", "s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z")  // 1
+	g.seedPCmd("prj-1", "s2", "cmd-b", "REQUESTED", "2026-01-01T00:00:01Z")  // 2 another session
+	g.seedPCmd("prj-1", "s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:02Z")  // 3
+	g.seedPCmd("prj-1", "s1", "cmd-c", "FAILED", "2026-01-01T00:00:03Z")     // 4
+	g.seedPCmd("prj-1", "s2", "cmd-b", "DISPATCHED", "2026-01-01T00:00:04Z") // 5 open
+	g.seedPCmd("prj-2", "s1", "cmd-x", "SUCCEEDED", "2026-01-01T00:00:05Z")  // 6 another project
+	g.seedCmd("s1", "cmd-n", "SUCCEEDED", "2026-01-01T00:00:06Z")            // 7 no project at all
+	b, _ := g.projList("prj-1")
+	if len(b.Commands) != 3 || b.AsOf != 7 || b.Truncated {
+		t.Fatalf("%d commands as_of %d truncated %v, want 3 as_of 7 not truncated", len(b.Commands), b.AsOf, b.Truncated)
+	}
+	got := []string{b.Commands[0].CommandID, b.Commands[1].CommandID, b.Commands[2].CommandID}
+	if !slices.Equal(got, []string{"cmd-a", "cmd-b", "cmd-c"}) {
+		t.Fatalf("commands %v, want creation order across both sessions [cmd-a cmd-b cmd-c]", got)
+	}
+	byID := map[string]commands.View{}
+	for _, c := range b.Commands {
+		byID[c.CommandID] = c
+		if c.SessionID == "" || c.PermissionID != "p1" {
+			t.Errorf("command %s: %+v", c.CommandID, c)
+		}
+	}
+	// completed_at on the terminal ones, error only on FAILED, none on the open one.
+	for id, want := range map[string]commands.State{"cmd-a": commands.Succeeded, "cmd-c": commands.Failed} {
+		if c := byID[id]; c.State != want || c.CompletedAt == "" {
+			t.Errorf("%s: state %q completed_at %q, want %q and a completed_at", id, c.State, c.CompletedAt, want)
+		}
+	}
+	if c := byID["cmd-a"]; c.Error != nil {
+		t.Errorf("cmd-a is %s, not FAILED, so it carries no error: %+v", c.State, c.Error)
+	}
+	if c := byID["cmd-c"]; c.Error == nil || c.Error.Code != "provider_error" {
+		t.Errorf("the FAILED command carries its error: %+v", c.Error)
+	}
+	if c := byID["cmd-b"]; c.State != commands.Dispatched || c.CompletedAt != "" || c.Error != nil {
+		t.Errorf("an open command has no completed_at and no error: %+v", c)
+	}
+}
+
+// TestProjectCommandsCreatedAtIsTheFirstRow is the project-scoped twin of
+// TestSessionCommandsCreatedAtIsTheFirstRow: ProjectTransitions hands ViewOf each command's
+// COMPLETE group, so created_at is the first row's ts and never equals updated_at. A
+// newest-row-per-command query would flatten every project's history.
+func TestProjectCommandsCreatedAtIsTheFirstRow(t *testing.T) {
+	g := newRig(t)
+	g.seedPCmd("prj-1", "s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z")
+	g.seedPCmd("prj-1", "s1", "cmd-a", "DISPATCHED", "2026-01-01T00:00:05Z")
+	g.seedPCmd("prj-1", "s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:09Z")
+	b, _ := g.projList("prj-1")
+	if len(b.Commands) != 1 {
+		t.Fatalf("%d commands, want 1", len(b.Commands))
+	}
+	c := b.Commands[0]
+	if c.CreatedAt != "2026-01-01T00:00:00Z" || c.UpdatedAt != "2026-01-01T00:00:09Z" {
+		t.Fatalf("created_at %q updated_at %q, want the first and the newest row's ts", c.CreatedAt, c.UpdatedAt)
+	}
+	if c.CreatedAt == c.UpdatedAt {
+		t.Fatalf("created_at == updated_at (%q): the command was rebuilt from one row only", c.CreatedAt)
+	}
+}
+
+func TestProjectCommandsOrderIsStable(t *testing.T) {
+	g := newRig(t)
+	for i, corr := range []string{"cmd-a", "cmd-b", "cmd-c", "cmd-d"} {
+		g.seedPCmd("prj-1", fmt.Sprintf("s%d", i%2), corr, "REQUESTED", fmt.Sprintf("2026-01-01T00:00:0%dZ", i))
+		if i == 1 { // an open one among the terminal ones
+			g.seedPCmd("prj-1", "s1", corr, "DISPATCHED", fmt.Sprintf("2026-01-01T00:01:0%dZ", i))
+		}
+	}
+	want := []string{"cmd-a", "cmd-b", "cmd-c", "cmd-d"}
+	for range 2 {
+		b, _ := g.projList("prj-1")
+		got := make([]string, len(b.Commands))
+		for i, c := range b.Commands {
+			got[i] = c.CommandID
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("commands %v, want creation order %v", got, want)
+		}
+	}
+}
+
+func TestProjectCommandsKnownButEmpty(t *testing.T) {
+	g := newRig(t)
+	g.seedPCmd("prj-1", "s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z")
+	if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "x", ProjectID: "prj-2", SessionID: "s1", Payload: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	// prj-2 is known from that non-command row, so it is 200 with an empty array.
+	b, raw := g.projList("prj-2")
+	if len(b.Commands) != 0 || b.Truncated || b.AsOf != 2 {
+		t.Fatalf("%d commands as_of %d truncated %v, want 0 as_of 2 not truncated", len(b.Commands), b.AsOf, b.Truncated)
+	}
+	if !strings.Contains(raw, `"commands":[]`) {
+		t.Fatalf("a known project with no commands is an empty array, never null: %s", raw)
+	}
+	g.want(g.call("GET", "/projects/prj-1/commands", ""), 200, "CommandsResponse")
+}
+
+func TestProjectCommandsUnknownProjectIs404(t *testing.T) {
+	g := newRig(t)
+	g.seedCmd("s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:00Z")
+	rec := g.call("GET", "/projects/prj_missing/commands", "")
+	g.wantErr(rec, 404, "not_found")
+	// the message must name the missing project: an unrouted path answers "no such route".
+	if !strings.Contains(rec.Body.String(), "no such project") {
+		t.Fatalf("body %q, want it to say no such project", rec.Body)
+	}
+}
+
+func TestProjectCommandsNeedsTheToken(t *testing.T) {
+	g := newRig(t)
+	g.seedPCmd("prj-1", "s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:00Z")
+	g.wantErr(g.call("GET", "/projects/prj-1/commands", "", "Authorization", ""), 401, "unauthorized")
+}
+
+func TestProjectCommandsCap(t *testing.T) {
+	g := newRig(t)
+	const n = 1005
+	for i := range n {
+		g.seedPCmd("prj-1", "s1", fmt.Sprintf("cmd-%04d", i), "REQUESTED", "2026-01-01T00:00:00Z")
+	}
+	b, _ := g.projList("prj-1")
+	if len(b.Commands) != 1000 || !b.Truncated {
+		t.Fatalf("%d commands truncated %v, want 1000 truncated", len(b.Commands), b.Truncated)
+	}
+	if c := b.Commands[0]; c.CommandID != "cmd-0000" {
+		t.Fatalf("the cap drops the newest commands, not the oldest: first is %s", c.CommandID)
 	}
 }

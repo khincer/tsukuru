@@ -98,6 +98,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/commands": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every command of a project, terminal and open alike
+         * @description The project-scoped twin of listSessionCommands, and the same envelope: commands come back in creation order, each rebuilt from its own complete group of transition rows, across every session of the project. There is no projects table, so a project the log has never carried is 404 and a project with no commands is 200 with an empty array. The list is read-only and appends nothing, so as_of_seq does not move. At most 1000 commands are returned: truncated is then true and the OLDEST commands are the ones kept.
+         */
+        get: operations["listProjectCommands"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{session_id}/commands": {
         parameters: {
             query?: never;
@@ -701,6 +721,32 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommandTrace"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    listProjectCommands: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The commands at as_of_seq */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommandsResponse"];
                 };
             };
             401: components["responses"]["Error"];

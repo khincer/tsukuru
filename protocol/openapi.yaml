@@ -98,6 +98,26 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{project_id}/commands:
+    get:
+      operationId: listProjectCommands
+      summary: Every command of a project, terminal and open alike
+      description: >-
+        The project-scoped twin of listSessionCommands, and the same envelope: commands come back in
+        creation order, each rebuilt from its own complete group of transition rows, across every
+        session of the project. There is no projects table, so a project the log has never carried
+        is 404 and a project with no commands is 200 with an empty array. The list is read-only and
+        appends nothing, so as_of_seq does not move. At most 1000 commands are returned: truncated
+        is then true and the OLDEST commands are the ones kept.
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200': {description: The commands at as_of_seq, content: {application/json: {schema: {$ref: '#/components/schemas/CommandsResponse'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
   /api/v1/sessions/{session_id}/commands:
     get:
       operationId: listSessionCommands
