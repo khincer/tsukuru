@@ -200,8 +200,8 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
    on 2026-10-03 against OpenCode 1.18.34 (`opencode serve --port 4096`; the default port is
    random). A browser pass against a real OpenCode is still open; it settles the remaining
    unknowns listed under Risks.
-6. **CI runners.** `actions/checkout@v4` and `actions/setup-go@v5` run on the
-   deprecated Node 20 runtime; bump them. `ubuntu-latest` moves to 26 on 2026-10-19.
+6. ~~CI runners~~ — done: `actions/checkout@v7` and `actions/setup-go@v7` run on node24.
+   `ubuntu-latest` moves to Ubuntu 26 on 2026-10-19; left unpinned, CI will show any break.
 7. **Web test flake.** `SessionScreen.test.tsx` ("the history lands from seq 0…")
    sometimes fails with `res.sessions is not iterable` in `reduceSessions`; it failed
    once on PR #12 and passed on rerun.
