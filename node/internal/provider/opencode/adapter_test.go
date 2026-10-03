@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -925,5 +926,69 @@ func TestResyncReplacesNegatives(t *testing.T) {
 	stub.Idle("s9")
 	if got := nextOf(t, ch, provider.SessionStatus, "s9").ProjectID; got != "B" {
 		t.Fatalf("s9 project after resync = %q, want B (negative cleared)", got)
+	}
+}
+
+func TestLastError(t *testing.T) {
+	user := message{}
+	user.Info.Role = "user"
+	asst := func(e string) message {
+		m := message{}
+		m.Info.Role = "assistant"
+		m.Info.Error = json.RawMessage(e)
+		return m
+	}
+	boom := `{"name":"SomeUnknownError","data":{"message":"x"}}`
+	for _, tc := range []struct {
+		name string
+		msgs []message
+		want string
+	}{
+		{"empty", nil, ""},
+		{"user only", []message{user}, ""},
+		{"clean assistant", []message{user, asst("")}, ""},
+		{"errored assistant", []message{user, asst(boom)}, boom},
+		{"error then user", []message{asst(boom), user}, ""},
+		{"null error", []message{user, asst("null")}, ""},
+		{"errored then retried", []message{user, asst(boom), user, asst("")}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lastError(tc.msgs); string(got) != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAdapterSessionErrors(t *testing.T) {
+	stub := ocstub.New("")
+	defer stub.Close()
+	stub.Ask("s1", "p1")
+	stub.Fail("s1")
+	stub.Ask("s2", "p2")
+	a, err := New(NewConfig(stub.URL(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.SessionErrors(bg, []string{"s1", "s2", "gone"})         // gone: 404, skipped
+	want := `{"data":{"message":"Aborted"},"name":"MessageAbortedError"}` // the stub's encoding, passed through byte-identical
+	if err != nil || len(got) != 1 || string(got["s1"]) != want {
+		t.Fatalf("got %s, %v", got, err)
+	}
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++; w.WriteHeader(500) }))
+	defer srv.Close()
+	b, _ := New(NewConfig(srv.URL, ""))
+	if got, err := b.SessionErrors(bg, nil); err != nil || len(got) != 0 || hits != 0 {
+		t.Fatalf("empty ids: %v %v hits %d", got, err, hits)
+	}
+	if got, err := b.SessionErrors(bg, []string{"s1"}); err == nil || got != nil {
+		t.Fatalf("500: %v %v", got, err)
+	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("nope")) }))
+	defer bad.Close()
+	c, _ := New(NewConfig(bad.URL, ""))
+	if got, err := c.SessionErrors(bg, []string{"s1"}); err == nil || got != nil {
+		t.Fatalf("bad json: %v %v", got, err)
 	}
 }

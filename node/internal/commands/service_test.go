@@ -1374,6 +1374,9 @@ func (s slowTruth) UnresolvedPermissions(c context.Context) ([]string, error) {
 func (s slowTruth) SessionStatusMap(c context.Context) (map[string]string, error) {
 	return nil, s.wait(c)
 }
+func (s slowTruth) SessionErrors(c context.Context, _ []string) (map[string]json.RawMessage, error) {
+	return nil, s.wait(c)
+}
 
 // A permission the provider still lists as unresolved never got its reply: the command
 // ends FAILED recovery_interrupted, recovery sends no reply, and the permission is
@@ -2651,6 +2654,10 @@ func (d *deadlines) UnresolvedPermissions(c context.Context) ([]string, error) {
 func (d *deadlines) SessionStatusMap(c context.Context) (map[string]string, error) {
 	d.rec("SessionStatusMap", c)
 	return d.Fake.SessionStatusMap(c)
+}
+func (d *deadlines) SessionErrors(c context.Context, sids []string) (map[string]json.RawMessage, error) {
+	d.rec("SessionErrors", c)
+	return d.Fake.SessionErrors(c, sids)
 }
 
 // wantWindow asserts the named call ran and had (lo, hi] left of its deadline.

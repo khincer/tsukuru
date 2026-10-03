@@ -31,20 +31,23 @@ type Fake struct {
 	// truth query fail; recovery degradation tests drive them through these.
 	UnresolvedPermissionsErr error
 	SessionStatusMapErr      error
+	// SessionErrorsErr, when set, makes SessionErrors fail.
+	SessionErrorsErr error
 
 	mu       sync.Mutex // guards Calls, pending, replied, closed, ch, sessions, status and prompts
 	ch       chan provider.Event
 	pending  map[string]string // permission id -> session id
 	replied  map[string]bool
 	closed   bool
-	sessions []provider.Session // seeded first, then sessions first seen through Ask
-	status   map[string]string  // session id -> busy|idle, from the status events emitted
+	sessions []provider.Session         // seeded first, then sessions first seen through Ask
+	status   map[string]string          // session id -> busy|idle, from the status events emitted
+	errs     map[string]json.RawMessage // session id -> error of its newest run, from session.error events
 	prompts  int
 }
 
 func New() *Fake {
 	f := &Fake{ch: make(chan provider.Event, 64), pending: map[string]string{}, replied: map[string]bool{},
-		status: map[string]string{}}
+		status: map[string]string{}, errs: map[string]json.RawMessage{}}
 	f.OnReply = func(c Call) ([]provider.Event, error) {
 		return []provider.Event{
 			{Type: provider.PermissionReplied, SessionID: c.SessionID, PermissionID: c.PermissionID},
@@ -80,6 +83,15 @@ func (f *Fake) emit(ev provider.Event) {
 		}
 		if json.Unmarshal(ev.Raw, &s) == nil && s.Status.Type != "" {
 			f.status[ev.SessionID] = s.Status.Type
+			if s.Status.Type == "busy" {
+				delete(f.errs, ev.SessionID) // a new run: its newest message is clean
+			}
+		}
+	}
+	if ev.Type == provider.SessionError && ev.SessionID != "" {
+		var e struct{ Error json.RawMessage }
+		if json.Unmarshal(ev.Raw, &e) == nil && len(e.Error) > 0 {
+			f.errs[ev.SessionID] = e.Error
 		}
 	}
 	select {
@@ -245,6 +257,23 @@ func (f *Fake) SessionStatusMap(context.Context) (map[string]string, error) {
 		return nil, f.SessionStatusMapErr
 	}
 	return maps.Clone(f.status), nil
+}
+
+// SessionErrors reports the error of the newest session.error emitted for each
+// requested session, until it goes busy again; SessionErrorsErr fails it instead.
+func (f *Fake) SessionErrors(_ context.Context, sids []string) (map[string]json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.SessionErrorsErr != nil {
+		return nil, f.SessionErrorsErr
+	}
+	out := map[string]json.RawMessage{}
+	for _, sid := range sids {
+		if e, ok := f.errs[sid]; ok {
+			out[sid] = e
+		}
+	}
+	return out, nil
 }
 
 var _ provider.Provider = (*Fake)(nil)

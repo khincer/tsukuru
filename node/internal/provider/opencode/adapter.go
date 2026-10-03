@@ -384,6 +384,39 @@ func (a *Adapter) SessionStatusMap(ctx context.Context) (map[string]string, erro
 	return out, nil
 }
 
+// SessionErrors reports, per session, the error carried by its newest message when
+// that is an assistant message. A session the server no longer knows (404) has no
+// error; any other failed read returns the error rather than a guess.
+func (a *Adapter) SessionErrors(ctx context.Context, sids []string) (map[string]json.RawMessage, error) {
+	out := map[string]json.RawMessage{}
+	for _, sid := range sids {
+		msgs, err := a.c.Messages(ctx, sid)
+		if errors.Is(err, errNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if e := lastError(msgs); e != nil {
+			out[sid] = e
+		}
+	}
+	return out, nil
+}
+
+// lastError is the error of the last message when it is an assistant message with a
+// non-null error, else nil. It never branches on the error's name.
+func lastError(msgs []message) json.RawMessage {
+	if len(msgs) == 0 {
+		return nil
+	}
+	m := msgs[len(msgs)-1]
+	if m.Info.Role != "assistant" || len(m.Info.Error) == 0 || string(m.Info.Error) == "null" {
+		return nil
+	}
+	return m.Info.Error
+}
+
 // CreateSession creates a session with the given permission rules and returns its id.
 func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, error) {
 	return a.c.CreateSession(ctx, rules)

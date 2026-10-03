@@ -2,6 +2,7 @@ package fake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -384,5 +385,34 @@ func TestEmitStampsProject(t *testing.T) {
 		if ev.ProjectID != want {
 			t.Errorf("event %d (%s %s): ProjectID %q, want %q", i, ev.Type, ev.SessionID, ev.ProjectID, want)
 		}
+	}
+}
+
+// SessionErrors answers from the session.error events emitted: the error object of
+// the newest one, filtered to the asked ids, gone once the session goes busy again.
+func TestSessionErrors(t *testing.T) {
+	ctx := context.Background()
+	f, _ := connect(t)
+	f.Ask("s1", "p1")
+	f.Ask("s2", "p2")
+	if err := f.Abort(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.SessionErrors(ctx, []string{"s1", "s2", "sZ"})
+	want := map[string]json.RawMessage{"s1": json.RawMessage(`{"name":"MessageAbortedError","data":{"message":"Aborted"}}`)}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %s, %v, want %s", got, err, want)
+	}
+	if got, _ := f.SessionErrors(ctx, []string{"s2"}); len(got) != 0 {
+		t.Fatalf("unrequested/clean session: %s", got)
+	}
+	f.Ask("s1", "p3") // busy again: a new run, clean newest message
+	if got, _ := f.SessionErrors(ctx, []string{"s1"}); len(got) != 0 {
+		t.Fatalf("after busy: %s", got)
+	}
+	boom := errors.New("boom")
+	f.SessionErrorsErr = boom
+	if got, err := f.SessionErrors(ctx, []string{"s1"}); !errors.Is(err, boom) || got != nil {
+		t.Fatalf("got %s, %v, want nil, boom", got, err)
 	}
 }

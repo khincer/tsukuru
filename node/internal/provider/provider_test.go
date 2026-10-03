@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -11,8 +12,9 @@ import (
 // Method expressions on the interface: dropping either truth query turns these
 // two lines into a compile error, which is the point of this file.
 var (
-	_ func(Provider, context.Context) ([]string, error)          = Provider.UnresolvedPermissions
-	_ func(Provider, context.Context) (map[string]string, error) = Provider.SessionStatusMap
+	_ func(Provider, context.Context) ([]string, error)                             = Provider.UnresolvedPermissions
+	_ func(Provider, context.Context) (map[string]string, error)                    = Provider.SessionStatusMap
+	_ func(Provider, context.Context, []string) (map[string]json.RawMessage, error) = Provider.SessionErrors
 )
 
 // TestProviderFullSurface pins the contract's method set: the operational calls
@@ -20,7 +22,7 @@ var (
 func TestProviderFullSurface(t *testing.T) {
 	tp := reflect.TypeFor[Provider]()
 	for _, m := range []string{"Connect", "ReplyPermission", "SendPrompt", "Abort", "Sessions",
-		"UnresolvedPermissions", "SessionStatusMap"} {
+		"UnresolvedPermissions", "SessionStatusMap", "SessionErrors"} {
 		if _, ok := tp.MethodByName(m); !ok {
 			t.Errorf("Provider has no method %s", m)
 		}
