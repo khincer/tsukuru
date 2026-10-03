@@ -1457,3 +1457,70 @@ func TestOpenCommandsPlan(t *testing.T) {
 		t.Fatalf("plan does not SEARCH ix_session: %q", got)
 	}
 }
+
+// putT appends one command.transitioned row of sessionID whose ts is its state, so the
+// ts order and the seq order agree.
+func putT(t *testing.T, s *Store, sid, corr, state string) {
+	t.Helper()
+	p := `{"command_id":"` + corr + `","state":"` + state + `","permission_id":"p1"}`
+	if _, err := s.Append(ctx, nil, Event{TS: state, Type: "command.transitioned", SessionID: sid, CorrelationID: corr, Payload: []byte(p)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSessionTransitions: EVERY command.transitioned row of the session, terminal ones
+// included, ascending by seq. The caller rebuilds each command from its own complete group
+// of rows, so the newest-row-per-command shape of qOpenCommands would leave every command
+// with a single row and created_at == updated_at. An unknown session is empty, never nil.
+func TestSessionTransitions(t *testing.T) {
+	s := open(t, ":memory:")
+	putT(t, s, "s1", "cmd-a", "REQUESTED")    // 1
+	putT(t, s, "s1", "cmd-b", "REQUESTED")    // 2
+	putT(t, s, "s1", "cmd-a", "DISPATCHED")   // 3
+	putT(t, s, "other", "cmd-x", "SUCCEEDED") // 4 another session
+	putT(t, s, "s1", "cmd-a", "SUCCEEDED")    // 5 terminal row is kept
+	putT(t, s, "s1", "cmd-b", "FAILED")       // 6 terminal row is kept
+	got, err := s.SessionTransitions(ctx, "s1")
+	if err != nil || got == nil || !reflect.DeepEqual(seqs(got), []int64{1, 2, 3, 5, 6}) {
+		t.Fatalf("SessionTransitions(s1) = %v, %v, want every row of s1 ascending [1 2 3 5 6]", seqs(got), err)
+	}
+	for i, e := range got {
+		if e.SessionID != "s1" || e.Type != "command.transitioned" {
+			t.Errorf("row %d is %s/%s, not a transition of s1", e.Seq, e.SessionID, e.Type)
+		}
+		if e.Seq >= 5 && i < 2 {
+			t.Errorf("row %d out of order", e.Seq)
+		}
+	}
+	if empty, err := s.SessionTransitions(ctx, "missing"); err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("an unknown session is an empty non-nil slice, got %v, %v", empty, err)
+	}
+}
+
+// TestSessionTransitionsPlan: the session_id equality is a SEARCH on ix_session, not a scan.
+func TestSessionTransitionsPlan(t *testing.T) {
+	got := plan(t, open(t, ":memory:"), qSessionTransitions, "s1")
+	t.Logf("plan: %q", got)
+	indexed := false
+	for _, d := range got {
+		indexed = indexed || (strings.HasPrefix(d, "SEARCH") && strings.Contains(d, "ix_session"))
+	}
+	if !indexed {
+		t.Fatalf("plan does not SEARCH ix_session: %q", got)
+	}
+}
+
+// TestSessionKnown: a session is known once ANY row carries its id, transition row or not,
+// and unknown otherwise.
+func TestSessionKnown(t *testing.T) {
+	s := open(t, ":memory:")
+	putP(t, s, "s1", "prj-1") // 1 no command.transitioned row, still known
+	if known, err := s.SessionKnown(ctx, "s1"); err != nil || !known {
+		t.Fatalf("SessionKnown(s1) = %v, %v, want true", known, err)
+	}
+	for _, sid := range []string{"s2", "", "s-1"} {
+		if known, err := s.SessionKnown(ctx, sid); err != nil || known {
+			t.Errorf("SessionKnown(%q) = %v, %v, want false", sid, known, err)
+		}
+	}
+}

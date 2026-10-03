@@ -1281,7 +1281,8 @@ func TestPathsDefined(t *testing.T) {
 	want := map[string]string{
 		"/api/v1/approvals": "get", "/api/v1/approvals/{permission_id}/reply": "post", "/api/v1/sessions": "get",
 		"/api/v1/events": "get", "/api/v1/sessions/{session_id}/prompt": "post", "/api/v1/sessions/{session_id}/abort": "post",
-		"/api/v1/ws": "get", "/api/v1/commands/{command_id}": "get", "/api/v1/node": "get",
+		"/api/v1/sessions/{session_id}/commands": "get",
+		"/api/v1/ws":                             "get", "/api/v1/commands/{command_id}": "get", "/api/v1/node": "get",
 		"/api/v1/auth/exchange": "post", "/api/v1/auth/devices": "get", "/api/v1/auth/devices/{id}": "delete",
 	}
 	for p, m := range want {
@@ -1298,6 +1299,12 @@ func TestPathsDefined(t *testing.T) {
 	}
 	// every documented operation is actually routed: an unrouted one answers the 404/405 envelope
 	g := newRig(t)
+	// Path parameters are replaced by x below, so give x a row in the log: a routed endpoint that
+	// owns a documented 404 then answers its own way and reads as routed. An unrouted path still
+	// answers "no such route", whose code is not_found too, so this weakens nothing.
+	if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "node.abort", SessionID: "x", Payload: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
 	param := regexp.MustCompile(`\{[^}]+\}`)
 	for p, item := range paths {
 		if strings.HasPrefix(p, "/api/v1/auth/") {
@@ -2096,4 +2103,196 @@ func TestGitStatusNeedsTheToken(t *testing.T) {
 	g := newRig(t)
 	g.f.AddSession(provider.Session{ID: "s1", Directory: t.TempDir()})
 	g.wantErr(g.call("GET", "/git/status?session_id=s1", "", "Authorization", ""), 401, "unauthorized")
+}
+
+// seedCmd appends one command.transitioned row of sid. Each row gets its own ts, so a
+// command's created_at (its first row) and updated_at (its newest row) can be told apart.
+func (g *rig) seedCmd(sid, corr, state, ts string) {
+	g.t.Helper()
+	p := `{"command_id":"` + corr + `","kind":"reply_permission","permission_id":"p1","state":"` + state + `"`
+	if state == "FAILED" {
+		p += `,"error_code":"provider_error","error_message":"boom"`
+	}
+	if _, err := g.st.Append(ctx, nil, events.Event{TS: ts, Type: "command.transitioned", SessionID: sid, CorrelationID: corr, Payload: []byte(p + `}`)}); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+type commandsBody struct {
+	AsOf      int64           `json:"as_of_seq"`
+	Commands  []commands.View `json:"commands"`
+	Truncated bool            `json:"truncated"`
+}
+
+// cmdList reads the list and checks the status; the envelope itself is schema-checked in
+// TestSessionCommandsSchema, once protocol/openapi.yaml carries it.
+func (g *rig) cmdList(sid string) (b commandsBody, raw string) {
+	g.t.Helper()
+	rec := g.call("GET", "/sessions/"+sid+"/commands", "")
+	if rec.Code != 200 {
+		g.t.Fatalf("status %d, want 200 (body %q)", rec.Code, rec.Body)
+	}
+	decode(g.t, rec, &b)
+	if strings.Contains(rec.Body.String(), tok) {
+		g.t.Fatalf("the body carries the token: %q", rec.Body)
+	}
+	return b, rec.Body.String()
+}
+
+func TestSessionCommands(t *testing.T) {
+	g := newRig(t)
+	g.seedCmd("s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z")  // 1
+	g.seedCmd("s1", "cmd-b", "REQUESTED", "2026-01-01T00:00:01Z")  // 2
+	g.seedCmd("s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:02Z")  // 3
+	g.seedCmd("s1", "cmd-c", "REQUESTED", "2026-01-01T00:00:03Z")  // 4
+	g.seedCmd("s1", "cmd-c", "FAILED", "2026-01-01T00:00:04Z")     // 5
+	g.seedCmd("s1", "cmd-d", "REJECTED", "2026-01-01T00:00:05Z")   // 6
+	g.seedCmd("s1", "cmd-e", "DISPATCHED", "2026-01-01T00:00:06Z") // 7 open
+	g.seedCmd("other", "cmd-x", "SUCCEEDED", "2026-01-01T00:00:07Z")
+	b, _ := g.cmdList("s1")
+	if len(b.Commands) != 5 || b.AsOf != 8 || b.Truncated {
+		t.Fatalf("%d commands as_of %d truncated %v, want 5 as_of 8 not truncated", len(b.Commands), b.AsOf, b.Truncated)
+	}
+	byID := map[string]commands.View{}
+	for _, c := range b.Commands {
+		byID[c.CommandID] = c
+	}
+	if len(byID) != 5 || byID["cmd-x"].CommandID != "" {
+		t.Fatalf("five distinct commands of s1, nothing of another session: %+v", byID)
+	}
+	for _, c := range b.Commands {
+		if c.SessionID != "s1" || c.PermissionID != "p1" {
+			t.Errorf("command %s: %+v", c.CommandID, c)
+		}
+	}
+	// completed_at on every terminal one, error only on FAILED.
+	for id, want := range map[string]commands.State{"cmd-a": commands.Succeeded, "cmd-c": commands.Failed, "cmd-d": commands.Rejected} {
+		if c := byID[id]; c.State != want || c.CompletedAt == "" {
+			t.Errorf("%s: state %q completed_at %q, want %q and a completed_at", id, c.State, c.CompletedAt, want)
+		}
+	}
+	for _, id := range []string{"cmd-a", "cmd-d"} {
+		if byID[id].Error != nil {
+			t.Errorf("%s is %s, not FAILED, so it carries no error: %+v", id, byID[id].State, byID[id].Error)
+		}
+	}
+	if c := byID["cmd-c"]; c.Error == nil || c.Error.Code != "provider_error" {
+		t.Errorf("the FAILED command carries its error: %+v", c.Error)
+	}
+	if c := byID["cmd-e"]; c.State != commands.Dispatched || c.CompletedAt != "" || c.Error != nil {
+		t.Errorf("an open command has no completed_at and no error: %+v", c)
+	}
+}
+
+// TestSessionCommandsCreatedAtIsTheFirstRow is the regression test for the shape design
+// #770 proposed (one newest row per command): commands.ViewOf sets CreatedAt to rows[0].TS
+// and UpdatedAt to the newest row's, so handing it a single row makes created_at == updated_at
+// for every command and a session's whole history disappears.
+func TestSessionCommandsCreatedAtIsTheFirstRow(t *testing.T) {
+	g := newRig(t)
+	g.seedCmd("s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z")
+	g.seedCmd("s1", "cmd-a", "DISPATCHED", "2026-01-01T00:00:05Z")
+	g.seedCmd("s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:09Z")
+	b, _ := g.cmdList("s1")
+	if len(b.Commands) != 1 {
+		t.Fatalf("%d commands, want 1", len(b.Commands))
+	}
+	c := b.Commands[0]
+	if c.CreatedAt != "2026-01-01T00:00:00Z" || c.UpdatedAt != "2026-01-01T00:00:09Z" || c.CompletedAt != "2026-01-01T00:00:09Z" {
+		t.Fatalf("created_at %q updated_at %q completed_at %q, want the first, the newest and the newest row's ts", c.CreatedAt, c.UpdatedAt, c.CompletedAt)
+	}
+	if c.CreatedAt == c.UpdatedAt {
+		t.Fatalf("created_at == updated_at (%q): the command was rebuilt from one row only", c.CreatedAt)
+	}
+}
+
+func TestSessionCommandsOrderIsStable(t *testing.T) {
+	g := newRig(t)
+	for i, corr := range []string{"cmd-a", "cmd-b", "cmd-c", "cmd-d"} {
+		g.seedCmd("s1", corr, "REQUESTED", fmt.Sprintf("2026-01-01T00:00:0%dZ", i))
+		if i == 1 { // an open one among the terminal ones
+			g.seedCmd("s1", corr, "DISPATCHED", fmt.Sprintf("2026-01-01T00:01:0%dZ", i))
+		}
+	}
+	want := []string{"cmd-a", "cmd-b", "cmd-c", "cmd-d"}
+	for range 2 {
+		b, _ := g.cmdList("s1")
+		got := make([]string, len(b.Commands))
+		for i, c := range b.Commands {
+			got[i] = c.CommandID
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("commands %v, want creation order %v", got, want)
+		}
+	}
+}
+
+func TestSessionCommandsKnownButEmpty(t *testing.T) {
+	g := newRig(t)
+	g.seed(3) // rows of s1 that are not command.transitioned
+	b, raw := g.cmdList("s1")
+	if len(b.Commands) != 0 || b.Truncated || b.AsOf != 3 {
+		t.Fatalf("%d commands as_of %d truncated %v, want 0 as_of 3 not truncated", len(b.Commands), b.AsOf, b.Truncated)
+	}
+	if !strings.Contains(raw, `"commands":[]`) {
+		t.Fatalf("a known session with no commands is an empty array, never null: %s", raw)
+	}
+}
+
+func TestSessionCommandsUnknownSessionIs404(t *testing.T) {
+	g := newRig(t)
+	g.seed(1)
+	rec := g.call("GET", "/sessions/ses_missing/commands", "")
+	g.wantErr(rec, 404, "not_found")
+	// the message must name the missing session: an unrouted path answers "no such route".
+	if !strings.Contains(rec.Body.String(), "no such session") {
+		t.Fatalf("body %q, want it to say no such session", rec.Body)
+	}
+}
+
+func TestSessionCommandsNeedsTheToken(t *testing.T) {
+	g := newRig(t)
+	g.seed(1)
+	g.wantErr(g.call("GET", "/sessions/s1/commands", "", "Authorization", ""), 401, "unauthorized")
+}
+
+func TestSessionCommandsCap(t *testing.T) {
+	g := newRig(t)
+	const n = 1005
+	for i := range n {
+		g.seedCmd("s1", fmt.Sprintf("cmd-%04d", i), "REQUESTED", "2026-01-01T00:00:00Z")
+	}
+	b, _ := g.cmdList("s1")
+	if len(b.Commands) != 1000 || !b.Truncated {
+		t.Fatalf("%d commands truncated %v, want 1000 truncated", len(b.Commands), b.Truncated)
+	}
+	if c := b.Commands[0]; c.CommandID != "cmd-0000" {
+		t.Fatalf("the cap drops the newest commands, not the oldest: first is %s", c.CommandID)
+	}
+}
+
+// TestSessionCommandsSchema: the envelope the node produces must satisfy the contract.
+func TestSessionCommandsSchema(t *testing.T) {
+	const open = `{"command_id":"cmd-a","kind":"reply_permission","session_id":"s1","permission_id":"p1","state":"DISPATCHED","created_at":"t0","updated_at":"t1"}`
+	const done = `{"command_id":"cmd-b","kind":"reply_permission","session_id":"s1","permission_id":"p1","state":"SUCCEEDED","created_at":"t0","updated_at":"t1","completed_at":"t1"}`
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"two commands", `{"as_of_seq":9,"commands":[` + open + `,` + done + `],"truncated":false}`, true},
+		{"known but empty", `{"as_of_seq":0,"commands":[],"truncated":false}`, true},
+		{"truncated", `{"as_of_seq":9,"commands":[` + open + `],"truncated":true}`, true},
+		{"no as_of_seq", `{"commands":[],"truncated":false}`, false},
+		{"no truncated", `{"as_of_seq":1,"commands":[]}`, false},
+		{"commands is null", `{"as_of_seq":1,"commands":null,"truncated":false}`, false},
+		{"commands is not an array", `{"as_of_seq":1,"commands":{},"truncated":false}`, false},
+		{"a command without created_at", `{"as_of_seq":1,"commands":[{"command_id":"cmd-a","kind":"reply_permission","session_id":"s1","permission_id":"p1","state":"DISPATCHED","updated_at":"t1"}],"truncated":false}`, false},
+		{"FAILED without its error", `{"as_of_seq":1,"commands":[{"command_id":"cmd-a","kind":"reply_permission","session_id":"s1","permission_id":"p1","state":"FAILED","created_at":"t0","updated_at":"t1","completed_at":"t1"}],"truncated":false}`, false},
+		{"unknown key", `{"as_of_seq":1,"commands":[],"truncated":false,"x":1}`, false},
+		{"truncated is not a boolean", `{"as_of_seq":1,"commands":[],"truncated":"yes"}`, false},
+	} {
+		if err := schematest.Valid(t, "CommandsResponse", []byte(tc.body)); (err == nil) != tc.ok {
+			t.Errorf("%s: valid = %v, want %v (%v)", tc.name, err == nil, tc.ok, err)
+		}
+	}
 }

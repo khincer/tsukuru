@@ -98,6 +98,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{session_id}/commands": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every command of a session, terminal and open alike
+         * @description Commands come back in creation order, each rebuilt from its own complete group of transition rows: created_at is its first transition and updated_at its newest, so a settled command keeps the history it ran through. A session the log has never seen is 404; a session with no commands is 200 with an empty array. The list is read-only and appends nothing, so as_of_seq does not move. At most 1000 commands are returned: truncated is then true and the OLDEST commands are the ones kept.
+         */
+        get: operations["listSessionCommands"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{session_id}/prompt": {
         parameters: {
             query?: never;
@@ -369,6 +389,13 @@ export interface components {
             command: components["schemas"]["CommandView"];
             events: components["schemas"]["EventCommandTransitioned"][];
             caused_by: components["schemas"]["Event"][];
+        };
+        CommandsResponse: {
+            as_of_seq: number;
+            /** @description The oldest commands of the session; never null. */
+            commands: components["schemas"]["CommandView"][];
+            /** @description True when commands beyond the oldest 1000 were left out */
+            truncated: boolean;
         };
         PromptRequest: {
             text: string;
@@ -674,6 +701,32 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommandTrace"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    listSessionCommands: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The commands at as_of_seq */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommandsResponse"];
                 };
             };
             401: components["responses"]["Error"];
