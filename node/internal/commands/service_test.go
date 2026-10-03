@@ -349,6 +349,32 @@ func TestAuditFindsBrokenRows(t *testing.T) {
 	}
 }
 
+// A secret carried by a provider.permission.asked event must be scrubbed before the
+// append-only log stores the row.
+func TestIngestScrubsSecretsInPermissionAsked(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	svc.Secrets = []string{"nodepairingcodevalue"}
+	raw := []byte(`{"command":"rm -rf /tmp/x --password=hunter2 --token=abc123","ghp":"ghp_abc1234567890abc1234567890abc1234567"}`)
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1", Raw: raw}); err != nil {
+		t.Fatal(err)
+	}
+	rows := rowsOf(t, st, "provider.permission.asked")
+	if len(rows) != 1 {
+		t.Fatalf("got %d asked rows, want 1", len(rows))
+	}
+	stored := string(rows[0].Payload)
+	for _, forbidden := range []string{"hunter2", "abc123", "ghp_abc1234567890", "nodepairingcodevalue"} {
+		if strings.Contains(stored, forbidden) {
+			t.Errorf("stored payload still contains %q: %s", forbidden, stored)
+		}
+	}
+	for _, wanted := range []string{"password=[scrubbed]", "token=[scrubbed]", "ghp_[scrubbed]", "[scrubbed]", "rm -rf"} {
+		if !strings.Contains(stored, wanted) {
+			t.Errorf("stored payload missing %q: %s", wanted, stored)
+		}
+	}
+}
+
 func TestRunIngestsInOrder(t *testing.T) {
 	svc, st := newService(t, fake.New())
 	ch := make(chan provider.Event, 3)
@@ -1638,6 +1664,57 @@ func TestOnlyCommandsAppendsTransitions(t *testing.T) {
 	if len(hits) != 0 {
 		t.Fatalf("only package commands may append a transition row, but these files can (route it through Service, which holds mu):\n  %s",
 			strings.Join(hits, "\n  "))
+	}
+}
+
+// Ingestion scrubs a provider.permission.asked payload at the one place that writes the row
+// (Service.Ingest's early-return branch). The whole value of that scrubber rests on it being
+// the only writer: a second branch that named the ask type without routing through scrub
+// would reopen the leak an append-only log makes unrecoverable. So the rule is checked
+// instead of trusted — a file in package commands that names the ask type must also call
+// scrub.
+//
+// Like TestOnlyCommandsAppendsTransitions this guards a future regression, NOT the current
+// code: it is file-granular, so a writer that assembled the type from pieces, or reached
+// SQLite without the constant, would slip past. `_test.go` files are skipped: fixtures
+// legitimately write rows.
+func TestPermissionAskedIsScrubbedWhereverItIsNamed(t *testing.T) {
+	// Concatenated, as in the guard above, so this file cannot match itself.
+	typ, call := "provider."+"PermissionAsked", "scrub("
+	root := filepath.Join("..", "..")
+	named, unscrubbed := 0, []string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		src := string(b)
+		if pkgOf(src) != "commands" || !strings.Contains(src, typ) {
+			return nil
+		}
+		named++
+		if !strings.Contains(src, call) {
+			rel, _ := filepath.Rel(root, path)
+			unscrubbed = append(unscrubbed, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without a known namer the scan found, this guard could be passing on nothing.
+	if named == 0 {
+		t.Fatalf("no file in package commands names %s under %s: the scan root is wrong, so this proves nothing", typ, root)
+	}
+	if len(unscrubbed) != 0 {
+		t.Fatalf("a commands file names %s without calling scrub, so its payload can reach the append-only log unscrubbed:\n  %s",
+			typ, strings.Join(unscrubbed, "\n  "))
 	}
 }
 
