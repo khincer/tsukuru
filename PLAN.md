@@ -122,6 +122,26 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   400-line budget. The task estimate said 257 and the phase carried no test allowance.
 - Left for later: write operations, real-time watching, multi-repo worktrees, history.
 
+### Phase 1, slice 11 — `p1-replay-read-models` (shipped, PRs #20–#21)
+
+- `GET /api/v1/sessions/{session_id}/commands` and `GET /api/v1/projects/{project_id}/commands`
+  return `{commands, as_of_seq, truncated}`, capped at 1000 commands. Read-only: appends nothing
+  and never advances `as_of_seq`.
+- Each command is rebuilt by `ViewOf` from its **complete** group of `command.transitioned`
+  rows. The store therefore returns *every* transition, not the newest per command — `ViewOf`
+  derives `created_at` from the first row, so a newest-only query would make `created_at`
+  equal `updated_at` everywhere.
+- Rows are read by `seq` and grouped by `correlation_id`, so commands keep creation order.
+- There is **no projects table**: a project is only a `project_id` string on events, so an
+  unknown project is 404 meaning "the log has never carried this id" — the same weak-but-honest
+  notion a session uses. Rows with a NULL `project_id` arrive as `''` via `COALESCE`, so the
+  equality predicate excludes them without a redundant `IS NOT NULL`.
+- Shipped as two changes for review size: session scope (455 raw diff lines) then project scope
+  (375). Production landed *under* estimate in both; the overrun is test surface.
+- Left for later: a `project_id` index (only if a project's history measures slow), pagination
+  or a cursor (only if the 1000 cap truncates a list someone needs), and web client wiring —
+  nothing in the client calls these endpoints yet.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -163,7 +183,7 @@ Order is by dependency. Each row becomes one SDD change.
 | 3 | ~~`p1-projects`~~ | shipped (see Done) | — |
 | 4 | ~~`p1-identity-auth`~~ | shipped (see Done, PRs #14–#16) | — |
 | 5 | ~~`p1-git`~~ | shipped (see Done, PR #19) | — |
-| 6 | `p1-replay-read-models` | replay tooling, state reconstruction from the log, read models | easiest once ids and projects exist |
+| 6 | ~~`p1-replay-read-models`~~ | shipped (see Done, PRs #20–#21) | — |
 
 Also open, to decide inside the changes above: write-time redaction of secrets in
 `permission.asked` raw payloads (the log is append-only, so it cannot be purged later);
