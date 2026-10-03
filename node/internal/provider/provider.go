@@ -65,4 +65,10 @@ type Provider interface {
 	// idle, and applying that rule is the caller's job, not this method's.
 	// A failing query returns an error rather than a guessed status.
 	SessionStatusMap(ctx context.Context) (map[string]string, error)
+
+	// SessionErrors returns, for each queried session whose newest message is an
+	// assistant message carrying an error, that raw error object. Sessions without
+	// one are absent. A failing query returns an error; it never guesses, because
+	// "not in the map" would read as "no failure".
+	SessionErrors(ctx context.Context, sessionIDs []string) (map[string]json.RawMessage, error)
 }

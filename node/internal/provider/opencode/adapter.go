@@ -262,14 +262,27 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 	}
 }
 
-// resync reads the server's permissions and session statuses and diffs them
-// against tr. The tracker is untouched when either read fails.
+// resync reads the server's permissions, session statuses and the newest-message
+// errors of sessions that stopped being busy, and diffs them against tr. The tracker
+// is untouched when any read fails.
 func (a *Adapter) resync(ctx context.Context, tr *tracker) ([]provider.Event, error) {
 	perms, err := a.c.Permissions(ctx)
 	if err != nil {
 		return nil, err
 	}
 	status, err := a.c.SessionStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Only sessions that left busy since the last frame can have failed meanwhile; a
+	// failed read fails the resync, never guesses a clean idle.
+	var cands []string
+	for _, sid := range sortedKeys(tr.busy) {
+		if s := status[sid].Type; s != "busy" && s != "retry" {
+			cands = append(cands, sid)
+		}
+	}
+	failed, err := a.SessionErrors(ctx, cands)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +294,7 @@ func (a *Adapter) resync(ctx context.Context, tr *tracker) ([]provider.Event, er
 			tr.projects[s.ID] = s.ProjectID
 		}
 	}
-	evs := tr.resync(perms, status)
+	evs := tr.resync(perms, status, failed)
 	for i := range evs {
 		evs[i].ProjectID = tr.projects[evs[i].SessionID] // cache only: the list was just read
 	}
@@ -382,6 +395,39 @@ func (a *Adapter) SessionStatusMap(ctx context.Context) (map[string]string, erro
 		out[sid] = s.Type
 	}
 	return out, nil
+}
+
+// SessionErrors reports, per session, the error carried by its newest message when
+// that is an assistant message. A session the server no longer knows (404) has no
+// error; any other failed read returns the error rather than a guess.
+func (a *Adapter) SessionErrors(ctx context.Context, sids []string) (map[string]json.RawMessage, error) {
+	out := map[string]json.RawMessage{}
+	for _, sid := range sids {
+		msgs, err := a.c.Messages(ctx, sid)
+		if errors.Is(err, errNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if e := lastError(msgs); e != nil {
+			out[sid] = e
+		}
+	}
+	return out, nil
+}
+
+// lastError is the error of the last message when it is an assistant message with a
+// non-null error, else nil. It never branches on the error's name.
+func lastError(msgs []message) json.RawMessage {
+	if len(msgs) == 0 {
+		return nil
+	}
+	m := msgs[len(msgs)-1]
+	if m.Info.Role != "assistant" || len(m.Info.Error) == 0 || string(m.Info.Error) == "null" {
+		return nil
+	}
+	return m.Info.Error
 }
 
 // CreateSession creates a session with the given permission rules and returns its id.
@@ -492,8 +538,9 @@ func (t *tracker) frame(typ string, props json.RawMessage) *provider.Event {
 
 // resync diffs the server's current permissions and session statuses against what
 // the tracker has seen and returns synthetic events: asked, replied, busy, idle, each
-// group sorted. A session that was busy and is absent from status is idle.
-func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }) []provider.Event {
+// group sorted. A session that was busy and is absent from status is idle; one in
+// failed gets a synthetic session.error just before its idle, as a live abort would.
+func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }, failed map[string]json.RawMessage) []provider.Event {
 	var out []provider.Event
 	synth := func(typ, sid, pid string, raw map[string]any) {
 		raw["synthetic"] = true
@@ -529,6 +576,9 @@ func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }) 
 			s := status[sid].Type
 			isBusy := s == "busy" || s == "retry"
 			if isBusy == want && t.busy[sid] != want {
+				if e := failed[sid]; !want && e != nil {
+					synth(provider.SessionError, sid, "", map[string]any{"sessionID": sid, "error": e})
+				}
 				if want {
 					t.busy[sid] = true
 				} else {

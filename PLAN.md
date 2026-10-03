@@ -162,6 +162,25 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   unscrubbed); a web-side `describeApproval` assertion; a stronger static guard (the current one
   is file-granular and would miss a `"permission.asked"` string literal or another package).
 
+### Phase 1, slice 13 — `p1-resync-errors` (row 1b)
+
+- A `session.error` missed during an SSE disconnect, or while the Node was down, now ends the
+  command FAILED instead of resyncing as idle = success.
+- Signal, verified live against OpenCode 1.18.34: `GET /session/{id}/message` keeps the failed
+  run's `info.error` after the fact, byte-identical to the SSE `session.error` error object.
+- New truth query `Provider.SessionErrors`, asked only for candidates: sessions going busy→idle
+  in resync, and non-busy sessions of stranded commands in recovery. Usually 0–1 extra requests.
+- Only the **newest** message counts, and only if it is an assistant message, so an
+  errored-then-retried session stays clean. The parse is generic (presence of `info.error`),
+  never a switch on `error.name` — only `MessageAbortedError` has been observed.
+- Resync emits the synthetic `session.error` (`{"sessionID","error","synthetic":true}`) **before**
+  the synthetic idle, not instead of it: `Store.SessionStatus` reads the latest
+  `provider.session.status` row, so dropping the idle would leave the session busy forever.
+- A 404 on the message read means "no error" (a session deleted during a disconnect must not
+  wedge reconnect); any other read failure fails the resync and the existing backoff retries.
+- Still unverified: the real 404 shape for a missing session, message-list paging, and whether
+  non-abort model errors surface as `info.error` (if not, behaviour is today's — no regression).
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -177,9 +196,10 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 3. ~~Phantom modified files~~ — resolved. The contents were byte-identical to `HEAD`;
    git only held stale index metadata, and `git add -u` cleared it.
 4. **Prune merged branches** (`feat/p0-*`, `feat/p1-*`, `fix/*`, `chore/*`).
-5. **Never verified live (user-owned):** a browser pass against a real OpenCode, and the
-   gated `TSUKURU_OPENCODE_LIVE=1` smoke test. Both are needed to settle the unknowns
-   listed under Risks.
+5. **Live checks (user-owned):** the gated `TSUKURU_OPENCODE_LIVE=1` smoke test ran green
+   on 2026-10-03 against OpenCode 1.18.34 (`opencode serve --port 4096`; the default port is
+   random). A browser pass against a real OpenCode is still open; it settles the remaining
+   unknowns listed under Risks.
 6. **CI runners.** `actions/checkout@v4` and `actions/setup-go@v5` run on the
    deprecated Node 20 runtime; bump them. `ubuntu-latest` moves to 26 on 2026-10-19.
 7. **Web test flake.** `SessionScreen.test.tsx` ("the history lands from seq 0…")
@@ -198,7 +218,7 @@ Order is by dependency. Each row becomes one SDD change.
 | # | Change (working name) | Scope | Why this position |
 |---|---|---|---|
 | 1 | ~~`p1-hardening`~~ | shipped (see Done) | — |
-| 1b | `p1-resync-errors` | a `session.error` missed during an SSE disconnect resyncs as success, and startup recovery has the same blind spot; the only candidate signal is `GET /session/{id}/message` `info.error`, whose shape was never verified live — run the live smoke first | split out of hardening: needs real OpenCode evidence |
+| 1b | ~~`p1-resync-errors`~~ | shipped (see Done, slice 13) | — |
 | 2 | ~~`p1-command-ledger`~~ | shipped (see Done) | — |
 | 3 | ~~`p1-projects`~~ | shipped (see Done) | — |
 | 4 | ~~`p1-identity-auth`~~ | shipped (see Done, PRs #14–#16) | — |
@@ -270,4 +290,5 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p1-command-trace` | #700 |
 | `p1-idempotency` | #715 |
 | `p1-projects` | `sdd/p1-projects/archive-report` (verify #721) |
+| `p1-resync-errors` | proposal #791, spec #792, design #793, tasks #794, verify #796 |
 | `p0-web-ui` | none yet (proposal #612, spec #613, design #614, tasks #615) |

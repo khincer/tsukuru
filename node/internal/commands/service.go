@@ -320,9 +320,23 @@ func (s *Service) RunRecovery(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Only sessions that are not busy can have ended in an error while the Node was
+	// down; a busy one finishes through the live stream.
+	var cands []string
+	for _, ev := range stranded {
+		if status[ev.SessionID] != "busy" && !slices.Contains(cands, ev.SessionID) {
+			cands = append(cands, ev.SessionID)
+		}
+	}
+	var failed map[string]json.RawMessage
+	if len(cands) > 0 {
+		if failed, err = s.prov.SessionErrors(tctx, cands); err != nil {
+			return err
+		}
+	}
 	var errs []error
 	for _, ev := range stranded {
-		if err := s.recover(ctx, ev, unresolved, status); err != nil {
+		if err := s.recover(ctx, ev, unresolved, status, failed); err != nil {
 			errs = append(errs, err) // one bad command must not strand the rest
 		}
 	}
@@ -333,7 +347,7 @@ func (s *Service) RunRecovery(ctx context.Context) error {
 // newest DISPATCHED row, so no Store read is needed and none may be made once its
 // transaction opens) and in the truth already queried under mu. Every row it writes cites
 // ev.Seq, the stranded DISPATCHED row.
-func (s *Service) recover(ctx context.Context, ev events.Event, unresolved []string, status map[string]string) error {
+func (s *Service) recover(ctx context.Context, ev events.Event, unresolved []string, status map[string]string, failed map[string]json.RawMessage) error {
 	var p payload
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
 		return err
@@ -363,9 +377,15 @@ func (s *Service) recover(ctx context.Context, ev events.Event, unresolved []str
 			return err
 		}
 		// advance steps through EXECUTING because the replied event never arrived here,
-		// and DISPATCHED cannot reach SUCCEEDED directly.
-		if err := s.advance(ctx, tx, c, provider.Event{Type: provider.SessionStatus,
-			SessionID: ev.SessionID, Raw: []byte(`{"status":{"type":"idle"}}`)}, ev.Seq); err != nil {
+		// and DISPATCHED cannot reach SUCCEEDED directly. A session that ended in an
+		// error fails the command instead, exactly as the live session.error would.
+		done := provider.Event{Type: provider.SessionStatus,
+			SessionID: ev.SessionID, Raw: []byte(`{"status":{"type":"idle"}}`)}
+		if e := failed[ev.SessionID]; e != nil {
+			raw, _ := json.Marshal(map[string]json.RawMessage{"error": e})
+			done = provider.Event{Type: provider.SessionError, SessionID: ev.SessionID, Raw: raw}
+		}
+		if err := s.advance(ctx, tx, c, done, ev.Seq); err != nil {
 			return err
 		}
 	}

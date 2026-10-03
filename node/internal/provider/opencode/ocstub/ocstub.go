@@ -38,12 +38,14 @@ type Stub struct {
 	projects   map[string]string // session id -> project (default prj_stub)
 	listings   int               // GET /session calls
 	failList   int               // 0 = GET /session works
+	errs       map[string]any    // session id -> error on its newest assistant message
+	failMsgs   int               // 0 = GET /session/{id}/message works
 }
 
 // New starts a stub. An empty password disables auth.
 func New(password string) *Stub {
 	s := &Stub{pw: password, done: make(chan struct{}), version: "1.18.33", healthy: true,
-		pending: map[string]string{}, busy: map[string]bool{}, projects: map[string]string{}, subs: map[chan string]bool{}, drop: make(chan struct{})}
+		pending: map[string]string{}, busy: map[string]bool{}, projects: map[string]string{}, errs: map[string]any{}, subs: map[chan string]bool{}, drop: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /global/health", s.health)
 	mux.HandleFunc("GET /event", s.event)
@@ -54,6 +56,7 @@ func New(password string) *Stub {
 	mux.HandleFunc("POST /permission/{id}/reply", s.reply)
 	mux.HandleFunc("GET /permission", s.listPermissions)
 	mux.HandleFunc("GET /session/status", s.sessionStatus)
+	mux.HandleFunc("GET /session/{id}/message", s.messages)
 	s.srv = httptest.NewServer(s.authed(mux))
 	return s
 }
@@ -96,6 +99,13 @@ func (s *Stub) AddSessionIn(sid, project string) {
 
 // FailSessions makes GET /session answer status (still counted by Listings); 0 restores it.
 func (s *Stub) FailSessions(status int) { s.mu.Lock(); s.failList = status; s.mu.Unlock() }
+
+// FailMessages makes GET /session/{id}/message answer status; 0 restores it.
+func (s *Stub) FailMessages(status int) { s.mu.Lock(); s.failMsgs = status; s.mu.Unlock() }
+
+// Fail simulates the run failing: session.error (MessageAbortedError), then idle, and
+// the session's newest assistant message carries the error until the next busy.
+func (s *Stub) Fail(sid string) { s.mu.Lock(); defer s.mu.Unlock(); s.fail(sid) }
 
 // Listings counts the GET /session calls so far.
 func (s *Stub) Listings() int { s.mu.Lock(); defer s.mu.Unlock(); return s.listings }
@@ -189,6 +199,7 @@ func statusProps(sid, typ string) map[string]any {
 
 func (s *Stub) setBusy(sid string) {
 	s.busy[sid] = true
+	delete(s.errs, sid)
 	s.emit("session.status", statusProps(sid, "busy"))
 }
 
@@ -305,15 +316,41 @@ func (s *Stub) prompt(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
+// fail records and emits the abort error, then idle (mu held).
+func (s *Stub) fail(sid string) {
+	e := map[string]any{"name": "MessageAbortedError", "data": map[string]string{"message": "Aborted"}}
+	s.errs[sid] = e
+	s.emit("session.error", map[string]any{"sessionID": sid, "error": e})
+	s.setIdle(sid)
+}
+
 // abort ends the run: session.error (MessageAbortedError), then idle.
 func (s *Stub) abort(w http.ResponseWriter, r *http.Request) {
-	sid := r.PathValue("id")
 	s.mu.Lock()
-	s.emit("session.error", map[string]any{"sessionID": sid,
-		"error": map[string]any{"name": "MessageAbortedError", "data": map[string]string{"message": "Aborted"}}})
-	s.setIdle(sid)
+	s.fail(r.PathValue("id"))
 	s.mu.Unlock()
 	writeJSON(w, 200, true)
+}
+
+// messages answers oldest-first [user, assistant]; the assistant carries info.error
+// after a failure. Unknown sessions are 404.
+func (s *Stub) messages(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failMsgs != 0 {
+		writeJSON(w, s.failMsgs, map[string]string{"_tag": "StubFailure"})
+		return
+	}
+	if !slices.Contains(s.ids, sid) {
+		writeJSON(w, 404, map[string]string{"_tag": "NotFoundError"})
+		return
+	}
+	asst := map[string]any{"role": "assistant"}
+	if e, ok := s.errs[sid]; ok {
+		asst["error"] = e
+	}
+	writeJSON(w, 200, []any{map[string]any{"info": map[string]any{"role": "user"}}, map[string]any{"info": asst}})
 }
 
 // reply is first-writer-wins: the first valid reply emits replied and idle, later

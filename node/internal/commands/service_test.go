@@ -1374,6 +1374,9 @@ func (s slowTruth) UnresolvedPermissions(c context.Context) ([]string, error) {
 func (s slowTruth) SessionStatusMap(c context.Context) (map[string]string, error) {
 	return nil, s.wait(c)
 }
+func (s slowTruth) SessionErrors(c context.Context, _ []string) (map[string]json.RawMessage, error) {
+	return nil, s.wait(c)
+}
 
 // A permission the provider still lists as unresolved never got its reply: the command
 // ends FAILED recovery_interrupted, recovery sends no reply, and the permission is
@@ -1457,6 +1460,78 @@ func TestRecoveryResolvedIdleCompletesInOneCommit(t *testing.T) {
 		}
 		if isClosed(woken) {
 			t.Fatal("the rolled-back recovery woke a Changed waiter")
+		}
+	})
+}
+
+// The session ended with an error while the Node was down: the idle default would call
+// it SUCCEEDED, so recovery asks for the newest message's error and fails the command.
+func TestRecoveryErroredSessionFails(t *testing.T) {
+	abort := provider.Event{Type: provider.SessionError, SessionID: "s1",
+		Raw: []byte(`{"error":{"name":"MessageAbortedError","data":{"message":"Aborted"}}}`)}
+	t.Run("errored idle session ends FAILED", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+		f.ResolveExternally("p1")
+		f.Emit(abort)
+		idleAt(f, "s1")
+		if err := svc.RunRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged, Failed)
+		if p := latestPayload(t, st, id); p.ErrorCode != "provider_error" || p.ErrorMessage != "Aborted" {
+			t.Fatalf("FAILED payload %+v, want provider_error/Aborted", p)
+		}
+	})
+	t.Run("clean newest message still succeeds", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+		f.ResolveExternally("p1")
+		idleAt(f, "s1")
+		if err := svc.RunRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged, Executing, Succeeded)
+	})
+	t.Run("error query failure writes nothing", func(t *testing.T) {
+		f := fake.New()
+		boom := errors.New("messages 500")
+		f.SessionErrorsErr = boom
+		svc, st := newService(t, f)
+		crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+		f.ResolveExternally("p1")
+		idleAt(f, "s1")
+		check := noWrite(t, st)
+		if err := svc.RunRecovery(ctx); !errors.Is(err, boom) {
+			t.Fatalf("RunRecovery = %v, want the query error", err)
+		}
+		check()
+	})
+	t.Run("busy session issues no error query", func(t *testing.T) {
+		f := fake.New()
+		f.SessionErrorsErr = errors.New("must not be asked")
+		svc, st := newService(t, f)
+		id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+		f.ResolveExternally("p1")
+		f.Emit(statusEvent("s1", "busy"))
+		if err := svc.RunRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged)
+	})
+	t.Run("unresolved permission still wins", func(t *testing.T) {
+		f := fake.New()
+		svc, st := newService(t, f)
+		id := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+		f.Emit(abort)
+		if err := svc.RunRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantTrail(t, st, id, Requested, Accepted, Dispatched, Failed)
+		if p := latestPayload(t, st, id); p.ErrorCode != "recovery_interrupted" {
+			t.Fatalf("FAILED payload %+v", p)
 		}
 	})
 }
@@ -2652,6 +2727,10 @@ func (d *deadlines) SessionStatusMap(c context.Context) (map[string]string, erro
 	d.rec("SessionStatusMap", c)
 	return d.Fake.SessionStatusMap(c)
 }
+func (d *deadlines) SessionErrors(c context.Context, sids []string) (map[string]json.RawMessage, error) {
+	d.rec("SessionErrors", c)
+	return d.Fake.SessionErrors(c, sids)
+}
 
 // wantWindow asserts the named call ran and had (lo, hi] left of its deadline.
 func (d *deadlines) wantWindow(t *testing.T, name string, lo, hi time.Duration) {
@@ -2690,10 +2769,11 @@ func TestRecoveryTruthQueryDeadlines(t *testing.T) {
 	d := newDeadlines()
 	svc, _ := newService(t, d)
 	crashThrough(t, svc, d.Fake, "p1", Requested, Accepted, Dispatched)
+	idleAt(d.Fake, "s1") // only a session that is not busy is asked for errors
 	if err := svc.RunRecovery(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"UnresolvedPermissions", "SessionStatusMap"} {
+	for _, name := range []string{"UnresolvedPermissions", "SessionStatusMap", "SessionErrors"} {
 		d.wantWindow(t, name, 9*time.Second, 10*time.Second) // RecoveryTimeout, not ProviderTimeout
 	}
 }
