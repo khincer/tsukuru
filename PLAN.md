@@ -202,9 +202,11 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
    unknowns listed under Risks.
 6. ~~CI runners~~ — done: `actions/checkout@v7` and `actions/setup-go@v7` run on node24.
    `ubuntu-latest` moves to Ubuntu 26 on 2026-10-19; left unpinned, CI will show any break.
-7. **Web test flake.** `SessionScreen.test.tsx` ("the history lands from seq 0…")
-   sometimes fails with `res.sessions is not iterable` in `reduceSessions`; it failed
-   once on PR #12 and passed on rerun.
+7. ~~Web test flake~~ — fixed. `useEventStream` refreshed its handler ref in a passive
+   effect, so a frame landing between a commit and its effects reached the previous render's
+   `onEvent`, whose `state.sessions` was still empty: a spurious `/sessions` refetch, which the
+   test's fetch queue answered with an approvals body. The ref is now set in a layout effect;
+   `App.test.tsx` pins the gap deterministically with a `MutationObserver`.
 
 ## Remaining work
 
