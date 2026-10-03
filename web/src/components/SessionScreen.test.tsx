@@ -8,7 +8,8 @@ import { approvalsFor, boot, fold, gate, one, openGate, snap, statusEvent, TOKEN
 import { lastSocket } from '../test/mockws'
 import { App } from './App'
 import { RESTARTED } from './session'
-import { describeApproval, replyNote, SessionScreen } from './SessionScreen'
+import type { GitStatus } from '../api/client'
+import { ChangesTab, describeApproval, replyNote, SessionScreen } from './SessionScreen'
 
 type Event = components['schemas']['Event']
 type CommandState = components['schemas']['CommandState']
@@ -686,4 +687,157 @@ it('the history lands from seq 0 and the banner and the feed follow it live', as
     '/api/v1/approvals?state=pending',
     '/api/v1/approvals?state=pending',
   ])
+})
+// --- the changes panel ------------------------------------------------------------------------
+// A work tree is three git processes and at most 50 KB of text, so the panel loads when it is opened
+// rather than on every render of the screen: the operator asked for a diff, not for three shells.
+
+const tree = (over: Partial<GitStatus> = {}): GitStatus => ({
+  status: '',
+  files: [],
+  diff_stat: '',
+  diff: '',
+  truncated: false,
+  not_git_repo: false,
+  ...over,
+})
+
+const openChanges = async () => {
+  await userEvent.click(screen.getByText('Changes'))
+}
+
+it('changes: a dirty tree lists every file with its status, the stat and the diff', async () => {
+  const { calls } = boot(
+    json(200, tree({
+      status: ' M src/main.go\n?? notes.txt\n',
+      files: [{ path: 'src/main.go', status: ' M' }, { path: 'notes.txt', status: '??' }],
+      diff_stat: ' src/main.go | 2 +-',
+      diff: 'diff --git a/src/main.go b/src/main.go\n-old\n+new\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+
+  await waitFor(() => expect(calls.map((c) => c.url)).toEqual(['/api/v1/git/status?session_id=s1']))
+  const panel = screen.getByRole('group')
+  expect(within(panel).getByText('src/main.go')).toBeTruthy()
+  expect(within(panel).getByText('notes.txt')).toBeTruthy()
+  expect(within(panel).getByText('2 files changed')).toBeTruthy()
+expect(within(panel).getByText(/src\/main\.go \| 2 \+-/)).toBeTruthy()
+  const diff = within(panel).getByText(/diff --git a\/src\/main\.go/)
+  expect(diff.textContent).toContain('-old')
+  expect(diff.textContent).toContain('+new')
+})
+
+it('changes: a clean tree says so instead of showing an empty list', async () => {
+  boot(json(200, tree()))
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText(/No changes/i)).toBeTruthy())
+})
+
+it('changes: a directory that is not a work tree says that, not "no changes"', async () => {
+  // a stray file in the payload on purpose: the empty state has to come from not_git_repo, not from an
+  // accidentally empty list, so the guard is the thing under test here
+  boot(json(200, tree({ not_git_repo: true, files: [{ path: 'src/main.go', status: ' M' }] })))
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText(/not a git repository/i)).toBeTruthy())
+  expect(screen.queryByText(/No changes/i)).toBeNull()
+  expect(screen.queryByText('src/main.go')).toBeNull()
+})
+
+it('changes: a truncated diff says it is not the whole diff', async () => {
+  boot(json(200, tree({ files: [{ path: 'big.txt', status: ' M' }], diff: 'a', truncated: true })))
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText(/cut|truncated/i)).toBeTruthy())
+  // the file list is complete even when the diff is not
+  expect(screen.getByText('big.txt')).toBeTruthy()
+})
+
+it('changes: Refresh re-reads the tree for the same session', async () => {
+  const { calls } = boot(
+    json(200, tree({ files: [{ path: 'one.txt', status: ' M' }] })),
+    json(200, tree({ files: [{ path: 'two.txt', status: '??' }] })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText('one.txt')).toBeTruthy())
+
+  await userEvent.click(screen.getByRole('button', { name: /refresh/i }))
+  await waitFor(() => expect(screen.getByText('two.txt')).toBeTruthy())
+  expect(screen.queryByText('one.txt')).toBeNull()
+  expect(calls.map((c) => c.url)).toEqual(['/api/v1/git/status?session_id=s1', '/api/v1/git/status?session_id=s1'])
+})
+
+it('changes: a failing read says why and stays refreshable', async () => {
+  const { calls } = boot(
+    json(503, { error: { code: 'git_unavailable', message: 'git is not on PATH' } }),
+    json(200, tree({ files: [{ path: 'late.txt', status: ' M' }] })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('git is not on PATH'))
+
+  await userEvent.click(screen.getByRole('button', { name: /refresh/i }))
+  await waitFor(() => expect(screen.getByText('late.txt')).toBeTruthy())
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(calls).toHaveLength(2)
+})
+
+it('changes: a failed refresh keeps the last good tree until a success', async () => {
+  const { calls } = boot(
+    json(200, tree({ files: [{ path: 'kept.txt', status: ' M' }] })),
+    json(502, { error: { code: 'provider_error', message: 'provider call failed' } }),
+    json(200, tree({ files: [{ path: 'fresh.txt', status: '??' }] })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText('kept.txt')).toBeTruthy())
+
+  await userEvent.click(screen.getByRole('button', { name: /refresh/i }))
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('provider call failed'))
+  // the answer the operator was reading a moment ago is still the answer: a failed read is a new
+  // sentence, not a blank screen
+  expect(screen.getByText('kept.txt')).toBeTruthy()
+
+  await userEvent.click(screen.getByRole('button', { name: /refresh/i }))
+  await waitFor(() => expect(screen.getByText('fresh.txt')).toBeTruthy())
+  expect(screen.queryByText('kept.txt')).toBeNull()
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(calls).toHaveLength(3)
+})
+
+it('changes: the diff is text, never markup', async () => {
+  boot(json(200, tree({
+    // a work tree can hold a file whose name is markup, and this is the one place the repository
+    // gets to name itself, so paths get the same treatment as the diff
+    files: [{ path: '<img src=x onerror="globalThis.__pwnedPath=1">.txt', status: ' M' }],
+    diff: '<img src=x onerror="globalThis.__pwned=1">\n<script>globalThis.__pwned=2</script>\n',
+  })))
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText(/__pwned=1/)).toBeTruthy())
+  expect(screen.getByText(/__pwnedPath=1/)).toBeTruthy()
+  expect(document.querySelector('img')).toBeNull()
+  expect(document.querySelector('script')).toBeNull()
+  expect((globalThis as Record<string, unknown>).__pwned).toBeUndefined()
+  expect((globalThis as Record<string, unknown>).__pwnedPath).toBeUndefined()
+})
+
+it('changes: switching sessions re-reads the new tree', async () => {
+  const first = boot(json(200, tree({ files: [{ path: 's1.txt', status: ' M' }] })))
+  const { rerender } = render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText('s1.txt')).toBeTruthy())
+
+  // a new queue, because the second read must not answer with the first session's tree
+  vi.unstubAllGlobals()
+  const next = boot(json(200, tree({ files: [{ path: 's2.txt', status: ' M' }] })))
+  rerender(<ChangesTab session={S2} />)
+  await waitFor(() => expect(screen.getByText('s2.txt')).toBeTruthy())
+  expect(screen.queryByText('s1.txt')).toBeNull()
+  expect(first.calls).toHaveLength(1)
+  expect(next.calls.map((c) => c.url)).toEqual(['/api/v1/git/status?session_id=s2'])
 })

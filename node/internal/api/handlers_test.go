@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1910,4 +1914,186 @@ func TestPromptKeyReuseMessageLeaksNothing(t *testing.T) {
 			t.Fatalf("the 422 body leaks %q: %s", leak, rec.Body)
 		}
 	}
+}
+
+// --- /git/status ---------------------------------------------------------------------------------
+
+// gitStatusBody mirrors the GitStatus schema: the file list, the stat and the diff the operator
+// reads, plus the two booleans that say whether either was cut short.
+type gitStatusBody struct {
+	Status string `json:"status"`
+	Files  []struct {
+		Path   string `json:"path"`
+		Status string `json:"status"`
+	} `json:"files"`
+	DiffStat   string `json:"diff_stat"`
+	Diff       string `json:"diff"`
+	Truncated  bool   `json:"truncated"`
+	NotGitRepo bool   `json:"not_git_repo"`
+}
+
+func (b gitStatusBody) paths() []string {
+	out := make([]string, 0, len(b.Files))
+	for _, f := range b.Files {
+		out = append(out, f.Path)
+	}
+	return out
+}
+
+// gitRepo makes a real work tree with every given file committed. The handler has to shell out to
+// git for the assertions to mean anything, and the fixture controls what the diff contains.
+func gitRepo(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	cmd := func(args ...string) {
+		t.Helper()
+		// the -c flags make the fixture independent of the machine: no global identity to borrow
+		// and no line-ending rewrite that would empty the diff it is supposed to produce.
+		full := append([]string{"-C", dir, "-c", "user.email=t@example.com", "-c", "user.name=t",
+			"-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"}, args...)
+		if out, err := exec.Command("git", full...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	cmd("init")
+	names := slices.Sorted(maps.Keys(files))
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(files[name]), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd(append([]string{"add", "--"}, names...)...)
+	cmd("commit", "-m", "seed")
+	return dir
+}
+
+func writeFile(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (g *rig) gitStatusOf(dir string) gitStatusBody {
+	g.t.Helper()
+	g.f.AddSession(provider.Session{ID: "s1", ProjectID: "p1", Directory: dir})
+	rec := g.call("GET", "/git/status?session_id=s1", "")
+	g.want(rec, 200, "GitStatus")
+	var b gitStatusBody
+	decode(g.t, rec, &b)
+	return b
+}
+
+func TestGitStatusCleanRepo(t *testing.T) {
+	g := newRig(t)
+	b := g.gitStatusOf(gitRepo(t, map[string]string{"tracked.txt": "one\n"}))
+	if b.NotGitRepo || b.Truncated {
+		t.Fatalf("a clean work tree is neither absent nor truncated: %+v", b)
+	}
+	if b.Files == nil || len(b.Files) != 0 {
+		t.Fatalf("files must be an empty array, got %#v", b.Files)
+	}
+	if b.Diff != "" || b.DiffStat != "" {
+		t.Fatalf("a clean work tree has no diff to show: %+v", b)
+	}
+}
+
+func TestGitStatusReportsDirtyFilesWithRepoRelativePaths(t *testing.T) {
+	g := newRig(t)
+	dir := gitRepo(t, map[string]string{"tracked.txt": "one\n", ".gitignore": "ignored.txt\n"})
+	writeFile(t, dir, "tracked.txt", "one\ntwo\n") // modified, unstaged
+	writeFile(t, dir, "added.txt", "new\n")        // untracked
+	writeFile(t, dir, "ignored.txt", "hidden\n")   // covered by .gitignore
+
+	b := g.gitStatusOf(dir)
+	got := b.paths()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"added.txt", "tracked.txt"}) {
+		t.Fatalf("files = %v, want added.txt and tracked.txt only (%+v)", got, b.Files)
+	}
+	if c := b.Files[0].Status + b.Files[1].Status; c == "" {
+		t.Fatalf("every file needs its porcelain status code: %+v", b.Files)
+	}
+	// the diff is the reason for the endpoint, and the file list stays complete even when it is cut
+	if !strings.Contains(b.Diff, "tracked.txt") || !strings.Contains(b.Diff, "+two") {
+		t.Fatalf("diff does not show the edit: %q", b.Diff)
+	}
+	if !strings.Contains(b.DiffStat, "tracked.txt") {
+		t.Fatalf("diff_stat does not name the file: %q", b.DiffStat)
+	}
+	// the tree can be anywhere on disk; answering with its absolute path would publish it
+	if strings.Contains(b.Status+b.Diff+b.DiffStat, dir) {
+		t.Fatalf("the response carries the absolute directory %q", dir)
+	}
+	for _, f := range b.Files {
+		if filepath.IsAbs(f.Path) || strings.HasPrefix(f.Path, "/") {
+			t.Fatalf("path %q is not repo-root-relative", f.Path)
+		}
+	}
+}
+
+func TestGitStatusTruncatesTheDiffButNotTheFileList(t *testing.T) {
+	g := newRig(t)
+	many := &strings.Builder{}
+	for i := range 600 {
+		fmt.Fprintf(many, "line %d\n", i)
+	}
+	dir := gitRepo(t, map[string]string{"big.txt": many.String()})
+	var changed strings.Builder
+	for i := range 600 {
+		fmt.Fprintf(&changed, "changed %d\n", i)
+	}
+	writeFile(t, dir, "big.txt", changed.String())
+
+	b := g.gitStatusOf(dir)
+	if !b.Truncated {
+		t.Fatalf("1200 diff lines must be capped: %+v", b)
+	}
+	if got := len(strings.Split(b.Diff, "\n")); got != 500 {
+		t.Fatalf("diff kept %d lines, want exactly 500", got)
+	}
+	if got := b.paths(); !slices.Equal(got, []string{"big.txt"}) {
+		t.Fatalf("the file list must survive truncation, got %v", got)
+	}
+}
+
+func TestGitStatusOnAPlainDirectory(t *testing.T) {
+	g := newRig(t)
+	b := g.gitStatusOf(t.TempDir())
+	if !b.NotGitRepo {
+		t.Fatalf("a directory with no work tree says so: %+v", b)
+	}
+	if b.Diff != "" || b.DiffStat != "" || len(b.Files) != 0 {
+		t.Fatalf("there is no tree to report: %+v", b)
+	}
+}
+
+func TestGitStatusUnknownSessionIs404(t *testing.T) {
+	g := newRig(t)
+	g.f.AddSession(provider.Session{ID: "s1", Directory: gitRepo(t, map[string]string{"a.txt": "a\n"})})
+	g.wantErr(g.call("GET", "/git/status?session_id=nope", ""), 404, "not_found")
+}
+
+func TestGitStatusMissingSessionIDIs400(t *testing.T) {
+	g := newRig(t)
+	g.f.AddSession(provider.Session{ID: "s1", Directory: t.TempDir()})
+	g.wantErr(g.call("GET", "/git/status", ""), 400, "bad_request")
+}
+
+func TestGitStatusWithoutGitIs503(t *testing.T) {
+	g := newRig(t)
+	dir := t.TempDir()
+	g.f.AddSession(provider.Session{ID: "s1", Directory: dir})
+	t.Setenv("PATH", "") // the binary is gone, not the work tree
+	rec := g.call("GET", "/git/status?session_id=s1", "")
+	g.wantErr(rec, 503, "git_unavailable")
+	if strings.Contains(rec.Body.String(), dir) {
+		t.Fatalf("the 503 body leaks a path: %s", rec.Body)
+	}
+}
+
+func TestGitStatusNeedsTheToken(t *testing.T) {
+	g := newRig(t)
+	g.f.AddSession(provider.Session{ID: "s1", Directory: t.TempDir()})
+	g.wantErr(g.call("GET", "/git/status?session_id=s1", "", "Authorization", ""), 401, "unauthorized")
 }

@@ -138,6 +138,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/git/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The working tree of one session, read-only
+         * @description Reads `git status --porcelain`, `git diff --stat` and `git diff` in the session's directory and returns them; nothing is staged, committed or written, so there is nothing to approve here. paths are repository-root-relative. diff is cut at the earlier of 500 lines or 50 KiB and truncated says whether that happened; files always lists every changed path. A directory that is not a work tree is 200 with not_git_repo true, not an error. An unknown session is 404, a missing session_id 400 and git absent from PATH 503 git_unavailable.
+         */
+        get: operations["getGitStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/node": {
         parameters: {
             query?: never;
@@ -240,7 +260,7 @@ export interface components {
         Error: {
             error: {
                 /** @enum {string} */
-                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "internal";
+                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "git_unavailable" | "internal";
                 message: string;
             };
         };
@@ -269,6 +289,26 @@ export interface components {
             version: string;
             /** Format: date-time */
             started_at: string;
+        };
+        GitChangedFile: {
+            /** @description Repository-root-relative. Never absolute: the response must not publish the operator's directory layout */
+            path: string;
+            /** @description The two porcelain status characters, e.g. " M" for a modified file or "??" for an untracked one */
+            status: string;
+        };
+        GitStatus: {
+            /** @description The raw `git status --porcelain` output */
+            status: string;
+            /** @description Every changed path, parsed from status; complete even when diff was cut */
+            files: components["schemas"]["GitChangedFile"][];
+            /** @description The output of `git diff --stat` */
+            diff_stat: string;
+            /** @description The output of `git diff` */
+            diff: string;
+            /** @description True when diff was cut; it is then not the whole diff */
+            truncated: boolean;
+            /** @description True when the session's directory is not a git work tree; every other field is then empty */
+            not_git_repo: boolean;
         };
         Approval: {
             permission_id: string;
@@ -712,6 +752,35 @@ export interface operations {
             422: components["responses"]["Error"];
             500: components["responses"]["Error"];
             502: components["responses"]["Error"];
+        };
+    };
+    getGitStatus: {
+        parameters: {
+            query: {
+                session_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The work tree */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitStatus"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+            503: components["responses"]["Error"];
         };
     };
     getNode: {

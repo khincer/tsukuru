@@ -158,6 +158,29 @@ paths:
         '422': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
+  /api/v1/git/status:
+    get:
+      operationId: getGitStatus
+      summary: The working tree of one session, read-only
+      description: >-
+        Reads `git status --porcelain`, `git diff --stat` and `git diff` in the session's directory and
+        returns them; nothing is staged, committed or written, so there is nothing to approve here.
+        paths are repository-root-relative. diff is cut at the earlier of 500 lines or 50 KiB and
+        truncated says whether that happened; files always lists every changed path.
+        A directory that is not a work tree is 200 with not_git_repo true, not an error. An unknown
+        session is 404, a missing session_id 400 and git absent from PATH 503 git_unavailable.
+      security: [{bearer: []}]
+      parameters:
+        - {name: session_id, in: query, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200': {description: The work tree, content: {application/json: {schema: {$ref: '#/components/schemas/GitStatus'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
   /api/v1/node:
     get:
       operationId: getNode
@@ -267,7 +290,7 @@ components:
               type: string
               enum: [bad_request, unauthorized, host_forbidden, origin_forbidden, not_found, method_not_allowed,
                 unsupported_media_type, payload_too_large, unknown_permission, unknown_command, idempotency_key_reused, provider_error,
-                too_many_connections, invalid_code, internal]
+                too_many_connections, invalid_code, git_unavailable, internal]
             message: {type: string, minLength: 1}
     ExchangeRequest:
       type: object
@@ -303,6 +326,36 @@ components:
         node_id: {type: string, minLength: 1}
         version: {type: string, minLength: 1}
         started_at: {type: string, format: date-time}
+    GitChangedFile:
+      type: object
+      additionalProperties: false
+      required: [path, status]
+      properties:
+        path:
+          type: string
+          minLength: 1
+          description: "Repository-root-relative. Never absolute: the response must not publish the operator's directory layout"
+        status:
+          type: string
+          minLength: 1
+          maxLength: 2
+          description: The two porcelain status characters, e.g. " M" for a modified file or "??" for an untracked one
+    GitStatus:
+      type: object
+      additionalProperties: false
+      required: [status, files, diff_stat, diff, truncated, not_git_repo]
+      properties:
+        status: {type: string, description: The raw `git status --porcelain` output, verbatim}
+        files:
+          type: array
+          description: Every changed path, parsed from status; complete even when diff was cut
+          items: {$ref: '#/components/schemas/GitChangedFile'}
+        diff_stat: {type: string, description: The output of `git diff --stat`, empty for a clean tree}
+        diff: {type: string, description: The output of `git diff`, capped at 500 lines or 50 KiB}
+        truncated: {type: boolean, description: True when diff was cut; it is then not the whole diff}
+        not_git_repo:
+          type: boolean
+          description: True when the session's directory is not a git work tree; every other field is then empty
     Approval:
       type: object
       additionalProperties: false
