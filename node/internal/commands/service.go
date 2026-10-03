@@ -56,6 +56,10 @@ type Service struct {
 	// 10s. They run under mu too, so the budget starts once the lock is held.
 	RecoveryTimeout time.Duration
 
+	// Secrets are node-known values scrubbed from provider.permission.asked payloads
+	// before they reach the append-only log.
+	Secrets []string
+
 	mu    sync.Mutex
 	store *events.Store
 	prov  provider.Provider
@@ -180,6 +184,9 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		Raw          json.RawMessage `json:"raw,omitempty"`
 	}{ev.SessionID, ev.PermissionID, ev.Raw}
 	if ev.Type == provider.PermissionAsked { // a request moves no command
+		// ponytail: regex scrubbing cannot catch every secret shape in arbitrary
+		// agent-authored shell text — the credential-in-log invariant is reduced, not closed.
+		p.Raw = scrub(p.Raw, s.Secrets)
 		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p)
 		return err
 	}

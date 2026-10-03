@@ -24,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 	"go.yaml.in/yaml/v3"
 
+	"tsukuru/node/internal/api"
 	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
@@ -122,6 +123,32 @@ func eventually(t *testing.T, ok func() bool) {
 		if time.Now().After(end) {
 			t.Fatal("condition not met within 5s")
 		}
+	}
+}
+
+// newService wires the node's own secrets into the service so they are scrubbed from
+// permission payloads before the append-only log sees them.
+func TestNewServiceWiresSecrets(t *testing.T) {
+	const staticToken = "static-token-secret"
+	const openCodePassword = "open-code-password-secret"
+	t.Setenv("TSUKURU_TOKEN", staticToken)
+	t.Setenv("TSUKURU_OPENCODE_PASSWORD", openCodePassword)
+
+	st, err := events.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	creds, err := api.NewCreds(t.Context(), st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newService(st, fake.New(), creds)
+	want := []string{staticToken, openCodePassword, creds.Code()}
+	if !slices.Equal(svc.Secrets, want) {
+		t.Fatalf("Secrets = %v, want %v", svc.Secrets, want)
 	}
 }
 
@@ -1097,8 +1124,8 @@ func TestRunSigtermBetweenRecoveryCommitsCompletesNextBoot(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	signal := sync.OnceFunc(cancel) // a signal, not a counter
 	old := newService
-	newService = func(st *events.Store, p provider.Provider) *commands.Service {
-		svc := old(st, p)
+	newService = func(st *events.Store, p provider.Provider, creds *api.Creds) *commands.Service {
+		svc := old(st, p, creds)
 		setAfterRecoveryCommit(svc, signal)
 		return svc
 	}

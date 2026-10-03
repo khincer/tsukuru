@@ -56,8 +56,10 @@ var newProvider = func() (provider.Provider, error) {
 // newService builds the command service. It is a variable for the same reason newProvider
 // is: a test wraps the service run() builds, to reach the per-command hook RunRecovery
 // calls between two stranded commands.
-var newService = func(st *events.Store, p provider.Provider) *commands.Service {
-	return commands.New(st, p, time.Now)
+var newService = func(st *events.Store, p provider.Provider, creds *api.Creds) *commands.Service {
+	svc := commands.New(st, p, time.Now)
+	svc.Secrets = []string{config.Token(), config.OpenCodePassword(), creds.Code()}
+	return svc
 }
 
 // openWeb validates TSUKURU_WEB_DIR and opens it as an os.Root, so the static handler can
@@ -299,7 +301,7 @@ func run(ctx context.Context, stderr io.Writer) int {
 		}
 		return fail("provider", err)
 	}
-	svc := newService(st, p)
+	svc := newService(st, p, creds)
 	// Recovery trouble caused by the provider must not hold the Node hostage: the stranded
 	// command is left exactly as it is and the next start retries it, so this is logged and
 	// startup continues. RecoveryTimeout is left zero, which is its 10s default — the same
