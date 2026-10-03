@@ -98,6 +98,26 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+  /api/v1/sessions/{session_id}/commands:
+    get:
+      operationId: listSessionCommands
+      summary: Every command of a session, terminal and open alike
+      description: >-
+        Commands come back in creation order, each rebuilt from its own complete group of transition
+        rows: created_at is its first transition and updated_at its newest, so a settled command keeps
+        the history it ran through. A session the log has never seen is 404; a session with no commands
+        is 200 with an empty array. The list is read-only and appends nothing, so as_of_seq does not
+        move. At most 1000 commands are returned: truncated is then true and the OLDEST commands are
+        the ones kept.
+      security: [{bearer: []}]
+      parameters:
+        - {name: session_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200': {description: The commands at as_of_seq, content: {application/json: {schema: {$ref: '#/components/schemas/CommandsResponse'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
   /api/v1/sessions/{session_id}/prompt:
     post:
       operationId: promptSession
@@ -453,6 +473,18 @@ components:
         caused_by:
           type: array
           items: {$ref: '#/components/schemas/Event'}
+    CommandsResponse:
+      type: object
+      additionalProperties: false
+      required: [as_of_seq, commands, truncated]
+      properties:
+        as_of_seq: {type: integer, minimum: 0}
+        commands:
+          type: array
+          maxItems: 1000
+          description: The oldest commands of the session; never null.
+          items: {$ref: '#/components/schemas/CommandView'}
+        truncated: {type: boolean, description: True when commands beyond the oldest 1000 were left out}
     PromptRequest:
       type: object
       additionalProperties: false

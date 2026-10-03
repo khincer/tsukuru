@@ -341,6 +341,37 @@ func (s *Store) SessionProject(ctx context.Context, sessionID string) (string, e
 	return p, err
 }
 
+const qSessionTransitions = `SELECT ` + cols + ` FROM events
+WHERE type='command.transitioned' AND session_id=?
+ORDER BY seq`
+
+// SessionTransitions returns EVERY command.transitioned row of sessionID, terminal and open
+// alike, ascending by seq, via ix_session; never a nil slice. qOpenCommands keeps only each
+// command's newest row and drops the settled ones, which is the wrong shape here: the caller
+// rebuilds a command from its own complete group of rows, and its first row is the command's
+// created_at. One query, no per-command Latest. Must be called outside a transaction.
+func (s *Store) SessionTransitions(ctx context.Context, sessionID string) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, qSessionTransitions, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows)
+}
+
+const qSessionKnown = `SELECT 1 FROM events WHERE session_id=? LIMIT 1`
+
+// SessionKnown reports whether any row of the log carries sessionID (transitions or not), via
+// ix_session: the last false is sql.ErrNoRows, not an error. Must be called outside a
+// transaction.
+func (s *Store) SessionKnown(ctx context.Context, sessionID string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, qSessionKnown, sessionID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // FindNonTerminalCommand returns a command carrying permissionID whose own newest
 // state is non-terminal (REQUESTED…DISPATCHED), if there is one. It holds the
 // "at most one live approval per permission" invariant that 002 removed from the

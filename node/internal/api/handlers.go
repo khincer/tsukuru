@@ -62,6 +62,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "GET", prefix+"/approvals", h.approvals)
 	route(m, "POST", prefix+"/approvals/{permission_id}/reply", h.reply)
 	route(m, "GET", prefix+"/sessions", h.sessions)
+	route(m, "GET", prefix+"/sessions/{session_id}/commands", h.sessionCommands)
 	route(m, "GET", prefix+"/events", h.eventsPage)
 	route(m, "GET", prefix+"/commands/{command_id}", h.command)
 	route(m, "POST", prefix+"/sessions/{session_id}/prompt", h.prompt)
@@ -421,6 +422,76 @@ func (h *handlers) command(w http.ResponseWriter, r *http.Request) {
 		Events   []events.Event `json:"events"`
 		CausedBy []events.Event `json:"caused_by"`
 	}{v, rows, causes})
+}
+
+// maxSessionCommands caps one session's command list. Every transition appends a row, so a
+// long run holds thousands of commands and an uncapped list is not a list a human reads.
+// ponytail: a flat cap on commands; page from a cursor if a real session ever needs one.
+const maxSessionCommands = 1000
+
+// sessionCommands lists every command of a session, each rebuilt from its own COMPLETE group of
+// transition rows, in creation order. It only reads rows the log already holds, so it appends
+// nothing and never advances as_of_seq. A session the log has never seen is 404; a session with
+// no commands is 200 and an empty array.
+func (h *handlers) sessionCommands(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sid := r.PathValue("session_id")
+	known, err := h.st.SessionKnown(ctx, sid)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if !known {
+		writeErr(w, 404, "not_found", "no such session")
+		return
+	}
+	rows, err := h.st.SessionTransitions(ctx, sid)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	groups := groupByCorrelation(rows)
+	views := make([]commands.View, 0, min(len(groups), maxSessionCommands))
+	for i, g := range groups {
+		if i == maxSessionCommands {
+			break
+		}
+		v, err := commands.ViewOf(g)
+		if err != nil {
+			h.fail(w, r, err)
+			return
+		}
+		views = append(views, v)
+	}
+	head, err := h.st.Head(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, struct {
+		AsOf      int64           `json:"as_of_seq"`
+		Commands  []commands.View `json:"commands"`
+		Truncated bool            `json:"truncated"`
+	}{head, views, len(views) < len(groups)})
+}
+
+// groupByCorrelation splits rows ascending by seq into one group per correlation id, each
+// ascending and in first-seen order, so commands keep the order they were created in. It does
+// not touch a database and is shared with the project-wide list.
+func groupByCorrelation(rows []events.Event) [][]events.Event {
+	groups := map[string][]events.Event{}
+	var order []string
+	for _, e := range rows {
+		if _, ok := groups[e.CorrelationID]; !ok {
+			order = append(order, e.CorrelationID)
+		}
+		groups[e.CorrelationID] = append(groups[e.CorrelationID], e)
+	}
+	out := make([][]events.Event, len(order))
+	for i, id := range order {
+		out[i] = groups[id]
+	}
+	return out
 }
 
 // markReplayed flags a replay; it must run before anything is written (a replayed provider failure
