@@ -89,6 +89,8 @@ func TestHostOriginTokenTable(t *testing.T) {
 		{"rebinding host, valid token", []string{"Host", "evil.com:" + p, auth, bearer}, 403, "host_forbidden"},
 		{"rebinding host, evil origin, valid token", []string{"Host", "evil.com:" + p, "Origin", "http://evil.com:" + p, auth, bearer}, 403, "host_forbidden"},
 		{"host without port", []string{"Host", "127.0.0.1", auth, bearer}, 403, "host_forbidden"},
+		{"tailnet host, unset", []string{"Host", "box.ts.net", auth, bearer}, 403, "host_forbidden"},
+		{"tailnet origin, unset", []string{"Origin", "https://box.ts.net", auth, bearer}, 403, "origin_forbidden"},
 		{"host with another port", []string{"Host", "127.0.0.1:" + strconv.Itoa(port+1), auth, bearer}, 403, "host_forbidden"},
 		{"host subdomain trick", []string{"Host", "localhost.evil.com:" + p, auth, bearer}, 403, "host_forbidden"},
 		{"bad host and no token: host wins over token", []string{"Host", "evil.com:" + p}, 403, "host_forbidden"},
@@ -137,6 +139,69 @@ func TestHostOriginTokenTable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPublicOriginEdge pins Config.PublicOrigin: exactly one extra Host name (plus :443
+// when the URL has no port) and exactly one extra Origin. Forwarded headers decide nothing.
+func TestPublicOriginEdge(t *testing.T) {
+	bearer := []string{"Authorization", "Bearer " + tok}
+	p := strconv.Itoa(port)
+	for _, tc := range []struct {
+		name, public string
+		kv           []string
+		status       int
+		code         string
+	}{
+		{"bare host", "https://box.ts.net", []string{"Host", "box.ts.net"}, 200, ""},
+		{"host :443", "https://box.ts.net", []string{"Host", "box.ts.net:443"}, 200, ""},
+		{"loopback still ok", "https://box.ts.net", []string{"Host", "localhost:" + p}, 200, ""},
+		{"host :80", "https://box.ts.net", []string{"Host", "box.ts.net:80"}, 403, "host_forbidden"},
+		{"host :8443", "https://box.ts.net", []string{"Host", "box.ts.net:8443"}, 403, "host_forbidden"},
+		{"host :P", "https://box.ts.net", []string{"Host", "box.ts.net:" + p}, 403, "host_forbidden"},
+		{"other host", "https://box.ts.net", []string{"Host", "other.ts.net"}, 403, "host_forbidden"},
+		{"sibling host", "https://box.ts.net", []string{"Host", "evil.box.ts.net"}, 403, "host_forbidden"},
+		{"suffix host", "https://box.ts.net", []string{"Host", "box.ts.net.evil.com"}, 403, "host_forbidden"},
+		{"uppercase host", "https://box.ts.net", []string{"Host", "BOX.ts.net"}, 403, "host_forbidden"},
+		{"empty host", "https://box.ts.net", []string{"Host", ""}, 403, "host_forbidden"},
+		{"port variant host", "https://box.ts.net:8443", []string{"Host", "box.ts.net:8443"}, 200, ""},
+		{"port variant bare host", "https://box.ts.net:8443", []string{"Host", "box.ts.net"}, 403, "host_forbidden"},
+		{"port variant host :443", "https://box.ts.net:8443", []string{"Host", "box.ts.net:443"}, 403, "host_forbidden"},
+		{"public origin", "https://box.ts.net", []string{"Origin", "https://box.ts.net"}, 200, ""},
+		{"public origin with a public host", "https://box.ts.net", []string{"Host", "box.ts.net", "Origin", "https://box.ts.net"}, 200, ""},
+		{"port variant origin", "https://box.ts.net:8443", []string{"Origin", "https://box.ts.net:8443"}, 200, ""},
+		{"http origin", "https://box.ts.net", []string{"Origin", "http://box.ts.net"}, 403, "origin_forbidden"},
+		{"origin :443", "https://box.ts.net", []string{"Origin", "https://box.ts.net:443"}, 403, "origin_forbidden"},
+		{"other origin", "https://box.ts.net", []string{"Origin", "https://other.ts.net"}, 403, "origin_forbidden"},
+		{"null origin", "https://box.ts.net", []string{"Origin", "null"}, 403, "origin_forbidden"},
+		{"extra origin still ok", "https://box.ts.net", []string{"Origin", "http://app.example:5173"}, 200, ""},
+		{"public equals an extra origin", "http://app.example:5173", []string{"Origin", "http://app.example:5173"}, 200, ""},
+		{"X-Forwarded-Host is not read", "https://box.ts.net", []string{"Host", "evil.com", "X-Forwarded-Host", "box.ts.net"}, 403, "host_forbidden"},
+		{"X-Forwarded-Proto is not read", "https://box.ts.net", []string{"Host", "box.ts.net", "X-Forwarded-Proto", "http"}, 200, ""},
+		{"Forwarded is not read", "https://box.ts.net", []string{"Origin", "https://evil.com", "Forwarded", "host=box.ts.net;proto=https"}, 403, "origin_forbidden"},
+		{"Tailscale-User-Login is not read", "https://box.ts.net", []string{"Origin", "https://evil.com", "Tailscale-User-Login", "a@b.c"}, 403, "origin_forbidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cfg()
+			c.PublicOrigin = tc.public
+			rec := do(c, newReq("GET", base+"/api/v1/ping", append(tc.kv, bearer...)...))
+			if rec.Code != tc.status {
+				t.Fatalf("status %d, want %d (body %q)", rec.Code, tc.status, rec.Body)
+			}
+			if tc.status != 200 {
+				if code := envelope(t, rec); code != tc.code {
+					t.Fatalf("code %q, want %q", code, tc.code)
+				}
+			}
+		})
+	}
+	t.Run("a Tailscale identity header grants no auth", func(t *testing.T) {
+		c := cfg()
+		c.PublicOrigin = "https://box.ts.net"
+		rec := do(c, newReq("GET", base+"/api/v1/ping", "Host", "box.ts.net", "Tailscale-User-Login", "a@b.c"))
+		if rec.Code != 401 {
+			t.Fatalf("status %d, want 401", rec.Code)
+		}
+	})
 }
 
 func TestEmptyConfiguredTokenRejectsEverything(t *testing.T) {

@@ -366,6 +366,31 @@ func TestWSSecurity(t *testing.T) {
 	}
 }
 
+// TestWSPublicOrigin: behind a proxy that rewrites Host to loopback, the browser still
+// sends the public Origin, and only the exact https one upgrades.
+func TestWSPublicOrigin(t *testing.T) {
+	g := newRig(t)
+	g.seed(1)
+	s := g.wsServe(func(c *Config) { c.PublicOrigin = "https://box.ts.net" })
+	origin := func(v string) func(*websocket.DialOptions) {
+		return func(o *websocket.DialOptions) { o.HTTPHeader = http.Header{"Origin": {v}} }
+	}
+	for _, tc := range []struct {
+		origin string
+		status int
+	}{
+		{"https://box.ts.net", 101},
+		{"http://box.ts.net", 403},
+		{"https://box.ts.net:443", 403},
+		{"https://other.ts.net", 403},
+	} {
+		_, resp, err := s.dial(t, "", origin(tc.origin))
+		if resp == nil || resp.StatusCode != tc.status || (err == nil) != (tc.status == 101) {
+			t.Errorf("origin %q: resp %v err %v, want %d", tc.origin, resp, err, tc.status)
+		}
+	}
+}
+
 func TestWSCap503(t *testing.T) {
 	t.Run("excess is refused, the rest continue, a freed slot is reusable", func(t *testing.T) {
 		g := newRig(t)

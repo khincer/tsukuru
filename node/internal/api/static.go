@@ -40,10 +40,15 @@ var webName = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A
 // csp is the policy for every served file, built from the port the listener actually
 // bound, so the websocket sources are exactly this node's own origins and nothing else.
 // There is no unsafe-inline, no unsafe-eval and no http(s) host source: the app is
-// same-origin and the API needs nothing but 'self'.
-func csp(port int) string {
-	p := strconv.Itoa(port)
-	return "default-src 'self'; connect-src 'self' ws://127.0.0.1:" + p + " ws://localhost:" + p + " ws://[::1]:" + p +
+// same-origin and the API needs nothing but 'self'. A public origin adds its one wss
+// source, after the loopback ones.
+func csp(c Config) string {
+	p := strconv.Itoa(c.Port)
+	wss := ""
+	if h, ok := strings.CutPrefix(c.PublicOrigin, "https://"); ok {
+		wss = " wss://" + h
+	}
+	return "default-src 'self'; connect-src 'self' ws://127.0.0.1:" + p + " ws://localhost:" + p + " ws://[::1]:" + p + wss +
 		"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 }
 
@@ -55,7 +60,7 @@ func web(c Config, next http.Handler) http.Handler {
 	if c.Web == nil {
 		return next
 	}
-	policy := csp(c.Port) // built once, from the bound port
+	policy := csp(c) // built once, from the bound port and the public origin
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p := r.URL.Path; p == "/api" || strings.HasPrefix(p, "/api/") {
 			next.ServeHTTP(w, r)

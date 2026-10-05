@@ -531,6 +531,26 @@ func TestStaticCSPFollowsBoundPort(t *testing.T) {
 	}
 }
 
+// TestStaticCSPPublicOrigin pins the one extra connect-src source, after the loopback
+// ones and only when a public origin is set, on a 404 as on a 200.
+func TestStaticCSPPublicOrigin(t *testing.T) {
+	loop := wantCSP(port)
+	for _, tc := range []struct{ public, want string }{
+		{"https://box.ts.net", strings.Replace(loop, "; object-src", " wss://box.ts.net; object-src", 1)},
+		{"https://box.ts.net:8443", strings.Replace(loop, "; object-src", " wss://box.ts.net:8443; object-src", 1)},
+		{"", loop},
+	} {
+		c := webCfg(webFS())
+		c.PublicOrigin = tc.public
+		for _, path := range []string{"/", "/nope.js"} {
+			rec := getWeb(c, path)
+			if got := rec.Header().Get("Content-Security-Policy"); got != tc.want {
+				t.Errorf("%q %s:\n got %q\nwant %q", tc.public, path, got, tc.want)
+			}
+		}
+	}
+}
+
 // the served file must be an io.ReadSeeker for http.ServeContent; os.Root.FS hands
 // back *os.File, and a directory handle would be a 0-byte reader without IsRegular.
 var _ io.ReadSeeker = (*os.File)(nil)
