@@ -203,6 +203,10 @@ func run(ctx context.Context, stderr io.Writer) int {
 	if err != nil {
 		return refuse(err)
 	}
+	public, err := config.PublicURL()
+	if err != nil {
+		return refuse(err)
+	}
 	dbPath, err := config.DBPath()
 	if err != nil {
 		return refuse(err)
@@ -320,15 +324,22 @@ func run(ctx context.Context, stderr io.Writer) int {
 	// 5. Serve. The Port is the one actually bound: Host and Origin are checked against it.
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
-	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, Web: webFS(web), Log: log,
+	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, PublicOrigin: public, Web: webFS(web), Log: log,
 		NodeID: nodeID, Version: version, StartedAt: startedAt, Creds: creds}, svc, st, p)
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
 	// No token is printed, in any mode: a static TSUKURU_TOKEN stays in the operator's
 	// shell and the pairing code below is the only secret that ever reaches a terminal.
-	fmt.Fprintln(stderr, "tsukuru: open http://"+l.Addr().String()+"/")
-	fmt.Fprintln(stderr, "tsukuru: pair http://"+l.Addr().String()+"/#code="+creds.Code()) // the only place the code is ever printed
+	// With a public URL the pair line carries it instead of the loopback base, so the code
+	// is still printed exactly once.
+	pairBase := "http://" + l.Addr().String()
+	fmt.Fprintln(stderr, "tsukuru: open "+pairBase+"/")
+	if public != "" {
+		pairBase = public
+		fmt.Fprintln(stderr, "tsukuru: open "+pairBase+"/")
+	}
+	fmt.Fprintln(stderr, "tsukuru: pair "+pairBase+"/#code="+creds.Code()) // the only place the code is ever printed
 
 	code, runDone := 0, false
 	select {
