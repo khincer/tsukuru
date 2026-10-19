@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -108,7 +110,7 @@ var tokenRe = regexp.MustCompile(`^[A-Za-z0-9_-]{32,}$`)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Stderr)
+	code := run(ctx, os.Stderr, os.Stdin)
 	stop()
 	os.Exit(code)
 }
@@ -183,8 +185,9 @@ func keepLease(ctx context.Context, st *events.Store, instance string, every tim
 // run is the Node. It returns 0 after a clean shutdown, 2 for a configuration
 // refused before anything was opened, 3 when another Node holds the database's lease
 // (nothing was recovered or printed), and 1 for any runtime failure, including a lease
-// lost while running. Cancelling ctx is the shutdown signal.
-func run(ctx context.Context, stderr io.Writer) int {
+// lost while running. Cancelling ctx is the shutdown signal. stdin carries the `pair`
+// re-mint lines; nil is never passed.
+func run(ctx context.Context, stderr io.Writer, stdin io.Reader) int {
 	startedAt := time.Now()
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	refuse := func(err error) int { log.Error("config", "err", err); return 2 }
@@ -339,7 +342,8 @@ func run(ctx context.Context, stderr io.Writer) int {
 		pairBase = public
 		fmt.Fprintln(stderr, "tsukuru: open "+pairBase+"/")
 	}
-	fmt.Fprintln(stderr, "tsukuru: pair "+pairBase+"/#code="+creds.Code()) // the only place the code is ever printed
+	printPair(stderr, pairBase, creds.Code()) // the only place the code is ever printed
+	go pairLoop(root, stdin, creds, svc, pairBase, stderr)
 
 	code, runDone := 0, false
 	select {
@@ -374,4 +378,30 @@ func run(ctx context.Context, stderr io.Writer) int {
 		<-runErr
 	}
 	return code
+}
+
+// printPair prints the one pair line, the shape startup and a re-mint share.
+func printPair(w io.Writer, base, code string) {
+	fmt.Fprintln(w, "tsukuru: pair "+base+"/#code="+code)
+}
+
+// pairLoop re-mints on a stdin line whose TrimSpace is exactly "pair" (case-sensitive).
+// Every other line is silent. EOF or ctx.Done ends the loop only: the Node keeps
+// serving and its exit code never depends on stdin. AddSecret precedes printPair, so
+// the new code is scrub-listed before it reaches stderr.
+func pairLoop(ctx context.Context, stdin io.Reader, creds *api.Creds, svc *commands.Service, base string, stderr io.Writer) {
+	sc := bufio.NewScanner(stdin)
+	for sc.Scan() {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		if strings.TrimSpace(sc.Text()) != "pair" {
+			continue
+		}
+		code := creds.Mint()
+		svc.AddSecret(code)
+		printPair(stderr, base, code)
+	}
 }

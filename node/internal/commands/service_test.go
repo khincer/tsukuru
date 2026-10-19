@@ -375,6 +375,51 @@ func TestIngestScrubsSecretsInPermissionAsked(t *testing.T) {
 	}
 }
 
+// TestAddSecretConcurrentWithIngest is the -race proof for the scrub list: a pair
+// re-mint appends to Secrets while Ingest reads it, and AddSecret must never take
+// Service.mu, so a pair line cannot wait behind a provider call. After the join, one
+// final Ingest carrying every added value proves each append is live.
+func TestAddSecretConcurrentWithIngest(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	const n = 8
+	secret := func(i int) string { return fmt.Sprintf("pairing-secret-%02d-abcdefgh", i) }
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			svc.AddSecret(secret(i))
+		}()
+		go func() {
+			defer wg.Done()
+			if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p1", Raw: []byte(`{"command":"true"}`)}); err != nil {
+				t.Errorf("Ingest: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	all := make([]string, n)
+	for i := range n {
+		all[i] = secret(i)
+	}
+	raw := []byte(fmt.Sprintf(`{"command":%q}`, strings.Join(all, " ")))
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "p2", Raw: raw}); err != nil {
+		t.Fatal(err)
+	}
+	rows := rowsOf(t, st, "provider.permission.asked")
+	for _, row := range rows {
+		for _, s := range all {
+			if strings.Contains(string(row.Payload), s) {
+				t.Errorf("a re-minted secret reached the log: %s", row.Payload)
+			}
+		}
+	}
+	if got := string(rows[len(rows)-1].Payload); !strings.Contains(got, "[scrubbed]") {
+		t.Errorf("the final payload was not scrubbed: %s", got)
+	}
+}
+
 func TestRunIngestsInOrder(t *testing.T) {
 	svc, st := newService(t, fake.New())
 	ch := make(chan provider.Event, 3)
