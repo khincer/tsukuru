@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-02 against `origin/main` (`cb1f09a`).
+Last reviewed: 2026-10-19 against `origin/main` (`b1e7753`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +9,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `cb1f09a`, PRs #1–#12 merged |
+| `origin/main` | `b1e7753`, PRs #1–#27 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
-| Web tests (Vitest, 179 tests) | pass |
+| Web tests (Vitest, 243 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -181,6 +181,32 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 - Still unverified: the real 404 shape for a missing session, message-list paging, and whether
   non-abort model errors surface as `info.error` (if not, behaviour is today's — no regression).
 
+### Phase 2, slice 1 — `p2-public-origin` (shipped, PR #27)
+
+- Reaching the web client from another tailnet device through `tailscale serve`, with the Node
+  still bound to loopback. One optional `TSUKURU_PUBLIC_URL` (https only, validated with
+  `checkOrigin`, so no path/query/case/wildcard/default port) adds exactly one extra Host, one
+  extra Origin and one `wss://` CSP source. Unset is byte-identical to before.
+- `main` reads it before the DB, the lease and the code mint, so an invalid value exits 2 with
+  nothing bound and no pair line. When set, the printed lines become loopback `open`, public
+  `open`, then a single `pair` line on the public origin — the code is still printed exactly once.
+- Refuses `http://` off loopback on purpose: secure context is what keeps `crypto.randomUUID`
+  working for idempotency keys, and a plain-http public origin would put the exchange and the
+  bearer credential on the wire in clear.
+- Forwarded headers (`X-Forwarded-*`, `Forwarded`, `Tailscale-User-*`) are never read, so the
+  proxy cannot be used to widen the allowlist. Pinned by tests.
+- **Live check (2026-10-19, the pre-merge gate):** Node on `127.0.0.1:7878` behind
+  `tailscale serve` at `https://kirk.tail91f85f.ts.net`. Printed lines in the documented order;
+  `GET /` 200; `Origin: https://evil.example` 403; exchange 201 and single-use 401; authenticated
+  request 200; CSP carried `wss://kirk.tail91f85f.ts.net`. **The public pairing URL worked in a
+  browser.** That settles the open question from the design: the wire path is verified, and the
+  allowlist covers both the preserved and the rewritten Host form by design.
+- Deviations: the value is `TrimSpace`d (the spec said verbatim; matches `AllowedOrigins`).
+  The README recipe (task 4.1) was intentionally skipped and re-homed to a docs change, so no
+  remote-use instructions ship before pairing codes exist.
+- Open, not defects: no unit test upgrades a WS with a public **Host** (public Origin is
+  covered); no README recipe yet.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -233,6 +259,12 @@ field (decided: no env var). Write-time redaction of secrets in `permission.aske
 done — see slice 12; `session.error` remains open.
 
 ### Phase 2 — remote web
+
+| # | Change (working name) | Scope | Why this position |
+|---|---|---|---|
+| 1 | ~~`p2-public-origin`~~ | shipped (see Done, PR #27) | — |
+| 2 | `p2-pairing-codes` | not scoped yet — its proposal defines it. Remote use must not be documented before it lands. | next |
+| 3 | `p2-remote-docs-smoke` | the `tailscale serve` README recipe re-homed from task 4.1, plus the live smoke it documents | after the codes exist |
 
 Tailscale connectivity, remote browser access, device identity and pairing, secure
 authentication, remote command execution, reconnect and sync. Tailscale gives network
@@ -294,3 +326,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p1-projects` | `sdd/p1-projects/archive-report` (verify #721) |
 | `p1-resync-errors` | proposal #791, spec #792, design #793, tasks #794, verify #796 |
 | `p0-web-ui` | none yet (proposal #612, spec #613, design #614, tasks #615) |
+| `p2-public-origin` | #983 |
