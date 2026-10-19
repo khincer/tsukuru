@@ -11,7 +11,7 @@ import (
 	"tsukuru/node/internal/events"
 )
 
-var pairRe = regexp.MustCompile(`(?m)^tsukuru: pair (https?://\S+?)/#code=([A-Za-z0-9_-]{22})$`)
+var pairRe = regexp.MustCompile(`(?m)^tsukuru: pair (https?://\S+?)/#code=([A-HJKMNP-TV-Z2-9]{8})$`)
 
 // pair waits for the pair line and returns the base URL and the code it carries.
 func (n *node) pair() (base, code string) {

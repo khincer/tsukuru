@@ -18,6 +18,12 @@ import (
 // touchEvery is the minimum gap between two last_used_at writes of one credential.
 const touchEvery = time.Minute
 
+const (
+	codeTTL      = 15 * time.Minute
+	maxAttempts  = 10
+	codeAlphabet = "ABCDEFGHJKMNPQRSTVWXYZ23456789" // 30 chars: no 0/O/1/I/L/U
+)
+
 // Creds owns the single-use bootstrap code and the in-memory cache of the active
 // credentials. The Node is single-instance by lease, so the cache is authoritative; the
 // secrets (code, credentials) are never logged, stored or rendered, only their sha256.
@@ -26,9 +32,11 @@ type Creds struct {
 	log *slog.Logger
 	now func() time.Time // in-package tests replace it
 
-	codeMu sync.Mutex // held across compare + insert + used, so there is exactly one winner
-	code   string
-	used   bool
+	codeMu   sync.Mutex // held across compare + insert + used, so there is exactly one winner
+	code     string
+	mintedAt time.Time
+	attempts int
+	used     bool
 
 	mu     sync.RWMutex
 	byHash map[string]*credEntry            // sha256 hex of the credential -> entry; active credentials only
@@ -46,6 +54,26 @@ type credKey struct{}
 func credID(ctx context.Context) string {
 	id, _ := ctx.Value(credKey{}).(string)
 	return id
+}
+
+// randCode mints one 8-char code. Rejection sampling keeps it uniform: 256%30 != 0, so
+// bytes >= 240 (the first 16 of 256 biased indexes) are discarded instead of reduced.
+func randCode() string {
+	var out [8]byte
+	var buf [16]byte
+	for i := 0; i < len(out); {
+		rand.Read(buf[:])
+		for _, b := range buf {
+			if i == len(out) {
+				break
+			}
+			if b < 240 {
+				out[i] = codeAlphabet[int(b)%len(codeAlphabet)]
+				i++
+			}
+		}
+	}
+	return string(out[:])
 }
 
 func randToken(n int) string {
@@ -69,15 +97,32 @@ func NewCreds(ctx context.Context, st *events.Store, log *slog.Logger) (*Creds, 
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	c := &Creds{st: st, log: log, now: time.Now, code: randToken(16), byHash: map[string]*credEntry{}}
+	c := &Creds{st: st, log: log, now: time.Now, byHash: map[string]*credEntry{}}
 	for _, a := range active {
 		c.byHash[a.Hash] = &credEntry{id: a.ID}
 	}
+	c.Mint()
 	return c, nil
 }
 
+// Mint replaces the live code atomically: the old code dies at once, the window and the
+// attempt count reset. The code is returned for the one pair line.
+func (c *Creds) Mint() string {
+	c.codeMu.Lock()
+	defer c.codeMu.Unlock()
+	c.code = randCode()
+	c.mintedAt = c.now()
+	c.attempts = 0
+	c.used = false
+	return c.code
+}
+
 // Code is the bootstrap code, for the one printed pair line.
-func (c *Creds) Code() string { return c.code }
+func (c *Creds) Code() string {
+	c.codeMu.Lock()
+	defer c.codeMu.Unlock()
+	return c.code
+}
 
 func (c *Creds) String() string   { return "api.Creds{***}" }
 func (c *Creds) GoString() string { return c.String() }
@@ -157,13 +202,38 @@ func (c *Creds) watch(id string, cancel func()) (stop func(), revoked bool) {
 	}, false
 }
 
-// exchange trades the bootstrap code for a new credential. A wrong or used code gives
-// ok=false; only a successful insert consumes the code, so neither a wrong code nor a
-// store error burns it.
+// normalizeCode makes a typed code match the minted form: ASCII whitespace and hyphens
+// dropped, a-z uppercased. Applied to the submitted value only; the minted code is
+// already in this form, so the helper is the identity on it.
+func normalizeCode(s string) string {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch ch {
+		case ' ', '\t', '\n', '\v', '\f', '\r', '-':
+			continue
+		}
+		if 'a' <= ch && ch <= 'z' {
+			ch -= 'a' - 'A'
+		}
+		b = append(b, ch)
+	}
+	return string(b)
+}
+
+// exchange trades the bootstrap code for a new credential. A wrong, expired, used or
+// capped code gives ok=false and burns one attempt; only a successful insert consumes the
+// code, so a store error burns nothing.
 func (c *Creds) exchange(ctx context.Context, code, name string) (id, cred string, ok bool, err error) {
+	code = normalizeCode(code)
 	c.codeMu.Lock()
 	defer c.codeMu.Unlock()
-	if c.used || subtle.ConstantTimeCompare([]byte(code), []byte(c.code)) != 1 {
+	live := c.now().Sub(c.mintedAt) < codeTTL
+	match := subtle.ConstantTimeCompare([]byte(code), []byte(c.code)) == 1
+	if !live || c.used || c.attempts >= maxAttempts || !match {
+		if c.attempts < maxAttempts { // saturate: a capped code has no budget left to burn
+			c.attempts++
+		}
 		return "", "", false, nil
 	}
 	cred = randToken(32)
