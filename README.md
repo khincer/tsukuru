@@ -21,17 +21,21 @@ The Node prints the URL to open and a one-time pairing link:
 ```
 tsukuru: web: serving C:\Users\you\tsukuru\web\dist
 tsukuru: open http://127.0.0.1:50067/
-tsukuru: pair http://127.0.0.1:50067/#code=q2M7hK1tYbR9xW0cE4pL6nF8jA3s
+tsukuru: pair http://127.0.0.1:50067/#code=K7M2Q9XW
 ```
 
-Open the pair link. The code is single-use and dies with the Node process; the browser
-exchanges it for a revocable credential it keeps in `localStorage`, so a reload lands
-straight back in the app, and **Sign out** in the bar revokes that credential on the
-Node. Then pick `ses_demo`, send a prompt, and Approve the operation it asks for.
-`fake` answers without a real agent; drop `TSUKURU_PROVIDER` to drive OpenCode
-instead. Node as `web/package.json` `engines` asks (22.22.2+, 24.15+ or 26+), and in
-PowerShell set the two variables with `$env:NAME = 'value'` before the command rather
-than with the POSIX prefix.
+Open the pair link. The code is single-use: 8 characters from a 30-character
+alphabet (no `0`, `O`, `1`, `I`, `L` or `U`), valid for 15 minutes, and dead
+after 10 failed exchange attempts. Type `pair` and press Enter at the Node's
+terminal to print a fresh pair line at any time. The browser exchanges the code
+for a revocable credential it keeps in `localStorage`, so a reload lands straight
+back in the app, and **Sign out** in the bar revokes that credential on the Node.
+An expired or killed code shows the client's generic `LINK_USED` notice: print a
+new pair line and open it. Then pick `ses_demo`, send a prompt, and Approve the
+operation it asks for. `fake` answers without a real agent; drop
+`TSUKURU_PROVIDER` to drive OpenCode instead. Node as `web/package.json`
+`engines` asks (22.22.2+, 24.15+ or 26+), and in PowerShell set the two variables
+with `$env:NAME = 'value'` before the command rather than with the POSIX prefix.
 
 ## Dev mode
 
