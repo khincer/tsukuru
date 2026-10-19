@@ -26,6 +26,7 @@ type Config struct {
 	Port         int      // the port the listener actually bound; Host, Origin and the CSP are checked against it
 	Token        string   // bearer token; an empty token rejects every request
 	ExtraOrigins []string // TSUKURU_ALLOWED_ORIGINS, matched exactly
+	PublicOrigin string   // TSUKURU_PUBLIC_URL, https only; adds its Host, Origin and wss CSP source
 	Log          *slog.Logger
 
 	// Web is the built client, an os.Root.FS. A nil Web serves no static files: every
@@ -66,7 +67,7 @@ func newServer(c Config, mux http.Handler) *Server {
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Server{h: logReq(c.Log, hostOK(c.Port, originOK(c, web(c, auth(c.Token, c.Creds, canonical(mux))))))}
+	return &Server{h: logReq(c.Log, hostOK(c, originOK(c, web(c, auth(c.Token, c.Creds, canonical(mux))))))}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.h.ServeHTTP(w, r) }
@@ -157,9 +158,17 @@ func loopbackHosts(port int) []string {
 	return []string{"127.0.0.1:" + p, "localhost:" + p, "[::1]:" + p}
 }
 
-// hostOK defeats DNS rebinding: the Host must be one of the node's own loopback names.
-func hostOK(port int, next http.Handler) http.Handler {
-	allowed := loopbackHosts(port)
+// hostOK defeats DNS rebinding: the Host must be one of the node's own loopback names,
+// or the public one (also with :443 when the URL names no port). Forwarded headers are
+// never read.
+func hostOK(c Config, next http.Handler) http.Handler {
+	allowed := loopbackHosts(c.Port)
+	if h, ok := strings.CutPrefix(c.PublicOrigin, "https://"); ok {
+		allowed = append(allowed, h)
+		if _, _, err := net.SplitHostPort(h); err != nil {
+			allowed = append(allowed, h+":443")
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !slices.Contains(allowed, r.Host) {
 			writeErr(w, 403, "host_forbidden", "host not allowed")
@@ -169,11 +178,14 @@ func hostOK(port int, next http.Handler) http.Handler {
 	})
 }
 
-// allowedOrigins are the node's own origins plus the configured extra ones.
+// allowedOrigins are the node's own origins plus the configured extra ones and the public one.
 func allowedOrigins(c Config) []string {
 	allowed := slices.Clone(c.ExtraOrigins)
 	for _, h := range loopbackHosts(c.Port) {
 		allowed = append(allowed, "http://"+h)
+	}
+	if c.PublicOrigin != "" {
+		allowed = append(allowed, c.PublicOrigin)
 	}
 	return allowed
 }

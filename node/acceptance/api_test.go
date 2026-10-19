@@ -779,6 +779,7 @@ func TestE2ESecurity(t *testing.T) {
 			{"token only in the query", "/approvals?token=" + e2eTok, []string{"Authorization", ""}, 401, "unauthorized"},
 			{"bad origin", "/approvals", []string{"Origin", "http://evil.com"}, 403, "origin_forbidden"},
 			{"rebinding: Host and Origin evil.com with a valid token", "/approvals", []string{"Host", evil, "Origin", "http://evil.com:" + p}, 403, "host_forbidden"},
+			{"tailnet Host without TSUKURU_PUBLIC_URL", "/approvals", []string{"Host", "box.ts.net"}, 403, "host_forbidden"},
 			{"rebinding on a POST", "/sessions/s1/abort", []string{"Host", evil}, 403, "host_forbidden"},
 			{"no Origin with the token", "/approvals", nil, 200, ""},
 			{"own Origin with the token", "/approvals", []string{"Origin", "http://127.0.0.1:" + p}, 200, ""},

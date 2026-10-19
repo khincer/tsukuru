@@ -57,6 +57,25 @@ func AllowedOrigins() (out []string, err error) {
 	return out, nil
 }
 
+// PublicURL returns TSUKURU_PUBLIC_URL, trimmed: the one https origin a reverse proxy
+// (tailscale serve) shows browsers. Empty means unset. It must pass checkOrigin and be
+// https, so the Node can allow exactly that Host and Origin; anything else is an error
+// naming the value (it is not a secret).
+func PublicURL() (string, error) {
+	o := strings.TrimSpace(os.Getenv("TSUKURU_PUBLIC_URL"))
+	if o == "" {
+		return "", nil
+	}
+	err := checkOrigin(o)
+	if err == nil && !strings.HasPrefix(o, "https://") {
+		err = errors.New("scheme must be https")
+	}
+	if err != nil {
+		return "", fmt.Errorf("TSUKURU_PUBLIC_URL %q: %w", o, err)
+	}
+	return o, nil
+}
+
 // checkOrigin accepts only lowercase http(s)://host[:port] with a non-default port.
 func checkOrigin(o string) error {
 	u, err := url.Parse(o)

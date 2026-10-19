@@ -117,6 +117,47 @@ func TestAllowedOriginsTable(t *testing.T) {
 	})
 }
 
+// TestPublicURL pins TSUKURU_PUBLIC_URL: one https origin a browser could send, or
+// nothing. Anything else is an error naming the var and the value.
+func TestPublicURL(t *testing.T) {
+	for _, env := range []string{"", "   "} {
+		t.Setenv("TSUKURU_PUBLIC_URL", env)
+		if got, err := PublicURL(); got != "" || err != nil {
+			t.Fatalf("%q: got %q, %v, want off and no error", env, got, err)
+		}
+	}
+	for _, tc := range []struct{ env, want string }{
+		{"https://box.tail1234.ts.net", "https://box.tail1234.ts.net"},
+		{"https://box.tail1234.ts.net:8443", "https://box.tail1234.ts.net:8443"},
+		{"  https://box.ts.net ", "https://box.ts.net"},
+	} {
+		t.Setenv("TSUKURU_PUBLIC_URL", tc.env)
+		if got, err := PublicURL(); got != tc.want || err != nil {
+			t.Errorf("%q: got %q, %v, want %q", tc.env, got, err, tc.want)
+		}
+	}
+	for _, env := range []string{
+		"http://box.tail1234.ts.net", "https://box.ts.net:443", "https://box.ts.net/",
+		"https://box.ts.net/x", "https://box.ts.net?a=1", "https://box.ts.net#f",
+		"https://u:p@box.ts.net", "https://*.ts.net", "https://Box.ts.net", "https://",
+		"https://box.ts.net:", "ftp://box.ts.net", "box.ts.net",
+	} {
+		t.Setenv("TSUKURU_PUBLIC_URL", env)
+		got, err := PublicURL()
+		if err == nil {
+			t.Errorf("%q accepted as %q, want an error", env, got)
+			continue
+		}
+		if want := `TSUKURU_PUBLIC_URL "` + env + `"`; !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %s", err, want)
+		}
+	}
+	t.Setenv("TSUKURU_PUBLIC_URL", "http://box.tail1234.ts.net")
+	if _, err := PublicURL(); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Errorf("http error %v does not say https", err)
+	}
+}
+
 func TestWebDir(t *testing.T) {
 	t.Run("unset is empty", func(t *testing.T) {
 		t.Setenv("TSUKURU_WEB_DIR", "")

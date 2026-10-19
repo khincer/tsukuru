@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -1686,5 +1687,80 @@ func TestNodeIDServedIsPersisted(t *testing.T) {
 	a.exit()
 	if again := nodeInfo(t, start(t, map[string]string{"TSUKURU_DB_PATH": db}))["node_id"]; first == "" || again != first {
 		t.Errorf("node_id %q after restart, want %q", again, first)
+	}
+}
+
+// TestRunInvalidPublicURLExits2: a bad TSUKURU_PUBLIC_URL refuses startup naming the
+// variable and the value (the format rules live in config's table); nothing is created,
+// bound or printed, so no pairing code exists to leak.
+func TestRunInvalidPublicURLExits2(t *testing.T) {
+	for _, bad := range []string{"http://x.ts.net", "https://x.ts.net/", "https://x.ts.net:443"} {
+		t.Run(bad, func(t *testing.T) {
+			addr := freeAddr(t)
+			n := configRefused(t, map[string]string{"TSUKURU_PUBLIC_URL": bad, "TSUKURU_ADDR": addr})
+			out := n.out.String()
+			if !strings.Contains(out, "TSUKURU_PUBLIC_URL") || !strings.Contains(out, bad) {
+				t.Errorf("the refusal does not name the variable and the value %q:\n%s", bad, out)
+			}
+			if strings.Contains(out, "pair ") || strings.Contains(out, "#code=") {
+				t.Errorf("a pair line was printed on the refusal path:\n%s", out)
+			}
+			if !refused(addr) {
+				t.Errorf("something listens on %s after the refusal", addr)
+			}
+		})
+	}
+}
+
+// TestRunPublicURL: with a public URL the loopback open line stays, the public open line
+// follows, and the single pair line (last) carries the only copy of the code under the
+// public base. Through the real listener, the public Host and Origin pass the edge.
+func TestRunPublicURL(t *testing.T) {
+	for _, tc := range []struct{ public, host string }{
+		{"https://box.ts.net", "box.ts.net"},
+		{"https://box.ts.net:8443", "box.ts.net:8443"},
+	} {
+		t.Run(tc.public, func(t *testing.T) {
+			n := start(t, map[string]string{"TSUKURU_PUBLIC_URL": tc.public, "TSUKURU_WEB_DIR": webFixture(t)})
+			base, code := n.pair()
+			if base != tc.public {
+				t.Fatalf("pair base %q, want %q", base, tc.public)
+			}
+			out := n.out.String()
+			loop := n.open()
+			lines := []string{"tsukuru: open " + loop + "\n", "tsukuru: open " + tc.public + "/\n", "tsukuru: pair " + tc.public + "/#code=" + code}
+			at := -1
+			for _, l := range lines {
+				i := strings.Index(out, l)
+				if i <= at {
+					t.Fatalf("line %q missing or out of order (open, public open, pair); stderr:\n%s", l, out)
+				}
+				at = i
+			}
+			if strings.Contains(out, "pair http://") || strings.Count(out, code) != 1 {
+				t.Errorf("want one pair line and the code exactly once; stderr:\n%s", out)
+			}
+			loopBase := strings.TrimSuffix(loop, "/")
+			req, _ := http.NewRequest("GET", loopBase+"/", nil)
+			req.Host = tc.host
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if want := " wss://" + tc.host + ";"; res.StatusCode != 200 || !strings.Contains(res.Header.Get("Content-Security-Policy"), want) {
+				t.Errorf("GET / with Host %s: %d, CSP %q, want 200 and %q", tc.host, res.StatusCode, res.Header.Get("Content-Security-Policy"), want)
+			}
+			ex, _ := http.NewRequest("POST", loopBase+"/api/v1/auth/exchange", strings.NewReader(fmt.Sprintf(`{"code":%q,"name":"t"}`, code)))
+			ex.Host, ex.Header = tc.host, http.Header{"Origin": {tc.public}, "Content-Type": {"application/json"}}
+			res, err = http.DefaultClient.Do(ex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != 201 {
+				t.Errorf("exchange with the public Host and Origin: %d, want 201", res.StatusCode)
+			}
+		})
 	}
 }
