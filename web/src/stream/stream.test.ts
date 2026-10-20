@@ -75,10 +75,11 @@ function deferredProbe() {
 const settled = () => new Promise((r) => setTimeout(r, 0))
 
 // The file's `Event` is the API schema type, so the DOM one is reached through globalThis.
+type Src = Pick<H, 'doc' | 'win'>
 const fire = {
-  visible: (h: H) => h.doc.dispatchEvent(new globalThis.Event('visibilitychange')),
-  online: (h: H) => h.win.dispatchEvent(new globalThis.Event('online')),
-  pageshow: (h: H, persisted = true) =>
+  visible: (h: Src) => h.doc.dispatchEvent(new globalThis.Event('visibilitychange')),
+  online: (h: Src) => h.win.dispatchEvent(new globalThis.Event('online')),
+  pageshow: (h: Src, persisted = true) =>
     h.win.dispatchEvent(Object.assign(new globalThis.Event('pageshow'), { persisted })),
 }
 const triggers = [
@@ -397,17 +398,23 @@ describe('nudge', () => {
     expect(h.statuses.at(-1)).toBe('connecting')
   })
 
-  it('ignores a hidden visibilitychange and a pageshow that was not restored from the cache', () => {
+  it.each([
+    ['a pending backoff', false],
+    ['an open socket', true],
+  ])('ignores a hidden visibilitychange and a non-persisted pageshow with %s', (_n, open) => {
     const h = harness()
-    h.ws().open()
-    h.ws().remoteClose(1006)
+    const first = h.ws()
+    if (open) first.open()
+    else first.remoteClose(1006)
+    const pending = h.timer.pending()
 
     h.doc.visibilityState = 'hidden'
     fire.visible(h)
     fire.pageshow(h, false)
 
     expect(h.sockets).toHaveLength(1)
-    expect(h.timer.pending()).toBe(1)
+    expect(h.timer.pending()).toBe(pending)
+    expect(first.closeCodes).toEqual([])
   })
 
   it('on an open socket closes it once, reopens from the last seq and ignores the old socket afterwards', () => {
@@ -510,9 +517,9 @@ describe('nudge', () => {
 
     h.stream.stop()
     const built = h.sockets.length
-    fire.visible(h)
-    fire.online(h)
-    fire.pageshow(h)
+    fire.visible({ doc, win })
+    fire.online({ doc, win })
+    fire.pageshow({ doc, win })
 
     expect(h.sockets).toHaveLength(built)
     expect(added[0]?.mock.calls.map((c) => [c[0], c[1]])).toEqual(
@@ -535,7 +542,7 @@ describe('nudge', () => {
 
     h.stream.stop()
     h.timer.fire(0)
-    fire.online(h)
+    fire.online({ doc, win })
 
     expect(h.sockets).toHaveLength(1)
     expect(removed[0]).toHaveBeenCalledTimes(1)
