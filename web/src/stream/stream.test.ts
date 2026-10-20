@@ -541,4 +541,17 @@ describe('nudge', () => {
     expect(removed[0]).toHaveBeenCalledTimes(1)
     expect(removed[1]).toHaveBeenCalledTimes(2)
   })
+
+  it('applies each event once across a nudge: 1..5, nudge, then 4..7 resent is 1..7', () => {
+    const h = harness()
+    h.ws().open()
+    for (const seq of [1, 2, 3, 4, 5]) h.ws().message(frame(seq))
+
+    fire.online(h)
+    expect(h.url(1)).toBe(`ws://${location.host}/api/v1/ws?from_seq=5`)
+    h.ws().open()
+    for (const seq of [4, 5, 6, 7]) h.ws().message(frame(seq))
+
+    expect(h.seqs()).toEqual([1, 2, 3, 4, 5, 6, 7])
+  })
 })
