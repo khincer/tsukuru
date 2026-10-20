@@ -57,13 +57,15 @@ type Service struct {
 	RecoveryTimeout time.Duration
 
 	// Secrets are node-known values scrubbed from provider.permission.asked payloads
-	// before they reach the append-only log.
+	// before they reach the append-only log. AddSecret may append while Ingest reads;
+	// secretsMu guards the slice and never nests with mu except as mu -> secretsMu.
 	Secrets []string
 
-	mu    sync.Mutex
-	store *events.Store
-	prov  provider.Provider
-	clock func() time.Time
+	secretsMu sync.RWMutex
+	mu        sync.Mutex
+	store     *events.Store
+	prov      provider.Provider
+	clock     func() time.Time
 
 	// injectFault runs at the top of advance (once per command), and in Abort after all
 	// its writes (node.abort and the cancellations) and before the commit, so the
@@ -80,6 +82,14 @@ type Service struct {
 
 func New(s *events.Store, p provider.Provider, clock func() time.Time) *Service {
 	return &Service{store: s, prov: p, clock: clock}
+}
+
+// AddSecret appends sec to Secrets. It never takes mu, so a pairing re-mint cannot
+// stall behind a provider call Ingest is holding mu across.
+func (s *Service) AddSecret(sec string) {
+	s.secretsMu.Lock()
+	defer s.secretsMu.Unlock()
+	s.Secrets = append(s.Secrets, sec)
 }
 
 // setAfterRecoveryCommit installs the per-command recovery hook. It is unexported and
@@ -186,7 +196,9 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 	if ev.Type == provider.PermissionAsked { // a request moves no command
 		// ponytail: regex scrubbing cannot catch every secret shape in arbitrary
 		// agent-authored shell text — the credential-in-log invariant is reduced, not closed.
+		s.secretsMu.RLock()
 		p.Raw = scrub(p.Raw, s.Secrets)
+		s.secretsMu.RUnlock()
 		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p)
 		return err
 	}
