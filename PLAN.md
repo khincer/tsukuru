@@ -229,8 +229,25 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   web change.
 - Deviations: the attempt counter saturates at the cap instead of a bare `attempts++`
   (observably identical); `pairLoop` gets the cancellable run context rather than `ctx`.
-- Open: no SDD verify or archive report yet, and no live `tailscale serve` pass with the new
-  code — `p2-remote-docs-smoke` owns that smoke.
+- Open: no SDD verify or archive report yet. The live `tailscale serve` pass with the new code
+  ran in `p2-remote-docs-smoke` (slice 3).
+
+### Phase 2, slice 3 — `p2-remote-docs-smoke` (shipped, PR #31)
+
+- README "Remote access over Tailscale": `tailscale serve 7878` in front of the loopback Node,
+  `TSUKURU_PUBLIC_URL` set to the exact `https://` origin, the printed lines, and the rules that
+  trip people up (exact origin or exit 2, serve the `TSUKURU_ADDR` port, MagicDNS and HTTPS
+  certs, `serve` never `funnel`, Tailscale is not authorisation, how to stop). Docs only; it went
+  in directly, without an SDD change.
+- **Live smoke (2026-10-20):** a Node built from `d91e20e`, fake provider, scratch DB, behind a
+  foreground `tailscale serve 7878` (Tailscale 1.102.4). Printed lines in the documented order
+  with an 8-char code; `GET /` 200; CSP carries the public `wss://` source; no credential 401;
+  `Origin: https://evil.example` 403; exchange wrong code 401, real code typed lowercase with a
+  hyphen 201, reuse 401; authenticated request 200; the credential never reached the Node's
+  output. After stopping, `tailscale serve status` reports no serve config.
+- Open: a phone browser pass with the 8-char code (the phone was offline), and the stdin `pair`
+  re-mint over the public origin (the smoke Node had no stdin; `TestPairRemintPublicOrigin`
+  covers it).
 
 ### Repository
 
@@ -289,7 +306,8 @@ done — see slice 12; `session.error` remains open.
 |---|---|---|---|
 | 1 | ~~`p2-public-origin`~~ | shipped (see Done, PR #27) | — |
 | 2 | ~~`p2-pairing-codes`~~ | shipped (see Done, PRs #28–#30) | — |
-| 3 | `p2-remote-docs-smoke` | the `tailscale serve` README recipe re-homed from task 4.1, plus the live smoke it documents | next |
+| 3 | ~~`p2-remote-docs-smoke`~~ | shipped (see Done, PR #31) | — |
+| 4 | not named yet | the rest of the scope below: opt-in non-loopback bind, packaging (`go:embed` or a directory), remote command execution, reconnect and sync | next; needs a proposal |
 
 Tailscale connectivity, remote browser access, device identity and pairing, secure
 authentication, remote command execution, reconnect and sync. Tailscale gives network
