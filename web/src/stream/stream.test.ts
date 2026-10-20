@@ -409,4 +409,37 @@ describe('nudge', () => {
     expect(h.sockets).toHaveLength(1)
     expect(h.timer.pending()).toBe(1)
   })
+
+  it('on an open socket closes it once, reopens from the last seq and ignores the old socket afterwards', () => {
+    const h = harness()
+    const old = h.ws()
+    old.open()
+    for (const seq of allSeqs(9)) old.message(frame(seq))
+
+    fire.online(h)
+    expect(old.closeCodes).toEqual([1000])
+    expect(h.sockets).toHaveLength(2)
+    expect(h.url(1)).toBe(`ws://${location.host}/api/v1/ws?from_seq=9`)
+
+    const statuses = [...h.statuses]
+    old.remoteClose(1006)
+    old.message(frame(10))
+
+    expect(h.timer.pending()).toBe(0)
+    expect(h.statuses).toEqual(statuses)
+    expect(h.sockets).toHaveLength(2)
+    expect(h.seqs()).toEqual(allSeqs(9))
+  })
+
+  it('resets the failure streak: after two failures that never opened the next delay is the base', () => {
+    const h = harness()
+    drop(h)
+    h.ws().remoteClose(1006)
+    expect(h.timer.delays).toEqual([1000, 2000])
+
+    fire.online(h)
+    h.ws().remoteClose(1006)
+
+    expect(h.timer.delays.at(-1)).toBe(1000)
+  })
 })

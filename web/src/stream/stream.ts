@@ -99,6 +99,7 @@ export function openStream(o: StreamOptions): { stop(): void } {
     if (stopped) return
     fails = opened ? 1 : fails + 1
     opened = false
+    socket = null // dead: nothing left to close or to wait on
     if (code === 1008 || fails % PROBE_AFTER === 0) void runProbe()
     else retry()
   }
@@ -150,6 +151,12 @@ export function openStream(o: StreamOptions): { stop(): void } {
     if (pending !== undefined) {
       timer.clear(pending)
       pending = undefined
+    }
+    if (socket) {
+      // detached first: a late close from the old socket must never count as a failure
+      socket.onopen = socket.onmessage = socket.onclose = null
+      socket.close(1000)
+      socket = null
     }
     fails = 0
     connect()
