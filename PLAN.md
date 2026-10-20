@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-19 against `origin/main` (`b1e7753`).
+Last reviewed: 2026-10-20 against `origin/main` (`5a76283`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,7 +9,7 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `b1e7753`, PRs #1–#27 merged |
+| `origin/main` | `5a76283`, PRs #1–#30 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
 | Web tests (Vitest, 243 tests) | pass |
@@ -207,6 +207,31 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 - Open, not defects: no unit test upgrades a WS with a public **Host** (public Origin is
   covered); no README recipe yet.
 
+### Phase 2, slice 2 — `p2-pairing-codes` (shipped, PRs #28–#30)
+
+- Shipped as two stacked slices on a tracker branch: #28 (code model) and #29 (stdin re-mint,
+  race fix, README), both merged into `feat/p2-pairing-codes`, then landed on `main` as one
+  squash, #30 (`5a76283`).
+- The bootstrap code is now 8 chars a phone can type: a 30-char alphabet without `I L O U 0 1`,
+  minted with `crypto/rand` and rejection sampling (no modulo bias). Input is normalised
+  (ASCII whitespace and `-` stripped, uppercased). Still single-use, one code pairs one device.
+- 15-minute TTL through the existing `now` seam, and a 10-attempt cap per live code. Wrong,
+  expired, used and capped codes are the same `401 invalid_code`; a store error burns nothing.
+- Deliberate contract change: a wrong guess now burns an attempt. Per-code is the only bound
+  that holds behind `tailscale serve`, where the Node sees only the proxy's loopback address.
+- A stdin line that is exactly `pair` mints a fresh code (replacing the old one) and prints the
+  `pair` line again, on the public origin when `TSUKURU_PUBLIC_URL` is set. Order is mint →
+  `AddSecret` → print, so the code is scrub-listed before it can escape. Other lines are
+  ignored; EOF ends the loop, never the Node.
+- `Service.Secrets` race fixed with a dedicated `secretsMu` and an `AddSecret` accessor that
+  never takes `s.mu`; `TestAddSecretConcurrentWithIngest` is proven by the `go-ubuntu` `-race` job.
+- README documents the code format, TTL, attempt cap and `pair` re-mint. No route, openapi or
+  web change.
+- Deviations: the attempt counter saturates at the cap instead of a bare `attempts++`
+  (observably identical); `pairLoop` gets the cancellable run context rather than `ctx`.
+- Open: no SDD verify or archive report yet, and no live `tailscale serve` pass with the new
+  code — `p2-remote-docs-smoke` owns that smoke.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -263,8 +288,8 @@ done — see slice 12; `session.error` remains open.
 | # | Change (working name) | Scope | Why this position |
 |---|---|---|---|
 | 1 | ~~`p2-public-origin`~~ | shipped (see Done, PR #27) | — |
-| 2 | `p2-pairing-codes` | not scoped yet — its proposal defines it. Remote use must not be documented before it lands. | next |
-| 3 | `p2-remote-docs-smoke` | the `tailscale serve` README recipe re-homed from task 4.1, plus the live smoke it documents | after the codes exist |
+| 2 | ~~`p2-pairing-codes`~~ | shipped (see Done, PRs #28–#30) | — |
+| 3 | `p2-remote-docs-smoke` | the `tailscale serve` README recipe re-homed from task 4.1, plus the live smoke it documents | next |
 
 Tailscale connectivity, remote browser access, device identity and pairing, secure
 authentication, remote command execution, reconnect and sync. Tailscale gives network
@@ -327,3 +352,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p1-resync-errors` | proposal #791, spec #792, design #793, tasks #794, verify #796 |
 | `p0-web-ui` | none yet (proposal #612, spec #613, design #614, tasks #615) |
 | `p2-public-origin` | #983 |
+| `p2-pairing-codes` | none yet (proposal #986, spec #987, design #988, tasks #989, apply #990) |
