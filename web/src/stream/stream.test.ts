@@ -480,6 +480,11 @@ describe('nudge', () => {
     expect(h.sockets).toHaveLength(3)
     expect(h.timer.pending()).toBe(1)
     expect(h.statuses.at(-1)).toBe('reconnecting')
+
+    // the settled probe no longer holds nudges back: the pending retry is skipped
+    fire.online(h)
+    expect(h.sockets).toHaveLength(4)
+    expect(h.timer.pending()).toBe(0)
   })
 
   it.each([
