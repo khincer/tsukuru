@@ -135,10 +135,12 @@ export function openStream(o: StreamOptions): { stop(): void } {
       const code = (reason as ApiError).status
       if (code === 401) {
         // client.ts already cleared the stored token on this 401, so the stream only reports it.
+        stopped = true // terminal: a resume signal must not reopen the stream
         onStatus('unauthorized')
         o.onUnauthorized?.()
       } else if (code === 403) {
         // the token is valid, this origin is not: keep it, the UI shows access denied
+        stopped = true
         onStatus('denied')
       } else {
         retry()

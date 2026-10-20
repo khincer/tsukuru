@@ -474,4 +474,71 @@ describe('nudge', () => {
     expect(h.timer.pending()).toBe(1)
     expect(h.statuses.at(-1)).toBe('reconnecting')
   })
+
+  it.each([
+    [401, 'unauthorized'],
+    [403, 'denied'],
+  ])('stays terminal after a %i probe: no socket and no status change', async (code, status) => {
+    const p = deferredProbe()
+    const h = harness({ probe: p.probe })
+    drop(h)
+    drop(h)
+    fail(h)
+    p.bad(new ApiError(code, 'x', 'x'))
+    await settled()
+    expect(h.statuses.at(-1)).toBe(status)
+    const built = h.sockets.length
+    const seen = h.statuses.length
+
+    fire.visible(h)
+    fire.online(h)
+    fire.pageshow(h)
+
+    expect(h.sockets).toHaveLength(built)
+    expect(h.statuses).toHaveLength(seen)
+  })
+
+  // Deviation from the spec ("zero registered listeners"): a plain EventTarget cannot enumerate its
+  // listeners, so the teardown is asserted through spies on add/removeEventListener.
+  it('stop() removes the three listeners it added and later signals build nothing', () => {
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState })
+    const win = new EventTarget()
+    const added = [vi.spyOn(doc, 'addEventListener'), vi.spyOn(win, 'addEventListener')]
+    const removed = [vi.spyOn(doc, 'removeEventListener'), vi.spyOn(win, 'removeEventListener')]
+    const h = harness({ signals: { doc, win } })
+    h.ws().open()
+
+    h.stream.stop()
+    const built = h.sockets.length
+    fire.visible(h)
+    fire.online(h)
+    fire.pageshow(h)
+
+    expect(h.sockets).toHaveLength(built)
+    expect(added[0]?.mock.calls.map((c) => [c[0], c[1]])).toEqual(
+      removed[0]?.mock.calls.map((c) => [c[0], c[1]]),
+    )
+    expect(added[1]?.mock.calls.map((c) => [c[0], c[1]])).toEqual(
+      removed[1]?.mock.calls.map((c) => [c[0], c[1]]),
+    )
+    expect(added[0]?.mock.calls.map((c) => c[0])).toEqual(['visibilitychange'])
+    expect(added[1]?.mock.calls.map((c) => c[0])).toEqual(['online', 'pageshow'])
+  })
+
+  it('unmount (stop) with a pending reconnect timer builds no socket and leaves no listener', () => {
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState })
+    const win = new EventTarget()
+    const removed = [vi.spyOn(doc, 'removeEventListener'), vi.spyOn(win, 'removeEventListener')]
+    const h = harness({ signals: { doc, win } })
+    h.ws().remoteClose(1006)
+    expect(h.timer.pending()).toBe(1)
+
+    h.stream.stop()
+    h.timer.fire(0)
+    fire.online(h)
+
+    expect(h.sockets).toHaveLength(1)
+    expect(removed[0]).toHaveBeenCalledTimes(1)
+    expect(removed[1]).toHaveBeenCalledTimes(2)
+  })
 })
