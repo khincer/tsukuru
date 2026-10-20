@@ -442,4 +442,36 @@ describe('nudge', () => {
 
     expect(h.timer.delays.at(-1)).toBe(1000)
   })
+
+  it('a burst of signals builds one socket: nudges are ignored while one is connecting', () => {
+    const h = harness()
+    h.ws().open()
+    fire.online(h)
+    expect(h.sockets).toHaveLength(2)
+
+    fire.visible(h)
+    fire.online(h)
+    fire.pageshow(h)
+
+    expect(h.sockets).toHaveLength(2)
+    expect(h.ws().closeCodes).toEqual([])
+  })
+
+  it('ignores a nudge while a probe is in flight and leaves its outcome to decide', async () => {
+    const p = deferredProbe()
+    const h = harness({ probe: p.probe })
+    drop(h)
+    drop(h)
+    fail(h)
+    expect(p.calls).toEqual([0])
+
+    fire.online(h)
+    expect(h.sockets).toHaveLength(3)
+
+    p.ok(0) // not a reset: the ordinary backoff retry follows
+    await settled()
+    expect(h.sockets).toHaveLength(3)
+    expect(h.timer.pending()).toBe(1)
+    expect(h.statuses.at(-1)).toBe('reconnecting')
+  })
 })

@@ -56,6 +56,7 @@ export function openStream(o: StreamOptions): { stop(): void } {
   let fails = 0
   let opened = false
   let stopped = false
+  let probing = false
   let pending: number | undefined
   let socket: WebSocket | null = null
 
@@ -118,6 +119,7 @@ export function openStream(o: StreamOptions): { stop(): void } {
   // re-read on arrival: a log that advanced while the request was in flight is not a reset.
   async function runProbe(): Promise<void> {
     const from = last
+    probing = true
     try {
       const asOf = await probe(from)
       if (stopped) return
@@ -141,13 +143,17 @@ export function openStream(o: StreamOptions): { stop(): void } {
       } else {
         retry()
       }
+    } finally {
+      probing = false
     }
   }
 
   // A resume signal (tab visible again, network back, page restored from the bfcache) means the
   // socket may be dead without the browser knowing yet, so skip the wait and reconnect now.
+  // Ignored while a socket is still connecting or a probe is in flight, so a burst of signals builds
+  // one socket and a probe that resolves to "reset" cannot leave two live ones.
   function nudge(): void {
-    if (stopped) return
+    if (stopped || probing || (socket && !opened)) return
     if (pending !== undefined) {
       timer.clear(pending)
       pending = undefined
