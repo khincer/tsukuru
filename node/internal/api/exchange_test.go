@@ -9,6 +9,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"tsukuru/node/internal/events"
 )
 
 const exchangePath = prefix + "/auth/exchange"
@@ -173,6 +176,24 @@ func TestExchangeWrongAndUsedCodeAreIdentical(t *testing.T) {
 	if len(e.active()) != 1 {
 		t.Fatalf("rows %d, want 1", len(e.active()))
 	}
+
+	x := newExRig(t)
+	x.advance(15 * time.Minute)
+	expired := x.valid("x")
+	if expired.Code != 401 || expired.Body.String() != wrong {
+		t.Fatalf("expired code: %d %q, want the wrong-code response %q", expired.Code, expired.Body, wrong)
+	}
+
+	c := newExRig(t)
+	for range 10 {
+		if rec := c.post(`{"code":"nope"}`); rec.Code != 401 {
+			t.Fatalf("wrong code: %d %q", rec.Code, rec.Body)
+		}
+	}
+	capped := c.valid("x") // the correct code, but the cap already killed it
+	if capped.Code != 401 || capped.Body.String() != wrong {
+		t.Fatalf("capped code: %d %q, want the wrong-code response %q", capped.Code, capped.Body, wrong)
+	}
 }
 
 func TestExchangeObeysHostAndOrigin(t *testing.T) {
@@ -194,8 +215,17 @@ func TestExchangeStoreErrorIs500AndKeepsTheCode(t *testing.T) {
 	e.st.Close()
 	rec := e.valid("x")
 	raw := rec.Body.String() // before envelope drains the body
-	if rec.Code != 500 || envelope(t, rec) != "internal" || strings.Contains(raw, e.c.Code()) || e.c.used {
-		t.Fatalf("%d %q used=%v, want 500 internal and an unburned code", rec.Code, raw, e.c.used)
+	if rec.Code != 500 || envelope(t, rec) != "internal" || strings.Contains(raw, e.c.Code()) || e.c.used || e.c.attempts != 0 {
+		t.Fatalf("%d %q used=%v attempts=%d, want 500 internal and an unburned code", rec.Code, raw, e.c.used, e.c.attempts)
+	}
+	st, err := events.Open(e.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e.c.st = st // the store comes back; the code must still pair
+	if rec := e.valid("x"); rec.Code != 201 {
+		t.Fatalf("code after a store error: %d, want 201", rec.Code)
 	}
 }
 

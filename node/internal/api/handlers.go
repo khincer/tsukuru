@@ -128,7 +128,7 @@ func (h *handlers) exchange(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
-	if !ok { // wrong and already-used codes are the same response
+	if !ok { // wrong, expired, used and cap-killed codes are the same response
 		writeErr(w, 401, "invalid_code", "invalid pairing code")
 		return
 	}
