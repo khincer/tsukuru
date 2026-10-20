@@ -1,23 +1,39 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"testing"
 
 	"tsukuru/node/internal/api"
+	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
+	"tsukuru/node/internal/provider"
 )
 
-var pairRe = regexp.MustCompile(`(?m)^tsukuru: pair (https?://\S+?)/#code=([A-Za-z0-9_-]{22})$`)
+var pairRe = regexp.MustCompile(`(?m)^tsukuru: pair (https?://\S+?)/#code=([A-HJKMNP-TV-Z2-9]{8})$`)
 
 // pair waits for the pair line and returns the base URL and the code it carries.
 func (n *node) pair() (base, code string) {
 	var m []string
 	eventually(n.t, func() bool { m = pairRe.FindStringSubmatch(n.out.String()); return m != nil })
 	return m[1], m[2]
+}
+
+// remint waits until want pair lines have been printed and returns the last one.
+func (n *node) remint(want int) (base, code string) {
+	n.t.Helper()
+	var all [][]string
+	eventually(n.t, func() bool {
+		all = pairRe.FindAllStringSubmatch(n.out.String(), -1)
+		return len(all) >= want
+	})
+	last := all[len(all)-1]
+	return last[1], last[2]
 }
 
 // exchange posts the code and returns the status, the body and the credential (when 201).
@@ -57,6 +73,144 @@ func TestPairLineAndExchange(t *testing.T) {
 	}
 	if c, _ := call(t, "GET", base+"/api/v1/node", n.tok, ""); c != 200 {
 		t.Errorf("static token: %d, want 200", c)
+	}
+}
+
+// TestPairRemint: S5.1, S5.3 and S5.4 in one node. A line whose TrimSpace is
+// exactly "pair" re-mints; PAIR, "pair now" and an empty line are silent; and a
+// cap-killed code is replaced by one with a full budget.
+func TestPairRemint(t *testing.T) {
+	n := start(t, nil)
+	base, c0 := n.pair()
+
+	if _, err := io.WriteString(n.in, "PAIR\npair now\n\n  pair  \n"); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_, c1 := n.remint(2)
+	if c1 == c0 {
+		t.Error("re-mint printed the same code")
+	}
+	if got := len(pairRe.FindAllString(n.out.String(), -1)); got != 2 {
+		t.Errorf("%d pair lines after one padded pair, want exactly 2 (PAIR, pair now and an empty line must be silent)", got)
+	}
+	if st, body, _ := exchange(t, base, c0); st != 401 || !strings.Contains(body, "invalid_code") {
+		t.Errorf("old code after re-mint: %d %q, want 401 invalid_code", st, body)
+	}
+	if st, _, _ := exchange(t, base, c1); st != 201 {
+		t.Errorf("re-minted code: %d, want 201", st)
+	}
+
+	if _, err := io.WriteString(n.in, "pair\n"); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_, c2 := n.remint(3)
+	for i := range 10 {
+		if st, _, _ := exchange(t, base, "AAAAAAAA"); st != 401 {
+			t.Fatalf("wrong attempt %d on the new code: %d, want 401", i+1, st)
+		}
+	}
+	if st, _, _ := exchange(t, base, c2); st != 401 {
+		t.Errorf("capped code: %d, want 401", st)
+	}
+	if _, err := io.WriteString(n.in, "pair\n"); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_, c3 := n.remint(4)
+	if c3 == c2 {
+		t.Error("re-mint after the cap printed the same code")
+	}
+	if st, _, _ := exchange(t, base, c3); st != 201 {
+		t.Errorf("re-minted code after the cap: %d, want 201 (a fresh code gets a full budget)", st)
+	}
+	if got := len(pairRe.FindAllString(n.out.String(), -1)); got != 4 {
+		t.Errorf("%d pair lines, want 4 (each mint prints exactly one)", got)
+	}
+}
+
+// TestPairRemintPublicOrigin: S5.2. With TSUKURU_PUBLIC_URL the re-mint prints exactly
+// the pair line for that origin and nothing else — no second open line.
+func TestPairRemintPublicOrigin(t *testing.T) {
+	const public = "https://box.ts.net"
+	n := start(t, map[string]string{"TSUKURU_PUBLIC_URL": public})
+	base, c0 := n.pair()
+	if base != public {
+		t.Fatalf("startup pair base %q, want %q", base, public)
+	}
+	before := n.out.String()
+
+	if _, err := io.WriteString(n.in, "pair\n"); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_, c1 := n.remint(2)
+	if c1 == c0 {
+		t.Error("re-mint printed the same code")
+	}
+	want := "tsukuru: pair " + public + "/#code=" + c1
+	if got := strings.TrimSpace(strings.TrimPrefix(n.out.String(), before)); got != want {
+		t.Errorf("re-mint printed %q, want exactly %q", got, want)
+	}
+	if got := strings.Count(n.out.String(), "tsukuru: open "); got != 2 {
+		t.Errorf("%d open lines, want the 2 startup ones only; stderr:\n%s", got, n.out)
+	}
+}
+
+// TestPairStdinEOF: S5.5. Stdin closed before any input ends the reader only: the
+// startup code still pairs, the Node keeps serving and shuts down cleanly.
+func TestPairStdinEOF(t *testing.T) {
+	n := start(t, nil)
+	base, code := n.pair()
+	if err := n.in.Close(); err != nil {
+		t.Fatalf("close stdin: %v", err)
+	}
+	if st, _, _ := exchange(t, base, code); st != 201 {
+		t.Errorf("startup code after stdin EOF: %d, want 201", st)
+	}
+	if c, _ := call(t, "GET", base+"/api/v1/node", n.tok, ""); c != 200 {
+		t.Errorf("node after stdin EOF: %d, want 200", c)
+	}
+	n.cancel()
+	if c := n.exit(); c != 0 {
+		t.Errorf("exit %d after stdin EOF and cancel, want 0; stderr:\n%s", c, n.out)
+	}
+	if got := len(pairRe.FindAllString(n.out.String(), -1)); got != 1 {
+		t.Errorf("%d pair lines, want the startup one only", got)
+	}
+}
+
+// TestRemintedCodeScrubbed: S5.6. A re-minted code appended through AddSecret is
+// scrubbed from a permission.asked payload before it reaches the log.
+func TestRemintedCodeScrubbed(t *testing.T) {
+	var svc *commands.Service
+	old := newService
+	newService = func(st *events.Store, p provider.Provider, creds *api.Creds) *commands.Service {
+		svc = old(st, p, creds)
+		return svc
+	}
+	t.Cleanup(func() { newService = old })
+
+	n := start(t, nil)
+	base, c0 := n.pair()
+	if _, err := io.WriteString(n.in, "pair\n"); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_, code := n.remint(2)
+	if code == c0 {
+		t.Fatal("no re-mint")
+	}
+	raw, err := json.Marshal(map[string]string{"command": "echo " + code})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reading stderr through syncBuf is also what orders the captured svc before this call.
+	if err := svc.Ingest(context.Background(), provider.Event{Type: provider.PermissionAsked, SessionID: "s9", PermissionID: "p9", Raw: raw}); err != nil {
+		t.Fatal(err)
+	}
+	_, body := call(t, "GET", base+"/api/v1/events?from_seq=0", n.tok, "")
+	if strings.Contains(body, code) {
+		t.Errorf("the re-minted code reached the log: %s", body)
+	}
+	if !strings.Contains(body, "[scrubbed]") {
+		t.Errorf("the re-minted code was not scrubbed: %s", body)
 	}
 }
 

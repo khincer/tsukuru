@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,7 @@ func (g *credRig) open() {
 		g.t.Fatal(err)
 	}
 	g.c.now = func() time.Time { return time.UnixMilli(g.clk.Load()) }
+	g.c.Mint() // the rig owns the mint instant
 }
 
 func (g *credRig) exchange(code string) (id, cred string, ok bool) {
@@ -58,6 +60,9 @@ func (g *credRig) exchange(code string) (id, cred string, ok bool) {
 	return
 }
 
+// advance moves the rig clock by d, which the mint and TTL tests measure against.
+func (g *credRig) advance(d time.Duration) { g.clk.Add(d.Milliseconds()) }
+
 func (g *credRig) active() []events.Credential {
 	g.t.Helper()
 	a, err := g.st.ActiveCredentials(context.Background())
@@ -67,10 +72,12 @@ func (g *credRig) active() []events.Credential {
 	return a
 }
 
+var codeRe = regexp.MustCompile(`^[A-HJKMNP-TV-Z2-9]{8}$`)
+
 func TestCodeShapeAndRendering(t *testing.T) {
 	a, b := newCredRig(t), newCredRig(t)
-	if len(a.c.Code()) != 22 || strings.Trim(a.c.Code(), "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != "" {
-		t.Fatalf("code %q is not 22 base64url chars", a.c.Code())
+	if !codeRe.MatchString(a.c.Code()) {
+		t.Fatalf("code %q is not 8 chars of the pairing alphabet", a.c.Code())
 	}
 	if a.c.Code() != a.c.Code() || a.c.Code() == b.c.Code() {
 		t.Fatal("Code() must be stable and differ between Creds")
@@ -83,6 +90,150 @@ func TestCodeShapeAndRendering(t *testing.T) {
 	if s := fmt.Sprint(a.c.LogValue()); strings.Contains(s, a.c.Code()) {
 		t.Fatalf("LogValue leaks: %q", s)
 	}
+}
+
+func TestExchangeNormalizes(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		form func(string) string
+	}{
+		{"lowercase", strings.ToLower},
+		{"padded", func(c string) string { return " " + c[:4] + "-" + c[4:] + " " }},
+		{"interior space", func(c string) string { return c[:4] + " " + c[4:] }},
+		{"hyphen", func(c string) string { return c[:4] + "-" + c[4:] }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newCredRig(t)
+			if _, _, ok := g.exchange(tt.form(g.c.Code())); !ok {
+				t.Fatalf("%q rejected", tt.form(g.c.Code()))
+			}
+		})
+	}
+	t.Run("normalized mismatch burns one", func(t *testing.T) {
+		g := newCredRig(t)
+		if _, _, ok := g.exchange("aaaaaaaa"); ok {
+			t.Fatal("AAAAAAAA accepted")
+		}
+		if g.c.attempts != 1 {
+			t.Fatalf("attempts %d, want 1", g.c.attempts)
+		}
+	})
+}
+
+func TestExchangeTTL(t *testing.T) {
+	t.Run("just before expiry", func(t *testing.T) {
+		g := newCredRig(t)
+		g.advance(14*time.Minute + 59*time.Second + 999*time.Millisecond)
+		if _, _, ok := g.exchange(g.c.Code()); !ok {
+			t.Fatal("code rejected 1ms before its TTL")
+		}
+	})
+	for _, name := range []string{"at expiry", "at expiry with zero attempts"} {
+		t.Run(name, func(t *testing.T) {
+			g := newCredRig(t)
+			g.advance(15 * time.Minute)
+			if _, _, ok := g.exchange(g.c.Code()); ok {
+				t.Fatal("expired code accepted")
+			}
+			if rows := g.active(); len(rows) != 0 {
+				t.Fatalf("%d rows, want 0", len(rows))
+			}
+		})
+	}
+	t.Run("re-mint resets the window", func(t *testing.T) {
+		g := newCredRig(t)
+		old := g.c.Code()
+		g.advance(10 * time.Minute)
+		fresh := g.c.Mint()
+		if _, _, ok := g.exchange(old); ok {
+			t.Fatal("replaced code accepted")
+		}
+		g.advance(14*time.Minute + 59*time.Second + 999*time.Millisecond)
+		if _, _, ok := g.exchange(fresh); !ok {
+			t.Fatal("re-minted code rejected 1ms before its TTL")
+		}
+	})
+	t.Run("re-minted code dies at its own expiry", func(t *testing.T) {
+		g := newCredRig(t)
+		g.advance(10 * time.Minute)
+		fresh := g.c.Mint()
+		g.advance(15 * time.Minute)
+		if _, _, ok := g.exchange(fresh); ok {
+			t.Fatal("expired re-minted code accepted")
+		}
+	})
+}
+
+func TestExchangeAttemptCap(t *testing.T) {
+	burn := func(g *credRig, n int) {
+		for range n {
+			if _, _, ok := g.exchange("nope"); ok {
+				t.Fatal("wrong code accepted")
+			}
+		}
+	}
+	t.Run("correct code as the tenth attempt", func(t *testing.T) {
+		g := newCredRig(t)
+		burn(g, 9)
+		if _, _, ok := g.exchange(g.c.Code()); !ok {
+			t.Fatal("correct code rejected at the tenth attempt")
+		}
+	})
+	t.Run("correct code as the eleventh attempt", func(t *testing.T) {
+		g := newCredRig(t)
+		burn(g, 10)
+		if _, _, ok := g.exchange(g.c.Code()); ok {
+			t.Fatal("capped code accepted")
+		}
+		if g.c.attempts != 10 {
+			t.Fatalf("attempts %d, want 10", g.c.attempts)
+		}
+	})
+	t.Run("stale guess burns the fresh budget", func(t *testing.T) {
+		g := newCredRig(t)
+		old := g.c.Code()
+		fresh := g.c.Mint()
+		if _, _, ok := g.exchange(old); ok {
+			t.Fatal("replaced code accepted")
+		}
+		burn(g, 9)
+		if _, _, ok := g.exchange(fresh); ok {
+			t.Fatal("capped re-minted code accepted")
+		}
+	})
+}
+
+func TestMintReplaces(t *testing.T) {
+	t.Run("old dies and new pairs", func(t *testing.T) {
+		g := newCredRig(t)
+		old := g.c.Code()
+		fresh := g.c.Mint()
+		if fresh == old || !codeRe.MatchString(fresh) {
+			t.Fatalf("mint %q from %q", fresh, old)
+		}
+		if _, _, ok := g.exchange(old); ok {
+			t.Fatal("replaced code accepted")
+		}
+		if _, _, ok := g.exchange(fresh); !ok {
+			t.Fatal("fresh code rejected")
+		}
+	})
+	t.Run("mint restores the attempt budget", func(t *testing.T) {
+		g := newCredRig(t)
+		for range 9 {
+			g.exchange("nope")
+		}
+		fresh := g.c.Mint()
+		if g.c.attempts != 0 {
+			t.Fatalf("attempts %d after mint, want 0", g.c.attempts)
+		}
+		for range 9 {
+			g.exchange("nope")
+		}
+		if _, _, ok := g.exchange(fresh); !ok {
+			t.Fatal("correct code rejected after a mint reset the budget")
+		}
+	})
 }
 
 func TestExchange(t *testing.T) {

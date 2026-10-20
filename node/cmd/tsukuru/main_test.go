@@ -66,6 +66,7 @@ type node struct {
 	t      *testing.T
 	out    *syncBuf
 	tok    string // TSUKURU_TOKEN this run was given, read back for url()'s shim
+	in     io.WriteCloser
 	cancel context.CancelFunc
 	done   chan struct{}
 	code   int
@@ -95,13 +96,17 @@ func startOn(t *testing.T, env map[string]string, ctx context.Context, cancel co
 		t.Setenv(k, v)
 	}
 	n := &node{t: t, out: &syncBuf{}, tok: all["TSUKURU_TOKEN"], cancel: cancel, done: make(chan struct{})}
-	go func() { n.code = run(ctx, n.out); close(n.done) }()
+	in, inW := io.Pipe()
+	n.in = inW
+	go func() { n.code = run(ctx, n.out, in); close(n.done) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case <-n.done:
 		case <-time.After(10 * time.Second):
 		}
+		inW.Close() // EOF ends pairLoop, so no goroutine outlives the test
+		in.Close()
 	})
 	return n
 }
