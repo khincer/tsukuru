@@ -49,6 +49,45 @@ and needs the dev origin allowlisted: it refuses an Origin that is neither loopb
 nor listed. The Vite page has no pairing fragment to exchange, so paste the printed
 pair link into the prompt.
 
+## Remote access over Tailscale
+
+The Node only ever binds loopback. To reach it from another device on your tailnet,
+put `tailscale serve` in front of it: Tailscale terminates HTTPS on the machine's
+tailnet name and proxies to the loopback port.
+
+```sh
+tailscale serve 7878   # https://<machine>.<tailnet>.ts.net -> http://127.0.0.1:7878
+```
+
+In a second terminal, start the Node with that origin:
+
+```sh
+cd node
+TSUKURU_PUBLIC_URL=https://<machine>.<tailnet>.ts.net TSUKURU_WEB_DIR=../web/dist go run ./cmd/tsukuru
+```
+
+```
+tsukuru: web: serving C:\Users\you\tsukuru\web\dist
+tsukuru: open http://127.0.0.1:7878/
+tsukuru: open https://<machine>.<tailnet>.ts.net/
+tsukuru: pair https://<machine>.<tailnet>.ts.net/#code=K7M2Q9XW
+```
+
+Open the pair link on the other device. The same code rules apply: single-use,
+15 minutes, 10 attempts, and `pair` at the Node's terminal prints a fresh link.
+
+- `TSUKURU_PUBLIC_URL` must be exactly the `https://` origin `tailscale serve` prints:
+  lowercase, no path, no trailing slash, no `:443`. Anything else exits 2 before the
+  Node binds. Unset it to go back to loopback only.
+- Serve the port the Node listens on: 7878 unless `TSUKURU_ADDR` says otherwise.
+- The tailnet needs MagicDNS and HTTPS certificates; `tailscale serve` offers to turn
+  them on the first time.
+- Use `serve`, never `funnel`: `funnel` publishes the Node to the whole internet.
+- Tailscale proves which device is connecting, not who may use Tsukuru. Every device
+  still pairs with a code, and the API never reads Tailscale's identity headers.
+- `Ctrl+C` stops the foreground `serve`. If you started it with `--bg`, run
+  `tailscale serve reset`.
+
 ## TSUKURU_WEB_DIR
 
 The directory of the built client. Unset or empty serves no static files, so `/` is
