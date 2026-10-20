@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-20 against `origin/main` (`5a76283`).
+Last reviewed: 2026-10-20 against `origin/main` (`3d9efd5`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,7 +9,7 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `5a76283`, PRs #1–#30 merged |
+| `origin/main` | `3d9efd5`, PRs #1–#31 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
 | Web tests (Vitest, 243 tests) | pass |
@@ -229,8 +229,12 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   web change.
 - Deviations: the attempt counter saturates at the cap instead of a bare `attempts++`
   (observably identical); `pairLoop` gets the cancellable run context rather than `ctx`.
-- Open: no SDD verify or archive report yet. The live `tailscale serve` pass with the new code
-  ran in `p2-remote-docs-smoke` (slice 3).
+- Verified and archived on 2026-10-20: verify PASS (0 critical, 0 warning, 2 suggestions; R1–R7
+  traced to tests; TTL, attempt-cap and scrub mutations each killed), archive #1005. The live
+  `tailscale serve` pass with the new code ran in `p2-remote-docs-smoke` (slice 3).
+- Open, not defects: `bufio.Scanner`'s 64 KiB line cap can end the `pair` loop on an oversized
+  stdin line (the Node keeps serving; re-minting then needs a restart); the `Secrets` race proof
+  exists only in CI.
 
 ### Phase 2, slice 3 — `p2-remote-docs-smoke` (shipped, PR #31)
 
@@ -263,7 +267,8 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 2. ~~Sync local `main`~~ — done.
 3. ~~Phantom modified files~~ — resolved. The contents were byte-identical to `HEAD`;
    git only held stale index metadata, and `git add -u` cleared it.
-4. **Prune merged branches** (`feat/p0-*`, `feat/p1-*`, `fix/*`, `chore/*`).
+4. ~~Prune merged branches~~ — done 2026-10-20: every branch whose PR merged (or that `main`
+   already contains) was deleted, locally and on `origin`.
 5. **Live checks (user-owned):** the gated `TSUKURU_OPENCODE_LIVE=1` smoke test ran green
    on 2026-10-03 against OpenCode 1.18.34 (`opencode serve --port 4096`; the default port is
    random). A browser pass against a real OpenCode is still open; it settles the remaining
@@ -370,4 +375,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p1-resync-errors` | proposal #791, spec #792, design #793, tasks #794, verify #796 |
 | `p0-web-ui` | none yet (proposal #612, spec #613, design #614, tasks #615) |
 | `p2-public-origin` | #983 |
-| `p2-pairing-codes` | none yet (proposal #986, spec #987, design #988, tasks #989, apply #990) |
+| `p2-pairing-codes` | #1005 (verify #1004) |
