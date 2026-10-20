@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-20 against `origin/main` (`3d9efd5`).
+Last reviewed: 2026-10-20 against `origin/main` (`462a1fc`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +9,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `3d9efd5`, PRs #1–#31 merged |
+| `origin/main` | `462a1fc`, PRs #1–#33 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
-| Web tests (Vitest, 243 tests) | pass |
+| Web tests (Vitest, 257 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -253,6 +253,24 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   re-mint over the public origin (the smoke Node had no stdin; `TestPairRemintPublicOrigin`
   covers it).
 
+### Phase 2, slice 4 — `p2-reconnect-nudge` (shipped, PR #33)
+
+- Exploration of the rest of Phase 2 found remote command execution already works through
+  `tailscale serve` (relative `/api/v1`, Bearer, `Idempotency-Key`), and reconnect already had
+  jittered backoff, seq resume, dedupe and REST probing. The one gap: nothing reacted when a phone
+  came back from the background or the network returned, so it waited up to 30 s or sat on a
+  half-open socket.
+- `openStream` now listens for `visibilitychange` (to visible), `online` and `pageshow`
+  (persisted). A signal cancels the pending retry, detaches the old socket's handlers, closes it
+  with 1000, resets the failure streak and reconnects from the last seq — even when the socket
+  looks open, since a half-open socket cannot be told apart from a live one (user decision).
+- Ignored while a socket is connecting or a probe is in flight, and after `stop()`, 401 or 403
+  (now terminal for nudges). Signal sources are injectable. Web only: no Node, API or schema change.
+- Verified (SDD verify PASS, 0 critical); a surviving mutant found by verify (the probe's
+  `probing = false`) was closed with one more test before merge. Archive: see the records table.
+- Known ceiling: a socket already stuck connecting before the phone slept is not replaced by a
+  nudge. Open: a real phone pass.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -312,15 +330,15 @@ done — see slice 12; `session.error` remains open.
 | 1 | ~~`p2-public-origin`~~ | shipped (see Done, PR #27) | — |
 | 2 | ~~`p2-pairing-codes`~~ | shipped (see Done, PRs #28–#30) | — |
 | 3 | ~~`p2-remote-docs-smoke`~~ | shipped (see Done, PR #31) | — |
-| 4 | not named yet | the rest of the scope below: opt-in non-loopback bind, packaging (`go:embed` or a directory), remote command execution, reconnect and sync | next; needs a proposal |
+| 4 | ~~`p2-reconnect-nudge`~~ | shipped (see Done, PR #33) | — |
+| 5 | `p2-embed-web` (optional) | `go:embed` of the web build for a single binary, falling back to `TSUKURU_WEB_DIR` in dev; the build must fail hard when `dist/index.html` is missing | only if single-binary distribution is wanted |
 
-Tailscale connectivity, remote browser access, device identity and pairing, secure
-authentication, remote command execution, reconnect and sync. Tailscale gives network
-identity, not application authorisation, so pairing stays required. Depends on
-`p1-identity-auth`. Also owns the opt-in non-loopback bind (deferred from hardening: it
-touches the Host allowlist, CSP and printed URL, and would put a static token on plain
-HTTP). Includes the packaging question deferred from Phase 0 (`go:embed`
-of the web build, or keep serving from a directory).
+Decided on 2026-10-20 (user, from the `p2-remote-rest` exploration):
+- Remote command execution needs no change: it already works through `tailscale serve`.
+- The opt-in non-loopback bind is **dropped**: it would put credentials on plain HTTP and widen
+  the Host and CSP allowlists, and `tailscale serve` already covers remote access. Tailscale
+  gives network identity, not application authorisation, so pairing stays required.
+- Packaging (`go:embed` or a directory) is optional and last (row 5).
 
 ### Phase 3 — desktop
 
@@ -376,3 +394,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p0-web-ui` | none yet (proposal #612, spec #613, design #614, tasks #615) |
 | `p2-public-origin` | #983 |
 | `p2-pairing-codes` | #1005 (verify #1004) |
+| `p2-reconnect-nudge` | #1014 (explore #1007, verify #1013) |
