@@ -22,6 +22,8 @@ export interface StreamOptions {
   probe?(from: number): Promise<number>
   rnd?: () => number
   timer?: { set: (fn: () => void, ms: number) => number; clear: (id: number) => void }
+  // Where the resume signals come from; injectable so a test owns the listeners.
+  signals?: { doc: EventTarget & { visibilityState: DocumentVisibilityState }; win: EventTarget }
 }
 
 // Exponential backoff with full jitter: the bound doubles per consecutive failure and rnd() picks a
@@ -48,11 +50,13 @@ export function openStream(o: StreamOptions): { stop(): void } {
   const rnd = o.rnd ?? Math.random
   const timer = o.timer ?? { set: (fn, ms) => setTimeout(fn, ms), clear: (id) => clearTimeout(id) }
   const probe = o.probe ?? api.probe
+  const { doc, win } = o.signals ?? { doc: document, win: window }
 
   let last = o.from
   let fails = 0
   let opened = false
   let stopped = false
+  let probing = false
   let pending: number | undefined
   let socket: WebSocket | null = null
 
@@ -96,6 +100,7 @@ export function openStream(o: StreamOptions): { stop(): void } {
     if (stopped) return
     fails = opened ? 1 : fails + 1
     opened = false
+    socket = null // dead: nothing left to close or to wait on
     if (code === 1008 || fails % PROBE_AFTER === 0) void runProbe()
     else retry()
   }
@@ -114,6 +119,7 @@ export function openStream(o: StreamOptions): { stop(): void } {
   // re-read on arrival: a log that advanced while the request was in flight is not a reset.
   async function runProbe(): Promise<void> {
     const from = last
+    probing = true
     try {
       const asOf = await probe(from)
       if (stopped) return
@@ -129,19 +135,52 @@ export function openStream(o: StreamOptions): { stop(): void } {
       const code = (reason as ApiError).status
       if (code === 401) {
         // client.ts already cleared the stored token on this 401, so the stream only reports it.
+        stopped = true // terminal: a resume signal must not reopen the stream
         onStatus('unauthorized')
         o.onUnauthorized?.()
       } else if (code === 403) {
         // the token is valid, this origin is not: keep it, the UI shows access denied
+        stopped = true
         onStatus('denied')
       } else {
         retry()
       }
+    } finally {
+      probing = false
     }
+  }
+
+  // A resume signal (tab visible again, network back, page restored from the bfcache) means the
+  // socket may be dead without the browser knowing yet, so skip the wait and reconnect now.
+  // Ignored while a socket is still connecting or a probe is in flight, so a burst of signals builds
+  // one socket and a probe that resolves to "reset" cannot leave two live ones.
+  function nudge(): void {
+    if (stopped || probing || (socket && !opened)) return
+    if (pending !== undefined) {
+      timer.clear(pending)
+      pending = undefined
+    }
+    if (socket) {
+      // detached first: a late close from the old socket must never count as a failure
+      socket.onopen = socket.onmessage = socket.onclose = null
+      socket.close(1000)
+      socket = null
+    }
+    fails = 0
+    connect()
+  }
+
+  function onSignal(e: globalThis.Event): void {
+    if (e.type === 'visibilitychange' && doc.visibilityState !== 'visible') return
+    if (e.type === 'pageshow' && !(e as PageTransitionEvent).persisted) return
+    nudge()
   }
 
   function stop(): void {
     stopped = true
+    doc.removeEventListener('visibilitychange', onSignal)
+    win.removeEventListener('online', onSignal)
+    win.removeEventListener('pageshow', onSignal)
     if (pending !== undefined) {
       timer.clear(pending)
       pending = undefined
@@ -150,6 +189,9 @@ export function openStream(o: StreamOptions): { stop(): void } {
     socket = null
   }
 
+  doc.addEventListener('visibilitychange', onSignal)
+  win.addEventListener('online', onSignal)
+  win.addEventListener('pageshow', onSignal)
   connect()
   return { stop }
 }
