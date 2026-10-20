@@ -20,11 +20,15 @@ function harness(o: Partial<StreamOptions> = {}) {
   const events: Event[] = []
   const statuses: StreamStatus[] = []
   const calls = { onReset: 0, onUnauthorized: 0 }
+  // fake signal sources: the real document/window would leak listeners across tests
+  const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState })
+  const win = new EventTarget()
   const stream = openStream({
     token: T,
     from: 0,
     rnd: () => 1,
     timer,
+    signals: { doc, win },
     onEvent: (e) => events.push(e),
     onStatus: (s) => statuses.push(s),
     onReset: () => calls.onReset++,
@@ -38,6 +42,8 @@ function harness(o: Partial<StreamOptions> = {}) {
     statuses,
     calls,
     stream,
+    doc,
+    win,
     ws: () => lastSocket(sockets),
     url: (i: number) => sockets[i]?.url ?? '',
     seqs: () => events.map((e) => e.seq),
@@ -67,6 +73,19 @@ function deferredProbe() {
 
 // One turn of the macrotask queue drains the probe continuation.
 const settled = () => new Promise((r) => setTimeout(r, 0))
+
+// The file's `Event` is the API schema type, so the DOM one is reached through globalThis.
+const fire = {
+  visible: (h: H) => h.doc.dispatchEvent(new globalThis.Event('visibilitychange')),
+  online: (h: H) => h.win.dispatchEvent(new globalThis.Event('online')),
+  pageshow: (h: H, persisted = true) =>
+    h.win.dispatchEvent(Object.assign(new globalThis.Event('pageshow'), { persisted })),
+}
+const triggers = [
+  ['visibilitychange (visible)', fire.visible],
+  ['online', fire.online],
+  ['pageshow (persisted)', fire.pageshow],
+] as const
 
 beforeEach(() => sessionStorage.clear())
 afterEach(() => {
@@ -358,5 +377,36 @@ describe('the handshake probe', () => {
 
     expect(p.calls).toEqual([])
     expect(h.timer.delays).toEqual([1000, 1000, 1000, 1000])
+  })
+})
+
+describe('nudge', () => {
+  it.each(triggers)('%s cancels the backoff and reconnects at once from the last seq', (_n, trigger) => {
+    const h = harness()
+    h.ws().open()
+    for (const seq of [1, 2, 3]) h.ws().message(frame(seq))
+    h.ws().remoteClose(1006)
+    expect(h.statuses.at(-1)).toBe('reconnecting')
+    expect(h.timer.pending()).toBe(1)
+
+    trigger(h)
+
+    expect(h.sockets).toHaveLength(2)
+    expect(h.url(1)).toBe(`ws://${location.host}/api/v1/ws?from_seq=3`)
+    expect(h.timer.pending()).toBe(0)
+    expect(h.statuses.at(-1)).toBe('connecting')
+  })
+
+  it('ignores a hidden visibilitychange and a pageshow that was not restored from the cache', () => {
+    const h = harness()
+    h.ws().open()
+    h.ws().remoteClose(1006)
+
+    h.doc.visibilityState = 'hidden'
+    fire.visible(h)
+    fire.pageshow(h, false)
+
+    expect(h.sockets).toHaveLength(1)
+    expect(h.timer.pending()).toBe(1)
   })
 })
