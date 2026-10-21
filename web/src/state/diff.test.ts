@@ -243,6 +243,12 @@ it('gives `diff --cc` its own entry with other lines and leaves the previous fil
   ])
 })
 
+// git C-quotes the `diff --cc` path like any other header path
+it('unquotes a quoted `diff --cc` path', () => {
+  const [c] = parseDiff(d('diff --cc "caf\\303\\251.txt"', '@@@ -1 -1 +1 @@@', '++x'))
+  expect(c).toMatchObject({ oldPath: 'café.txt', newPath: 'café.txt', kind: 'modified' })
+})
+
 it('also starts an entry on `diff --combined` and returns to normal parsing after it', () => {
   const files = parseDiff(d('diff --combined k.ts', '@@@ -1 -1 +1 @@@', '++x') + TWO_FILES)
   expect(files.map((f) => f.newPath)).toEqual(['k.ts', 'a.ts', 'b.ts'])

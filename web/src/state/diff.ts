@@ -124,7 +124,7 @@ export function parseDiff(text: string, truncated = false): DiffFile[] {
     const combined = row.startsWith('diff --cc ') ? 'diff --cc ' : row.startsWith('diff --combined ') ? 'diff --combined ' : ''
     if (combined) {
       cur = newFile()
-      cur.oldPath = cur.newPath = row.slice(combined.length)
+      cur.oldPath = cur.newPath = unquotePath(row.slice(combined.length))
       files.push(cur)
       hunk = undefined
       last = undefined
