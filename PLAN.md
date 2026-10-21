@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-20 against `origin/main` (`cd8510c`).
+Last reviewed: 2026-10-21 against `origin/main` (`1f9f31c`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +9,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `cd8510c`, PRs #1–#36 merged |
+| `origin/main` | `1f9f31c`, PRs #1–#39 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
-| Web tests (Vitest, 293 tests) | pass |
+| Web tests (Vitest, 328 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -294,6 +294,26 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 - Open: the activity view renders the whole log (no cap yet); the collapse is checked on the CSS
   text and by hand, since jsdom does not evaluate media queries.
 
+### Phase 3, slice 2 — `p3-event-timeline` (shipped, PRs #38–#39)
+
+- A command trace, one compact row per command: start time, completion time once finished, the
+  reply as the button label ("Approve"/"Reject"), every state it passed through on one line, the
+  current state badge, the reason, and a failure's code and message as text.
+- Built only from the `command.transitioned` rows the client already streams (from seq 0); the
+  fold `commandTraces` in `web/src/state/trace.ts` mirrors `node/internal/commands/view.go`. No
+  REST call, no Node, API or schema change. Commands are permission replies only; prompts and
+  aborts are not traced yet.
+- Session screen (#38): a "Commands" section, closed by default, between the approvals and the
+  event feed. Project screen (#39): the commands of the project's held sessions, each linked to its
+  session (the event envelope's `project_id` is optional and often empty, so it is not used).
+- One terminal-state set (`TERMINAL`) now serves the result banner, the approval notes and the
+  trace. Fixed in passing: the work-tree section's border used an undefined `--line` variable and
+  never rendered.
+- User decisions (2026-10-20): stream only; replies only; closed section; project trace now; every
+  state on one line. Split into two stacked PRs by the review-budget guard; verify PASS (0 critical,
+  0 warnings) for each and for the whole change; checked live at 1280 px and 375 px.
+- Open: the trace renders the whole log (no cap); its layout has no automated test.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -372,8 +392,8 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 | # | Change (working name) | Scope | Why this position |
 |---|---|---|---|
 | 1 | ~~`p3-desktop-shell-layout`~~ | shipped (see Done, PRs #35–#36) | — |
-| 2 | `p3-event-timeline` | per-session and per-project timeline and command trace from the existing `/events` and commands endpoints | next; no Node change |
-| 3 | `p3-diff-view` | per-file unified diff rendered from the existing git payload, text only | no endpoint change |
+| 2 | ~~`p3-event-timeline`~~ | shipped (see Done, PRs #38–#39) | — |
+| 3 | `p3-diff-view` | per-file unified diff rendered from the existing git payload, text only | next; no endpoint change |
 | 4 | `p3-devices-settings` | devices list and revoke UI, plus a read-only, secret-free effective config endpoint | small API addition |
 | 5 | `p3-transcripts` | provider `Messages` contract, OpenCode adapter and fake, REST, web view | largest; needs a live OpenCode shape check first |
 | 6 | `p3-native-pwa` or `p3-native-shell` | only if a native shell is wanted | depends on the user's shell decision |
@@ -434,3 +454,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p2-pairing-codes` | #1005 (verify #1004) |
 | `p2-reconnect-nudge` | #1014 (explore #1007, verify #1013) |
 | `p3-desktop-shell-layout` | #1023 (explore #1016, verify #1022) |
+| `p3-event-timeline` | #1031 (proposal #1024, verify #1029) |
