@@ -1006,6 +1006,19 @@ it('a route change to a screen with a heading focuses that h2', async () => {
   expect(screen.getByRole('heading', { level: 2, name: 'Approvals' })).toHaveFocus()
 })
 
+it('a route change to a session keeps focus on its h2, not on the Commands h3', async () => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  render(<App />)
+  await loaded()
+
+  await goto('#/sessions/s1')
+
+  const h3 = screen.getByRole('heading', { level: 3, name: 'Commands', hidden: true })
+  expect(h3.tagName).toBe('H3')
+  expect(document.activeElement?.tagName).toBe('H2')
+  expect(h3).not.toHaveFocus()
+})
+
 it('a route change to a screen without a heading focuses main', async () => {
   boot(snap(0, [one()]), approvalsRes(0))
   render(<App />)
