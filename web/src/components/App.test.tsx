@@ -1056,6 +1056,18 @@ it('the approvals route renders the inbox and marks only Approvals current', asy
   expect(within(nav).getByRole('link', { name: 'Projects' })).not.toHaveAttribute('aria-current')
 })
 
+it('a route change to #/activity renders the log and focuses its h2', async () => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  render(<App />)
+  await loaded()
+
+  await goto('#/activity')
+
+  const main = screen.getByRole('main')
+  expect(within(main).getByRole('heading', { level: 2, name: 'Activity' })).toHaveFocus()
+  expect(within(main).queryByText('That address holds nothing.')).toBeNull()
+})
+
 it('#/activity marks only the Activity item current', async () => {
   boot(snap(0, [one()]), approvalsRes(0))
   history.replaceState(null, '', '/#/activity')

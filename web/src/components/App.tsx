@@ -7,6 +7,7 @@ import { useRoute, type Route } from '../route'
 import { useEventStream } from '../stream/useEventStream'
 import { getToken, isSessionOnly, subscribe } from '../token/token'
 import { groupProjects, ProjectScreen, ProjectsScreen } from './ProjectScreens'
+import { ActivityScreen } from './ActivityScreen'
 import { ApprovalsScreen } from './ApprovalsScreen'
 import { Nav } from './Nav'
 import { SessionScreen } from './SessionScreen'
@@ -263,8 +264,9 @@ function Screens({
 
   switch (route.name) {
     case 'notfound':
-    case 'activity':
       return <NotFound />
+    case 'activity':
+      return <ActivityScreen sessions={state.sessions} events={state.events} />
     case 'approvals':
       return (
         <ApprovalsScreen

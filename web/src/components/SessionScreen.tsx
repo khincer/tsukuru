@@ -58,11 +58,11 @@ const clock = (ts: string): string => {
   return Number.isNaN(at.getTime()) ? ts : at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
 }
 
-// The session's own slice of the log: envelope session_id (which commands/service.go stamps on every
+// The session's own slice of the log (or all of it when no id is given): envelope session_id (which commands/service.go stamps on every
 // append), ascending, and one row per seq. The dedupe is the component's own contract rather than the
 // reducer's, so the feed cannot double a line whatever hands it the list.
-function chronicle(events: Event[], sessionId: string): Event[] {
-  const mine = events.filter((e) => e.session_id === sessionId)
+export function chronicle(events: Event[], sessionId?: string): Event[] {
+  const mine = sessionId === undefined ? events : events.filter((e) => e.session_id === sessionId)
   return Array.from(new Map(mine.map((e) => [e.seq, e])).values()).sort((a, b) => a.seq - b.seq)
 }
 
@@ -445,7 +445,7 @@ export function ResultBanner({
   )
 }
 
-function Feed({ rows }: { rows: Event[] }) {
+export function Feed({ rows, source }: { rows: Event[]; source?: (e: Event) => ReactNode }) {
   if (rows.length === 0) return <p className="meta">Nothing has happened yet.</p>
   return (
     <ul className="feed">
@@ -457,6 +457,7 @@ function Feed({ rows }: { rows: Event[] }) {
               {clock(e.ts)}
             </time>
             <span className="entry-label">{LABEL[e.type] ?? e.type}</span>
+            {source ? <span className="entry-source">{source(e)}</span> : null}
             {/* Text, always: the payload is whatever the provider put in it. */}
             {raw ? <pre className="entry-raw">{JSON.stringify(raw, null, 2)}</pre> : null}
           </li>
