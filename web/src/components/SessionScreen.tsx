@@ -58,9 +58,10 @@ const clock = (ts: string): string => {
   return Number.isNaN(at.getTime()) ? ts : at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
 }
 
-// The session's own slice of the log (or all of it when no id is given): envelope session_id (which commands/service.go stamps on every
-// append), ascending, and one row per seq. The dedupe is the component's own contract rather than the
-// reducer's, so the feed cannot double a line whatever hands it the list.
+// The session's own slice of the log, or all of it when no id is given: envelope session_id (which
+// commands/service.go stamps on every append), ascending, and one row per seq. The dedupe is the
+// component's own contract rather than the reducer's, so the feed cannot double a line whatever hands it
+// the list.
 export function chronicle(events: Event[], sessionId?: string): Event[] {
   const mine = sessionId === undefined ? events : events.filter((e) => e.session_id === sessionId)
   return Array.from(new Map(mine.map((e) => [e.seq, e])).values()).sort((a, b) => a.seq - b.seq)
