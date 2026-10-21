@@ -544,9 +544,16 @@ function DiffFileView({ file, code }: { file: DiffFile; code: string }) {
       ))}
     </pre>
   )
+  const cut = file.partial ? <p className="notice">The diff was cut here.</p> : null
   // text before the first diff header has no path to head a section: plain lines, nothing else
-  if (file.kind === 'other') return lines
+  if (file.kind === 'other') return <>{lines}{cut}</>
   const renamed = file.kind === 'renamed' || (file.oldPath !== '' && file.newPath !== '' && file.oldPath !== file.newPath)
+  // a binary, mode-only or pure-rename entry has nothing to list: say what happened instead
+  const message =
+    file.kind === 'binary' ? 'Binary file, no text diff'
+    : file.kind === 'mode' ? `Mode change ${file.oldMode} -> ${file.newMode}`
+    : renamed && file.hunks.length === 0 ? 'Renamed, no content change'
+    : null
   return (
     <details className="changes-file" open>
       <summary>
@@ -554,7 +561,8 @@ function DiffFileView({ file, code }: { file: DiffFile; code: string }) {
         <span className="changes-path">{renamed ? `${file.oldPath} -> ${file.newPath}` : file.newPath || file.oldPath}</span>
         <span className="changes-count">{`+${file.added} -${file.removed}`}</span>
       </summary>
-      {lines}
+      {message === null ? lines : <p className="meta">{message}</p>}
+      {cut}
     </details>
   )
 }
@@ -628,7 +636,9 @@ export function ChangesTab({ session }: { session: Session }) {
                   <span className="changes-code">{f.status}</span>
                   <span className="changes-path">{f.path}</span>
                   {sectioned.has(unquotePath(f.path)) ? null : (
-                    <span className="changes-note">no unstaged diff (staged or untracked)</span>
+                    <span className="changes-note">
+                      {tree.truncated ? 'not in the shown diff' : 'no unstaged diff (staged or untracked)'}
+                    </span>
                   )}
                 </li>
               ))}

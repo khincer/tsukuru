@@ -835,9 +835,68 @@ it('changes: a truncated diff says it is not the whole diff', async () => {
   boot(json(200, tree({ files: [{ path: 'big.txt', status: ' M' }], diff: 'a', truncated: true })))
   render(<ChangesTab session={S1} />)
   await openChanges()
-  await waitFor(() => expect(screen.getByText(/cut|truncated/i)).toBeTruthy())
-  // the file list is complete even when the diff is not
+  // the notice and the "cut here" mark are two different sentences, so each is asserted by its own text
+  await waitFor(() => expect(screen.getByText('The diff was cut — this is not the whole change.')).toBeTruthy())
+  expect(screen.getByText('The diff was cut here.')).toBeTruthy()
+  // the file list is complete even when the diff is not, and a cut diff may have lost this file's section
   expect(screen.getByText('big.txt')).toBeTruthy()
+  expect(screen.getByText('not in the shown diff')).toBeTruthy()
+  expect(screen.queryByText('no unstaged diff (staged or untracked)')).toBeNull()
+})
+
+it('changes: a cut diff marks only its last file, and a listed file with no section is "not in the shown diff"', async () => {
+  boot(
+    json(200, tree({
+      files: [{ path: 'a.ts', status: 'M' }, { path: 'big.txt', status: 'M' }, { path: 'gone.txt', status: 'M' }],
+      diff:
+        'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-x\n+y\n' +
+        'diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -1,9 +1,9 @@\n-a\n',
+      truncated: true,
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  const panel = screen.getByText('Changes').closest('details') as HTMLElement
+  await waitFor(() => expect(panel.querySelectorAll('details details')).toHaveLength(2))
+
+  expect(within(panel).getAllByText('The diff was cut here.')).toHaveLength(1)
+  expect(within(section(panel, 1)).getByText('The diff was cut here.')).toBeTruthy()
+  expect(within(section(panel, 0)).queryByText('The diff was cut here.')).toBeNull()
+  // gone.txt is the only listed file without a section; a.ts and big.txt have theirs
+  expect(within(panel).getAllByText('not in the shown diff')).toHaveLength(1)
+  expect(within(panel).queryByText('no unstaged diff (staged or untracked)')).toBeNull()
+})
+
+it('changes: staged and untracked files with an empty diff are listed as having no unstaged diff', async () => {
+  boot(json(200, tree({ files: [{ path: 'x.ts', status: 'M' }, { path: 'n.ts', status: '??' }], diff: '' })))
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getAllByText('no unstaged diff (staged or untracked)')).toHaveLength(2))
+  expect(screen.queryByText('not in the shown diff')).toBeNull()
+  expect(document.querySelector('details details')).toBeNull()
+})
+
+it('changes: binary, mode-only and pure-rename entries say what happened instead of showing lines', async () => {
+  boot(
+    json(200, tree({
+      files: [{ path: 'i.png', status: 'M' }, { path: 's.sh', status: 'M' }, { path: 'n.ts', status: 'R' }],
+      diff:
+        'diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n' +
+        'diff --git a/s.sh b/s.sh\nold mode 100644\nnew mode 100755\n' +
+        'diff --git a/o.ts b/n.ts\nsimilarity index 100%\nrename from o.ts\nrename to n.ts\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  const panel = screen.getByText('Changes').closest('details') as HTMLElement
+  await waitFor(() => expect(panel.querySelectorAll('details details')).toHaveLength(3))
+
+  const [bin, mode, ren] = [section(panel, 0), section(panel, 1), section(panel, 2)]
+  expect(within(bin).getByText('Binary file, no text diff')).toBeTruthy()
+  expect(within(mode).getByText('Mode change 100644 -> 100755')).toBeTruthy()
+  expect(within(ren).getByText('Renamed, no content change')).toBeTruthy()
+  expect(ren.querySelector('summary')?.textContent).toBe('Ro.ts -> n.ts+0 -0')
+  for (const s of [bin, mode, ren]) expect(s.querySelector('pre, ins, del')).toBeNull()
 })
 
 it('changes: Refresh re-reads the tree for the same session', async () => {
