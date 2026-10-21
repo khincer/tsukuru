@@ -91,6 +91,10 @@ const view = ({
 
 const show = (over: Parameters<typeof view>[0] = {}) => render(<SessionScreen {...view(over)} />)
 
+// The Commands disclosure repeats the badge word of every command, so the outcome banner is read
+// through its own container rather than by a bare word.
+const inBanner = () => within(document.querySelector('.result') as HTMLElement)
+
 const seqs = () => [...document.querySelectorAll('[data-seq]')].map((el) => el.getAttribute('data-seq'))
 
 // The helpers above build an Event to RENDER, and the socket only ever receives the bytes the Node
@@ -250,7 +254,7 @@ it('Approve posts once, waits for the result, and the stream lands it with no re
   // the rule is gone and the note with it: the banner is the outcome now
   await waitFor(() => expect(document.querySelectorAll('.approval')).toHaveLength(0))
   expect(screen.queryByText(/sent, awaiting/i)).toBeNull()
-  expect(screen.getByText('SUCCEEDED')).toBeInTheDocument()
+  expect(inBanner().getByText('SUCCEEDED')).toBeInTheDocument()
   expect(screen.getByText('idle')).toBeInTheDocument()
 })
 
@@ -553,11 +557,11 @@ it('SUCCEEDED reads as the outcome beside the session status', () => {
     commands: { cmd_1: { state: 'SUCCEEDED', seq: 2 } },
   })
 
-  expect(screen.getByText('SUCCEEDED')).toBeInTheDocument()
+  expect(inBanner().getByText('SUCCEEDED')).toBeInTheDocument()
   expect(screen.getByText('idle')).toBeInTheDocument()
-  expect(screen.getByText('✓')).toBeInTheDocument()
+  expect(inBanner().getByText('✓')).toBeInTheDocument()
   expect(screen.queryByText('Running')).toBeNull()
-  expect(screen.queryByText('◐')).toBeNull()
+  expect(inBanner().queryByText('◐')).toBeNull()
 })
 
 it('an abort that lands CANCELLED reads as cancelled, never as succeeded', () => {
@@ -567,9 +571,9 @@ it('an abort that lands CANCELLED reads as cancelled, never as succeeded', () =>
     commands: { cmd_1: { state: 'CANCELLED', seq: 2 } },
   })
 
-  expect(screen.getByText('CANCELLED')).toBeInTheDocument()
-  expect(screen.queryByText('SUCCEEDED')).toBeNull()
-  expect(screen.getByText('◐')).toBeInTheDocument()
+  expect(inBanner().getByText('CANCELLED')).toBeInTheDocument()
+  expect(inBanner().queryByText('SUCCEEDED')).toBeNull()
+  expect(inBanner().getByText('◐')).toBeInTheDocument()
 })
 
 it('a command still running says so in a word instead of echoing the protocol state', () => {
@@ -580,8 +584,8 @@ it('a command still running says so in a word instead of echoing the protocol st
   })
 
   expect(screen.getByText('Running')).toBeInTheDocument()
-  expect(screen.queryByText('EXECUTING')).toBeNull()
-  expect(screen.getByText('◐')).toBeInTheDocument()
+  expect(inBanner().queryByText('EXECUTING')).toBeNull()
+  expect(inBanner().getByText('◐')).toBeInTheDocument()
 })
 
 it('REJECTED already_resolved is information, not an error', () => {
@@ -591,7 +595,7 @@ it('REJECTED already_resolved is information, not an error', () => {
     commands: { cmd_1: { state: 'REJECTED', reason: 'already_resolved', seq: 2 } },
   })
 
-  expect(screen.getByText('REJECTED')).toBeInTheDocument()
+  expect(inBanner().getByText('REJECTED')).toBeInTheDocument()
   expect(screen.getByText(/already resolved/i)).toBeInTheDocument()
   expect(screen.queryByText('already_resolved')).toBeNull()
   expect(screen.queryByRole('alert')).toBeNull()
@@ -605,8 +609,8 @@ it('a FAILED outcome is the one that announces itself, with the reason verbatim'
   })
 
   expect(screen.getByRole('alert')).toBeInTheDocument()
-  expect(screen.getByText('FAILED')).toBeInTheDocument()
-  expect(screen.getByText('×')).toBeInTheDocument()
+  expect(inBanner().getByText('FAILED')).toBeInTheDocument()
+  expect(inBanner().getByText('×')).toBeInTheDocument()
   expect(screen.getByText('provider_failed')).toBeInTheDocument()
 })
 
@@ -623,8 +627,8 @@ it('reports this session\'s command and never another session\'s', () => {
     },
   })
 
-  expect(screen.getByText('SUCCEEDED')).toBeInTheDocument()
-  expect(screen.queryByText('FAILED')).toBeNull()
+  expect(inBanner().getByText('SUCCEEDED')).toBeInTheDocument()
+  expect(inBanner().queryByText('FAILED')).toBeNull()
 })
 
 it('a session with no status seen shows unknown, with no glyph', () => {
@@ -678,7 +682,7 @@ it('the history lands from seq 0 and the banner and the feed follow it live', as
     statusEvent(3, 'idle'),
   )
 
-  expect(await screen.findByText('SUCCEEDED')).toBeInTheDocument()
+  await waitFor(() => expect(inBanner().getByText('SUCCEEDED')).toBeInTheDocument())
   expect(screen.getByText('idle')).toBeInTheDocument()
   expect(document.querySelector('pre')?.textContent).toContain('bash')
   // the approvals snapshot is still the Node's to refresh, so nothing was re-derived here
@@ -941,4 +945,54 @@ it('trace: payload strings are text, never markup', () => {
   expect(screen.getByText(`e: ${hostile}`)).toBeTruthy()
   expect(document.querySelector('img')).toBeNull()
   expect(document.querySelector('script')).toBeNull()
+})
+
+// --- the Commands disclosure on the session screen --------------------------------------------
+
+const twoCommands = [
+  transition(1, 'cmd-a', 's1', 'REQUESTED', { reply: 'once' }),
+  transition(2, 'cmd-a', 's1', 'SUCCEEDED', { reply: 'once' }),
+  transition(3, 'cmd-b', 's1', 'REQUESTED', { reply: 'reject' }),
+  transition(4, 'cmd-c', 's2', 'REQUESTED', { reply: 'once' }),
+]
+const commandsPanel = () => screen.getByText('Commands', { selector: 'summary' }).closest('details') as HTMLDetailsElement
+
+it('disclosure: Commands is closed by default and a pending approval stays visible', () => {
+  show({ events: twoCommands, approvals: [approval()] })
+  expect(commandsPanel().open).toBe(false)
+  expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Reject' })).toBeTruthy()
+})
+
+it('disclosure: the focusable summary opens it, with an h3 Commands above a list of two', async () => {
+  const user = userEvent.setup()
+  show({ events: twoCommands.slice(0, 3) })
+  const summary = screen.getByText('Commands', { selector: 'summary' })
+  // A native <summary> is focusable and a browser activates it on Enter or Space; user-event does not
+  // synthesize that default action, so the activation itself is the click it would produce.
+  summary.focus()
+  expect(document.activeElement).toBe(summary)
+  await user.click(summary)
+  expect(commandsPanel().open).toBe(true)
+  const head = within(commandsPanel()).getByRole('heading', { level: 3, name: 'Commands' })
+  const list = within(commandsPanel()).getByRole('list')
+  expect(within(list).getAllByRole('listitem')).toHaveLength(2)
+  expect(head.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+})
+
+it('disclosure: sits after the approvals and before the feed; other sessions are excluded', () => {
+  show({ events: twoCommands, approvals: [approval()] })
+  const panel = commandsPanel()
+  expect(panel.querySelectorAll('li')).toHaveLength(2)
+  expect(panel.textContent).not.toContain('cmd-c')
+  const follows = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+  expect(follows(document.querySelector('.approvals') as Element, panel)).toBe(true)
+  const feedRow = [...document.querySelectorAll('[data-seq]')].find((el) => !panel.contains(el)) as Element
+  expect(follows(panel, feedRow)).toBe(true)
+})
+
+it('disclosure: the screen keeps exactly one h2, so the route focus rule cannot land on the Commands h3', () => {
+  show({ events: twoCommands })
+  expect(document.querySelectorAll('h2')).toHaveLength(1)
+  expect(screen.getByRole('heading', { level: 3, name: 'Commands', hidden: true }).tagName).toBe('H3')
 })
