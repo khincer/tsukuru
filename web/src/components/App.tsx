@@ -3,14 +3,15 @@ import { api, ApiError } from '../api/client'
 import type { components } from '../api/schema'
 import { coalesce } from '../state/coalesce'
 import { initialState, isReset, needsApprovals, reducer, type State } from '../state/reducer'
-import { useRoute, type Route } from '../route'
+import { useRoute, sessionHref, type Route } from '../route'
+import { commandTraces } from '../state/trace'
 import { useEventStream } from '../stream/useEventStream'
 import { getToken, isSessionOnly, subscribe } from '../token/token'
-import { groupProjects, ProjectScreen, ProjectsScreen } from './ProjectScreens'
+import { groupProjects, ProjectScreen, ProjectsScreen, type Project } from './ProjectScreens'
 import { ActivityScreen } from './ActivityScreen'
 import { ApprovalsScreen } from './ApprovalsScreen'
 import { Nav } from './Nav'
-import { SessionScreen } from './SessionScreen'
+import { CommandTrace, SessionScreen } from './SessionScreen'
 import { connect, RESTARTED, SESSION_ONLY, signOut } from './session'
 import { TokenPrompt } from './TokenPrompt'
 import { errorText, NotFound, pillText } from './ui'
@@ -261,6 +262,17 @@ function Screens({
 
   const projects = groupProjects(state.sessions)
   const only = projects.at(0)
+  // A project is its held sessions, so its commands are the ones of those sessions: the envelope
+  // project_id is optional and often empty.
+  const commands = (p: Project) => (
+    <>
+      <h3 className="trace-head">Commands</h3>
+      <CommandTrace
+        rows={commandTraces(state.events, new Set(p.sessions.map((s) => s.id)))}
+        source={(t) => <a href={sessionHref(t.sessionId)}>{p.sessions.find((s) => s.id === t.sessionId)?.title || t.sessionId}</a>}
+      />
+    </>
+  )
 
   switch (route.name) {
     case 'notfound':
@@ -280,14 +292,20 @@ function Screens({
       // One project is the whole world. An operator with a single checkout should not click through
       // an index of one, so the skip is the point of the route, not a shortcut in it.
       if (only && projects.length === 1) {
-        return <ProjectScreen project={only} status={state.status} approvals={state.approvals} />
+        return (
+          <ProjectScreen project={only} status={state.status} approvals={state.approvals}>
+            {commands(only)}
+          </ProjectScreen>
+        )
       }
       if (only) return <ProjectsScreen projects={projects} />
       return <p className="meta">No sessions yet</p>
     case 'project': {
       const project = projects.find((p) => p.id === route.id)
       return project ? (
-        <ProjectScreen project={project} status={state.status} approvals={state.approvals} showRoot />
+        <ProjectScreen project={project} status={state.status} approvals={state.approvals} showRoot>
+          {commands(project)}
+        </ProjectScreen>
       ) : (
         <NotFound />
       )
