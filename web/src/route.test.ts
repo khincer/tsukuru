@@ -43,8 +43,13 @@ describe('approvals route', () => {
     expect(parseRoute('#/approvals/')).toEqual({ name: 'notfound' })
   })
 
-  it('leaves #/activity unrouted until the activity screen exists', () => {
-    expect(parseRoute('#/activity')).toEqual({ name: 'notfound' })
+})
+
+describe('activity route', () => {
+  it('reads #/activity and nothing longer', () => {
+    expect(parseRoute('#/activity')).toEqual({ name: 'activity' })
+    expect(parseRoute('#/activity/x')).toEqual({ name: 'notfound' })
+    expect(parseRoute('#/activity/')).toEqual({ name: 'notfound' })
   })
 })
 

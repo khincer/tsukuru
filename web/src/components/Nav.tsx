@@ -19,6 +19,11 @@ export function Nav({ route, pending }: { route: Route; pending: number }) {
             {pending > 0 ? `Approvals (${pending})` : 'Approvals'}
           </a>
         </li>
+        <li>
+          <a className="nav-link" href="#/activity" aria-current={here(route.name === 'activity')}>
+            Activity
+          </a>
+        </li>
       </ul>
     </nav>
   )

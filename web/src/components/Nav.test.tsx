@@ -13,14 +13,15 @@ const current = (route: Route) => {
     .map((a) => [a.textContent, a.getAttribute('aria-current')])
 }
 
-it('lists Projects then Approvals as anchors and no placeholder or Activity item', () => {
+it('lists Projects, Approvals then Activity as anchors and no placeholder item', () => {
   render(<Nav route={{ name: 'projects' }} pending={0} />)
   const all = links()
   expect(all.map((a) => [a.tagName, a.textContent, a.getAttribute('href')])).toEqual([
     ['A', 'Projects', '#/'],
     ['A', 'Approvals', '#/approvals'],
+    ['A', 'Activity', '#/activity'],
   ])
-  for (const absent of ['Activity', 'Agents', 'Usage', 'Settings']) {
+  for (const absent of ['Agents', 'Usage', 'Settings']) {
     expect(screen.queryByText(absent)).toBeNull()
   }
 })
@@ -32,10 +33,14 @@ it('receives focus in DOM order with Tab', async () => {
   expect(screen.getByRole('link', { name: 'Projects' })).toHaveFocus()
   await u.tab()
   expect(screen.getByRole('link', { name: 'Approvals' })).toHaveFocus()
+  await u.tab()
+  expect(screen.getByRole('link', { name: 'Activity' })).toHaveFocus()
 })
 
 it('marks only the current item with aria-current=page', () => {
   expect(current({ name: 'approvals' })).toEqual([['Approvals', 'page']])
+  cleanup()
+  expect(current({ name: 'activity' })).toEqual([['Activity', 'page']])
 })
 
 it('marks Projects for the projects, project and session routes', () => {

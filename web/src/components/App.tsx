@@ -263,6 +263,7 @@ function Screens({
 
   switch (route.name) {
     case 'notfound':
+    case 'activity':
       return <NotFound />
     case 'approvals':
       return (

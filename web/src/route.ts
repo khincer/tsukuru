@@ -5,6 +5,7 @@ export type Route =
   | { name: 'project'; id: string }
   | { name: 'session'; id: string }
   | { name: 'approvals' }
+  | { name: 'activity' }
   | { name: 'notfound' }
 
 // Hash routing, no router: the fragment is the whole route. An id is one decoded segment, so a
@@ -19,6 +20,7 @@ export function parseRoute(hash: string): Route {
   if (extra !== undefined) return { name: 'notfound' }
   if (kind === 'projects' && id === undefined) return { name: 'projects' }
   if (kind === 'approvals' && id === undefined) return { name: 'approvals' }
+  if (kind === 'activity' && id === undefined) return { name: 'activity' }
   if (!id) return { name: 'notfound' }
 
   const decoded = decodeSegment(id)

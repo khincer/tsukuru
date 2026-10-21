@@ -1056,13 +1056,12 @@ it('the approvals route renders the inbox and marks only Approvals current', asy
   expect(within(nav).getByRole('link', { name: 'Projects' })).not.toHaveAttribute('aria-current')
 })
 
-it('#/activity is not routed yet: not found, a way back, and no Activity item', async () => {
+it('#/activity marks only the Activity item current', async () => {
   boot(snap(0, [one()]), approvalsRes(0))
   history.replaceState(null, '', '/#/activity')
   render(<App />)
 
-  const main = screen.getByRole('main')
-  expect(await within(main).findByText('That address holds nothing.')).toBeInTheDocument()
-  expect(within(main).getByRole('link', { name: /projects/i })).toHaveAttribute('href', '#/')
-  expect(screen.queryByRole('link', { name: 'Activity' })).toBeNull()
+  const nav = screen.getByRole('navigation', { name: 'Primary' })
+  await waitFor(() => expect(within(nav).getByRole('link', { name: 'Activity' })).toHaveAttribute('aria-current', 'page'))
+  expect(within(nav).getAllByRole('link').filter((a) => a.hasAttribute('aria-current'))).toHaveLength(1)
 })
