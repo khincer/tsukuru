@@ -3,7 +3,7 @@ import { api, type GitStatus, type Reply, type ReplyResponse } from '../api/clie
 import type { components } from '../api/schema'
 import { projectHref } from '../route'
 import type { State } from '../state/reducer'
-import { commandTraces, type Trace } from '../state/trace'
+import { commandTraces, TERMINAL, type Trace } from '../state/trace'
 import { GLYPH, StatusBadge } from './ProjectScreens'
 import { errorText } from './ui'
 
@@ -39,12 +39,7 @@ const LABEL: Record<string, string> = {
 
 // The four states the operator is waiting for. Everything else is the command still running, and
 // says so in one word rather than echoing an enum that will change in seconds.
-const DONE: ReadonlySet<CommandState> = new Set<CommandState>([
-  'SUCCEEDED',
-  'FAILED',
-  'CANCELLED',
-  'REJECTED',
-])
+const DONE = TERMINAL
 
 // `already_resolved` is the one reason the operator must NOT read as a fault: the answer was already
 // in, so their reply was a no-op. Anything unmapped is shown exactly as the Node wrote it.

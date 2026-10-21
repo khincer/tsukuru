@@ -22,9 +22,9 @@ export interface Trace {
   error?: { code: string; message: string }
 }
 
-// Mirrors node/internal/commands/view.go: the states with no outgoing edge. The same four words are
-// DONE in components/SessionScreen; state/ does not import components/, so the set is repeated here.
-const TERMINAL: ReadonlySet<CommandState> = new Set<CommandState>(['SUCCEEDED', 'FAILED', 'CANCELLED', 'REJECTED'])
+// Mirrors node/internal/commands/view.go: the states with no outgoing edge, the four the operator is
+// waiting for. The session screen reads its result banner from the same set.
+export const TERMINAL: ReadonlySet<CommandState> = new Set<CommandState>(['SUCCEEDED', 'FAILED', 'CANCELLED', 'REJECTED'])
 
 // One trace per command_id from the held `command.transitioned` rows, mirroring commands.ViewOf: rows
 // are read in ascending seq (each seq once) and the LAST one carries state, reply, reason and
