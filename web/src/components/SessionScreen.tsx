@@ -224,7 +224,10 @@ export function Approvals({
       .map((e) => e.payload.permission_id),
   )
 
-  if (rows.length === 0 && Object.keys(notes).length === 0) return null
+  // Only the notes still worth saying decide whether the group renders: a settled one is hidden, and an
+  // empty group would leave its title standing alone.
+  const shown = Object.entries(notes).filter(([permissionId]) => !settled.has(permissionId))
+  if (rows.length === 0 && shown.length === 0) return null
 
   async function answer(permissionId: string, reply: Reply): Promise<void> {
     if (busy !== null) return
@@ -259,20 +262,18 @@ export function Approvals({
           onReply={(reply) => void answer(approval.permission_id, reply)}
         />
       ))}
-      {Object.entries(notes)
-        .filter(([permissionId]) => !settled.has(permissionId))
-        .map(([permissionId, note]) => (
-          <p
-            key={permissionId}
-            className="approval-note"
-            data-tone={note.tone}
-            role={note.tone === 'error' ? 'alert' : undefined}
-          >
-            {/* The rule may be gone by now, so the note says which answer it is about. */}
-            <span className="approval-note-id">{permissionId}</span>
-            {note.text}
-          </p>
-        ))}
+      {shown.map(([permissionId, note]) => (
+        <p
+          key={permissionId}
+          className="approval-note"
+          data-tone={note.tone}
+          role={note.tone === 'error' ? 'alert' : undefined}
+        >
+          {/* The rule may be gone by now, so the note says which answer it is about. */}
+          <span className="approval-note-id">{permissionId}</span>
+          {note.text}
+        </p>
+      ))}
     </div>
   )
 }

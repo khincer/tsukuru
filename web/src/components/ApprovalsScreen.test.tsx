@@ -6,6 +6,7 @@ import { boot, gate, one, openGate } from '../test/harness'
 import { ApprovalsScreen } from './ApprovalsScreen'
 
 type Approval = components['schemas']['Approval']
+type Event = components['schemas']['Event']
 
 const S1 = one()
 const S2 = one({ id: 's2', title: 'billing work' })
@@ -51,6 +52,26 @@ it('Approve posts one reply, disables while in flight, ignores a second click an
   await openGate(() => held.open({ command_id: 'cmd_1', state: 'ACKNOWLEDGED' }))
   expect(screen.getByText(/sent, awaiting/i)).toBeInTheDocument()
   expect(refetch).toHaveBeenCalledTimes(1)
+})
+
+it('drops the whole group, title included, once the answered command has ended', async () => {
+  const held = gate()
+  boot(held)
+  const { rerender } = show([approval('per_1', 's1')], () => {}, [S1])
+  fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+  await openGate(() => held.open({ command_id: 'cmd_1', state: 'ACKNOWLEDGED' }))
+
+  // the refetch removed the approval and the log shows the command it started has ended
+  const ended = {
+    seq: 2,
+    type: 'command.transitioned',
+    payload: { permission_id: 'per_1', state: 'SUCCEEDED' },
+  } as unknown as Event
+  rerender(<ApprovalsScreen sessions={[S1]} approvals={[]} events={[ended]} refetch={() => {}} />)
+
+  expect(screen.queryByRole('link', { name: 'i18n work' })).toBeNull()
+  expect(document.querySelectorAll('.approvals')).toHaveLength(0)
+  expect(screen.getByText(/no pending approvals/i)).toBeInTheDocument()
 })
 
 it('the lock is per session group: each of two groups can send its own reply', async () => {
