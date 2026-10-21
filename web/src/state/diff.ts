@@ -73,6 +73,12 @@ function sidePath(value: string, prefix: 'a/' | 'b/'): string {
   return p === '/dev/null' ? '' : p.startsWith(prefix) ? p.slice(2) : p
 }
 
+// Precedence of the kind a header line can set: binary > renamed > added > deleted > mode > modified.
+const RANK: Record<DiffFile['kind'], number> = { other: 0, modified: 0, mode: 1, deleted: 2, added: 3, renamed: 4, binary: 5 }
+const upgrade = (f: DiffFile, kind: DiffFile['kind']) => {
+  if (RANK[kind] > RANK[f.kind]) f.kind = kind
+}
+
 const newFile = (): DiffFile => ({
   oldPath: '',
   newPath: '',
@@ -157,19 +163,34 @@ export function parseDiff(text: string, truncated = false): DiffFile[] {
       if (last) last.noEol = true
     } else if (row.startsWith('--- ')) {
       cur.oldPath = sidePath(row.slice(4), 'a/')
-      if (cur.oldPath === '') cur.kind = 'added'
+      if (cur.oldPath === '') upgrade(cur, 'added')
     } else if (row.startsWith('+++ ')) {
       cur.newPath = sidePath(row.slice(4), 'b/')
-      if (cur.newPath === '') cur.kind = 'deleted'
+      if (cur.newPath === '') upgrade(cur, 'deleted')
     } else if (row.startsWith('new file mode ')) {
-      cur.kind = 'added'
+      upgrade(cur, 'added')
       cur.oldPath = ''
     } else if (row.startsWith('deleted file mode ')) {
-      cur.kind = 'deleted'
+      upgrade(cur, 'deleted')
       cur.newPath = ''
-    } else {
+    } else if (row.startsWith('old mode ')) {
+      cur.oldMode = row.slice(9)
+    } else if (row.startsWith('new mode ')) {
+      cur.newMode = row.slice(9)
+    } else if (row.startsWith('rename from ')) {
+      cur.oldPath = unquotePath(row.slice(12))
+      upgrade(cur, 'renamed')
+    } else if (row.startsWith('rename to ')) {
+      cur.newPath = unquotePath(row.slice(10))
+      upgrade(cur, 'renamed')
+    } else if (/^Binary files .* differ$/.test(row)) {
+      upgrade(cur, 'binary')
+    } else if (!/^(dis)?similarity index /.test(row)) {
       cur.lines.push({ kind: 'other', text: row })
     }
+  }
+  for (const f of files) {
+    if (f.kind === 'modified' && f.hunks.length === 0 && f.oldMode && f.newMode) f.kind = 'mode'
   }
   if (truncated && files.length > 0) files[files.length - 1]!.partial = true
   return files

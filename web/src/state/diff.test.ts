@@ -342,3 +342,76 @@ it('splits an unquoted header with spaces at the equal halves, even around " b/"
 it('does not guess the paths of a header whose halves differ and carries no other source', () => {
   expect(one(d('diff --git a/one b/two', 'index 1..2 100644'))).toMatchObject({ oldPath: '', newPath: '' })
 })
+
+// Binary
+it('reads a binary file: kind binary, no hunks, counts 0', () => {
+  const f = one(d('diff --git a/i.png b/i.png', 'index f584f40..6bf43ff 100644', 'Binary files a/i.png and b/i.png differ'))
+  expect(f).toMatchObject({ kind: 'binary', oldPath: 'i.png', newPath: 'i.png', hunks: [], added: 0, removed: 0 })
+})
+
+it('ranks binary above added and deleted', () => {
+  const a = one(d('diff --git a/n.png b/n.png', 'new file mode 100644', 'index 0000000..6bf43ff', 'Binary files /dev/null and b/n.png differ'))
+  expect(a).toMatchObject({ kind: 'binary', oldPath: '', newPath: 'n.png' })
+  const x = one(d('diff --git a/x.png b/x.png', 'deleted file mode 100644', 'index 6bf43ff..0000000', 'Binary files a/x.png and /dev/null differ'))
+  expect(x).toMatchObject({ kind: 'binary', oldPath: 'x.png', newPath: '' })
+})
+
+// Pure rename and rename with edits (real `git diff -M`)
+it('reads a pure rename: kind renamed, both paths, no hunks', () => {
+  const f = one(d('diff --git a/o.ts b/n.ts', 'similarity index 100%', 'rename from o.ts', 'rename to n.ts'))
+  expect(f).toMatchObject({ kind: 'renamed', oldPath: 'o.ts', newPath: 'n.ts', hunks: [], added: 0, removed: 0 })
+})
+
+it('reads a rename with edits: renamed, with the hunk and its counts', () => {
+  const f = one(
+    d(
+      'diff --git a/r.ts b/r2.ts',
+      'similarity index 83%',
+      'rename from r.ts',
+      'rename to r2.ts',
+      'index 0970e47..92a54ed 100644',
+      '--- a/r.ts',
+      '+++ b/r2.ts',
+      '@@ -1,6 +1,6 @@',
+      ' l1',
+      ' l2',
+      '-l3',
+      '+L3',
+      ' l4',
+      ' l5',
+      ' l6',
+    ),
+  )
+  expect(f).toMatchObject({ kind: 'renamed', oldPath: 'r.ts', newPath: 'r2.ts', added: 1, removed: 1 })
+  expect(f.hunks).toHaveLength(1)
+})
+
+it('unquotes rename paths and reads a rename between paths with spaces', () => {
+  const q = one(d('diff --git "a/caf\\303\\251.txt" b/cafe.txt', 'similarity index 100%', 'rename from "caf\\303\\251.txt"', 'rename to cafe.txt'))
+  expect([q.kind, q.oldPath, q.newPath]).toEqual(['renamed', 'café.txt', 'cafe.txt'])
+  const s = one(d('diff --git a/a b.txt b/c d.txt', 'similarity index 100%', 'rename from a b.txt', 'rename to c d.txt'))
+  expect([s.oldPath, s.newPath]).toEqual(['a b.txt', 'c d.txt'])
+})
+
+// Mode only
+it('reads a mode-only change: kind mode, no hunks, modes kept', () => {
+  const f = one(d('diff --git a/m.sh b/m.sh', 'old mode 100644', 'new mode 100755'))
+  expect(f).toMatchObject({ kind: 'mode', oldPath: 'm.sh', newPath: 'm.sh', oldMode: '100644', newMode: '100755', hunks: [] })
+})
+
+it('keeps a mode-only change for a path with spaces and as one of several files', () => {
+  const files = parseDiff(d('diff --git a/m s.sh b/m s.sh', 'old mode 100644', 'new mode 100755') + TWO_FILES)
+  expect(files.map((f) => [f.kind, f.newPath])).toEqual([
+    ['mode', 'm s.sh'],
+    ['modified', 'a.ts'],
+    ['modified', 'b.ts'],
+  ])
+  expect(files[0]).toMatchObject({ oldMode: '100644', newMode: '100755' })
+})
+
+it('keeps modes on a file that also has content changes: kind modified, or renamed when moved', () => {
+  const m = one(d('diff --git a/k b/k', 'old mode 100644', 'new mode 100755', 'index 1..2', '--- a/k', '+++ b/k', '@@ -1 +1 @@', '-x', '+y'))
+  expect(m).toMatchObject({ kind: 'modified', oldMode: '100644', newMode: '100755', added: 1 })
+  const r = one(d('diff --git a/k b/l', 'old mode 100644', 'new mode 100755', 'similarity index 100%', 'rename from k', 'rename to l'))
+  expect(r).toMatchObject({ kind: 'renamed', oldMode: '100644', newMode: '100755' })
+})
