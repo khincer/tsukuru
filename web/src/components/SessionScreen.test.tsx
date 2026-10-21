@@ -711,27 +711,106 @@ const openChanges = async () => {
   await userEvent.click(screen.getByText('Changes'))
 }
 
-it('changes: a dirty tree lists every file with its status, the stat and the diff', async () => {
+it('changes: a dirty tree lists every file with its status, then shows each changed file as a section', async () => {
   const { calls } = boot(
     json(200, tree({
       status: ' M src/main.go\n?? notes.txt\n',
       files: [{ path: 'src/main.go', status: ' M' }, { path: 'notes.txt', status: '??' }],
       diff_stat: ' src/main.go | 2 +-',
-      diff: 'diff --git a/src/main.go b/src/main.go\n-old\n+new\n',
+      diff: 'diff --git a/src/main.go b/src/main.go\n--- a/src/main.go\n+++ b/src/main.go\n@@ -1 +1 @@\n-old\n+new\n',
     })),
   )
   render(<ChangesTab session={S1} />)
   await openChanges()
 
   await waitFor(() => expect(calls.map((c) => c.url)).toEqual(['/api/v1/git/status?session_id=s1']))
-  const panel = screen.getByRole('group')
-  expect(within(panel).getByText('src/main.go')).toBeTruthy()
+  const panel = screen.getByText('Changes').closest('details') as HTMLElement
+  // the list and the section summary both name the path
+  expect(within(panel).getAllByText('src/main.go')).toHaveLength(2)
   expect(within(panel).getByText('notes.txt')).toBeTruthy()
   expect(within(panel).getByText('2 files changed')).toBeTruthy()
-expect(within(panel).getByText(/src\/main\.go \| 2 \+-/)).toBeTruthy()
-  const diff = within(panel).getByText(/diff --git a\/src\/main\.go/)
-  expect(diff.textContent).toContain('-old')
-  expect(diff.textContent).toContain('+new')
+  // the stat block is gone: per-file counts replace it
+  expect(within(panel).queryByText(/\| 2 \+-/)).toBeNull()
+  expect(panel.querySelector('del')?.textContent).toBe('-old')
+  expect(panel.querySelector('ins')?.textContent).toBe('+new')
+  expect(within(panel).getByText('+1 -1')).toBeTruthy()
+  // a listed file with no diff section says why it has none
+  expect(within(panel).getByText('no unstaged diff (staged or untracked)')).toBeTruthy()
+})
+
+const section = (panel: HTMLElement, i: number): HTMLDetailsElement =>
+  panel.querySelectorAll<HTMLDetailsElement>('details details')[i] as HTMLDetailsElement
+
+it('changes: one open section per file in diff order, a rename read as old -> new', async () => {
+  boot(
+    json(200, tree({
+      files: [{ path: 'a.ts', status: 'M' }, { path: 'n.ts', status: 'R' }],
+      diff:
+        'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n x\n+y\n' +
+        'diff --git a/o.ts b/n.ts\nsimilarity index 80%\nrename from o.ts\nrename to n.ts\n--- a/o.ts\n+++ b/n.ts\n@@ -1 +1 @@\n-p\n+q\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  const panel = screen.getByText('Changes').closest('details') as HTMLElement
+  await waitFor(() => expect(panel.querySelectorAll('details details')).toHaveLength(2))
+
+  const [first, second] = [section(panel, 0), section(panel, 1)]
+  expect(first.open && second.open).toBe(true)
+  expect(first.querySelector('summary')?.textContent).toBe('Ma.ts+1 -0')
+  expect(second.querySelector('summary')?.textContent).toBe('Ro.ts -> n.ts+1 -1')
+})
+
+it('changes: every line keeps its prefix, added in ins, removed in del, context plain, no stat text', async () => {
+  boot(
+    json(200, tree({
+      files: [{ path: 'c.ts', status: 'M' }],
+      diff_stat: ' c.ts | 2 +-',
+      diff: 'diff --git a/c.ts b/c.ts\n--- a/c.ts\n+++ b/c.ts\n@@ -1,3 +1,3 @@ fn\n+a\n-b\n c\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText('@@ -1,3 +1,3 @@ fn')).toBeTruthy())
+  const pre = screen.getByText('@@ -1,3 +1,3 @@ fn').parentElement as HTMLElement
+  expect([...pre.children].map((c) => `${c.tagName}:${c.textContent}`)).toEqual([
+    'SPAN:@@ -1,3 +1,3 @@ fn',
+    'INS:+a',
+    'DEL:-b',
+    'SPAN: c',
+  ])
+  expect(screen.queryByText(/c\.ts \| 2/)).toBeNull()
+})
+
+it('changes: the no-newline marker and a trailing CR are both shown', async () => {
+  boot(
+    json(200, tree({
+      files: [{ path: 'e.txt', status: 'M' }],
+      diff: 'diff --git a/e.txt b/e.txt\n--- a/e.txt\n+++ b/e.txt\n@@ -1 +1 @@\n-x\n\\ No newline at end of file\n+a\r\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText('\\ No newline at end of file')).toBeTruthy())
+  const ins = document.querySelector('ins') as HTMLElement
+  expect(ins.textContent).toBe('+a\r␍')
+  expect(document.querySelector('del')?.textContent).toBe('-x')
+})
+
+it('changes: a conflict entry shows its lines as text, never ins or del, with +0 -0', async () => {
+  boot(
+    json(200, tree({
+      files: [{ path: 'c.ts', status: 'UU' }],
+      diff: 'diff --cc c.ts\nindex 1..2\n--- a/c.ts\n+++ b/c.ts\n@@@ -1,2 -1,2 +1,6 @@@\n++<<<<<<< ours\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  const panel = screen.getByText('Changes').closest('details') as HTMLElement
+  await waitFor(() => expect(within(panel).getByText('++<<<<<<< ours')).toBeTruthy())
+  expect(panel.querySelector('ins')).toBeNull()
+  expect(panel.querySelector('del')).toBeNull()
+  expect(within(panel).getByText('+0 -0')).toBeTruthy()
 })
 
 it('changes: a clean tree says so instead of showing an empty list', async () => {
