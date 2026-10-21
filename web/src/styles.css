@@ -526,7 +526,8 @@ body {
   padding-top: 12px;
 }
 
-.changes > summary {
+.changes > summary,
+.trace > summary {
   cursor: pointer;
   color: var(--muted);
   font-size: 12px;
@@ -566,6 +567,49 @@ body {
   font-size: 12px;
   white-space: pre-wrap;
   overflow-x: auto;
+}
+
+/* The command trace (design.md 14): the session folds it away like the work tree; each command is one
+   compact row, time first, every state it passed through on a single wrapping line. */
+.trace {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.trace-head {
+  margin: 12px 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.entry[data-command] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.trace-path {
+  min-width: 0;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.trace-done {
+  color: var(--muted);
+}
+
+.trace-error {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 /* The inbox: one group per held session, each headed by a link to it. */
