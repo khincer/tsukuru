@@ -46,19 +46,61 @@ const newFile = (): DiffFile => ({
   partial: false,
 })
 
+const HUNK = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/
+
 export function parseDiff(text: string, truncated = false): DiffFile[] {
   if (text.trim() === '') return []
+  const rows = text.split('\n')
+  if (rows[rows.length - 1] === '') rows.pop()
   const files: DiffFile[] = []
   let cur: DiffFile | undefined
-  for (const line of text.split('\n')) {
-    if (line.startsWith('diff --git ')) {
+  let hunk: DiffHunk | undefined
+  let last: DiffLine | undefined // the line a `\ No newline` marker belongs to
+  let oldLeft = 0
+  let newLeft = 0
+
+  for (const row of rows) {
+    if (hunk && (oldLeft > 0 || newLeft > 0)) {
+      // Inside a hunk the counts decide: a line that looks like a header is content here.
+      const c = row[0]
+      if (c === '\\') {
+        if (last) last.noEol = true
+        continue
+      }
+      const kind: LineKind = c === '+' ? 'add' : c === '-' ? 'del' : c === ' ' || row === '' ? 'context' : 'other'
+      last = { kind, text: kind === 'other' ? row : row.slice(1) }
+      hunk.lines.push(last)
+      if (kind !== 'add') oldLeft--
+      if (kind !== 'del') newLeft--
+      if (kind === 'add') cur!.added++
+      if (kind === 'del') cur!.removed++
+      continue
+    }
+    if (row.startsWith('diff --git ')) {
       cur = newFile()
-      const half = line.slice('diff --git '.length)
+      const half = row.slice('diff --git '.length)
       const mid = (half.length - 1) / 2
       cur.oldPath = half.slice(2, mid)
       cur.newPath = half.slice(mid + 3)
       files.push(cur)
+      hunk = undefined
+      last = undefined
+      continue
+    }
+    if (!cur) continue
+    const m = HUNK.exec(row)
+    if (m) {
+      hunk = { header: row, lines: [] }
+      cur.hunks.push(hunk)
+      last = undefined
+      oldLeft = m[1] === undefined ? 1 : Number(m[1])
+      newLeft = m[2] === undefined ? 1 : Number(m[2])
+    } else if (row[0] === '\\') {
+      if (last) last.noEol = true
+    } else if (!/^(---|\+\+\+) /.test(row)) {
+      cur.lines.push({ kind: 'other', text: row })
     }
   }
+  if (truncated && files.length > 0) files[files.length - 1]!.partial = true
   return files
 }
