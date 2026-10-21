@@ -245,6 +245,7 @@ function Screens({
 
   switch (route.name) {
     case 'notfound':
+    case 'approvals': // the inbox screen lands in the next batch
       return <NotFound />
     case 'projects':
       // One project is the whole world. An operator with a single checkout should not click through
