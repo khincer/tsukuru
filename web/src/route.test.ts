@@ -42,7 +42,6 @@ describe('approvals route', () => {
     expect(parseRoute('#/approvals/x')).toEqual({ name: 'notfound' })
     expect(parseRoute('#/approvals/')).toEqual({ name: 'notfound' })
   })
-
 })
 
 describe('activity route', () => {
