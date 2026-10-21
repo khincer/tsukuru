@@ -7,6 +7,8 @@ import { useRoute, type Route } from '../route'
 import { useEventStream } from '../stream/useEventStream'
 import { getToken, isSessionOnly, subscribe } from '../token/token'
 import { groupProjects, ProjectScreen, ProjectsScreen } from './ProjectScreens'
+import { ApprovalsScreen } from './ApprovalsScreen'
+import { Nav } from './Nav'
 import { SessionScreen } from './SessionScreen'
 import { connect, RESTARTED, SESSION_ONLY, signOut } from './session'
 import { TokenPrompt } from './TokenPrompt'
@@ -94,6 +96,21 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
   // and it cannot tell "no sessions" from "not yet", so the two states need to be distinguishable.
   const [loaded, setLoaded] = useState(false)
   const route = useRoute()
+
+  // Focus follows a route change, never a data update: the key is the address, so a refetch or an
+  // event leaves it alone, and the first render (and StrictMode's re-run) matches and does nothing.
+  const mainRef = useRef<HTMLElement>(null)
+  const key = route.name + ('id' in route ? route.id : '')
+  const shown = useRef(key)
+  useEffect(() => {
+    if (shown.current === key) return
+    shown.current = key
+    const main = mainRef.current
+    const target = main?.querySelector('h2') ?? main
+    if (!target) return
+    target.tabIndex = -1
+    target.focus()
+  }, [key])
 
   // lastSeqRef mirrors the folded log so a request can capture the point it was issued from without
   // waiting for a render.
@@ -196,7 +213,8 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
           </button>
         </div>
       </header>
-      <main className="content">
+      <Nav route={route} pending={state.approvals.length} />
+      <main className="content" tabIndex={-1} ref={mainRef}>
         {sessionOnly ? (
           <p className="notice" role="status">
             {SESSION_ONLY}
@@ -245,8 +263,16 @@ function Screens({
 
   switch (route.name) {
     case 'notfound':
-    case 'approvals': // the inbox screen lands in the next batch
       return <NotFound />
+    case 'approvals':
+      return (
+        <ApprovalsScreen
+          sessions={state.sessions}
+          approvals={state.approvals}
+          events={state.events}
+          refetch={refetch}
+        />
+      )
     case 'projects':
       // One project is the whole world. An operator with a single checkout should not click through
       // an index of one, so the skip is the point of the route, not a shortcut in it.
