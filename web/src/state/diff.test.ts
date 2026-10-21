@@ -147,3 +147,104 @@ it('keeps several hunks and reads an empty line as context', () => {
   expect(f.hunks[0]!.lines[0]).toEqual({ kind: 'context', text: '' })
   expect([f.added, f.removed]).toEqual([2, 2])
 })
+
+// Cut: only the last entry is partial, and a mid-hunk cut with no final newline does not throw
+it('marks only the last entry partial when truncated', () => {
+  expect(parseDiff(TWO_FILES, true).map((f) => f.partial)).toEqual([false, true])
+  expect(parseDiff(TWO_FILES, false).map((f) => f.partial)).toEqual([false, false])
+  expect(parseDiff(TWO_FILES).map((f) => f.partial)).toEqual([false, false])
+})
+
+it('survives a diff cut mid-hunk without a final newline', () => {
+  const cut = ['diff --git a/a.ts b/a.ts', '--- a/a.ts', '+++ b/a.ts', '@@ -1,4 +1,4 @@', ' a', '-b', '+B'].join('\n')
+  expect(cut.endsWith('\n')).toBe(false)
+  const f = one(cut)
+  expect(f.partial).toBe(false)
+  expect(f.hunks[0]!.lines).toEqual([
+    { kind: 'context', text: 'a' },
+    { kind: 'del', text: 'b' },
+    { kind: 'add', text: 'B' },
+  ])
+  expect(parseDiff(cut, true)[0]!.partial).toBe(true)
+})
+
+// Unknown: kept in place, never dropped
+it('keeps `index` and an unknown file-level line as other lines', () => {
+  const f = one(d('diff --git a/a b/a', 'index abc..def 100644', 'weird line', '--- a/a', '+++ b/a', '@@ -1 +1 @@', '-x', '+y'))
+  expect(f.lines).toEqual([
+    { kind: 'other', text: 'index abc..def 100644' },
+    { kind: 'other', text: 'weird line' },
+  ])
+  expect([f.added, f.removed]).toEqual([1, 1])
+})
+
+it('keeps an unknown line inside an open hunk as an other line of that hunk', () => {
+  const f = one(d('diff --git a/a b/a', '--- a/a', '+++ b/a', '@@ -1,2 +1,2 @@', '~weird line', '-x', '+y'))
+  expect(f.lines).toEqual([])
+  expect(f.hunks[0]!.lines).toEqual([
+    { kind: 'other', text: '~weird line' },
+    { kind: 'del', text: 'x' },
+    { kind: 'add', text: 'y' },
+  ])
+})
+
+// Prelude (deviation D-a): text before the first `diff --git` becomes one pathless `other` entry
+it('keeps text before the first diff header as a pathless other entry', () => {
+  const files = parseDiff(d('warning: something', '+<img src=x>', '@@ -1 +1 @@') + TWO_FILES)
+  expect(files).toHaveLength(3)
+  expect(files[0]).toMatchObject({ oldPath: '', newPath: '', kind: 'other', hunks: [], added: 0, removed: 0, partial: false })
+  expect(files[0]!.lines).toEqual([
+    { kind: 'other', text: 'warning: something' },
+    { kind: 'other', text: '+<img src=x>' },
+    { kind: 'other', text: '@@ -1 +1 @@' },
+  ])
+  expect(files.slice(1).map((f) => f.newPath)).toEqual(['a.ts', 'b.ts'])
+})
+
+it('a prelude-only diff is one other entry, partial when truncated', () => {
+  const f = parseDiff('not a diff at all', true)
+  expect(f).toHaveLength(1)
+  expect(f[0]).toMatchObject({ kind: 'other', partial: true, lines: [{ kind: 'other', text: 'not a diff at all' }] })
+})
+
+// Conflict after a normal file (spec: `diff --cc` follows its own entry; lines other; counts 0)
+it('gives `diff --cc` its own entry with other lines and leaves the previous file alone', () => {
+  const cc = d(
+    'diff --cc c.ts',
+    'index 1111111,2222222..3333333',
+    '--- a/c.ts',
+    '+++ b/c.ts',
+    '@@@ -1,2 -1,2 +1,6 @@@',
+    '  a',
+    '++<<<<<<< ours',
+    ' +x',
+    '++=======',
+    ' -y',
+    '++>>>>>>> theirs',
+  )
+  const alone = one(A_TS)
+  const files = parseDiff(A_TS + cc)
+  expect(files).toHaveLength(2)
+  expect(files[0]).toEqual(alone)
+  const c = files[1]!
+  expect(c).toMatchObject({ oldPath: 'c.ts', newPath: 'c.ts', kind: 'modified', hunks: [], added: 0, removed: 0 })
+  expect(c.lines.map((l) => l.kind)).toEqual(Array(c.lines.length).fill('other'))
+  expect(c.lines.map((l) => l.text)).toEqual([
+    'index 1111111,2222222..3333333',
+    '--- a/c.ts',
+    '+++ b/c.ts',
+    '@@@ -1,2 -1,2 +1,6 @@@',
+    '  a',
+    '++<<<<<<< ours',
+    ' +x',
+    '++=======',
+    ' -y',
+    '++>>>>>>> theirs',
+  ])
+})
+
+it('also starts an entry on `diff --combined` and returns to normal parsing after it', () => {
+  const files = parseDiff(d('diff --combined k.ts', '@@@ -1 -1 +1 @@@', '++x') + TWO_FILES)
+  expect(files.map((f) => f.newPath)).toEqual(['k.ts', 'a.ts', 'b.ts'])
+  expect([files[0]!.added, files[1]!.added]).toEqual([0, 1])
+})

@@ -55,6 +55,7 @@ export function parseDiff(text: string, truncated = false): DiffFile[] {
   const files: DiffFile[] = []
   let cur: DiffFile | undefined
   let hunk: DiffHunk | undefined
+  let raw = false // prelude and combined entries: every line is kept as `other`
   let last: DiffLine | undefined // the line a `\ No newline` marker belongs to
   let oldLeft = 0
   let newLeft = 0
@@ -76,8 +77,19 @@ export function parseDiff(text: string, truncated = false): DiffFile[] {
       if (kind === 'del') cur!.removed++
       continue
     }
+    const combined = row.startsWith('diff --cc ') ? 'diff --cc ' : row.startsWith('diff --combined ') ? 'diff --combined ' : ''
+    if (combined) {
+      cur = newFile()
+      cur.oldPath = cur.newPath = row.slice(combined.length)
+      files.push(cur)
+      hunk = undefined
+      last = undefined
+      raw = true
+      continue
+    }
     if (row.startsWith('diff --git ')) {
       cur = newFile()
+      raw = false
       const half = row.slice('diff --git '.length)
       const mid = (half.length - 1) / 2
       cur.oldPath = half.slice(2, mid)
@@ -87,7 +99,16 @@ export function parseDiff(text: string, truncated = false): DiffFile[] {
       last = undefined
       continue
     }
-    if (!cur) continue
+    if (!cur) {
+      cur = newFile()
+      cur.kind = 'other'
+      files.push(cur)
+      raw = true
+    }
+    if (raw) {
+      cur.lines.push({ kind: 'other', text: row })
+      continue
+    }
     const m = HUNK.exec(row)
     if (m) {
       hunk = { header: row, lines: [] }
