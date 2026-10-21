@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from 'react'
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
 import { api, type GitStatus, type Reply, type ReplyResponse } from '../api/client'
 import type { components } from '../api/schema'
 import { projectHref } from '../route'
@@ -194,16 +194,19 @@ export function replyNote(state: CommandState, reason?: string): ReplyNote {
 
 // --- the approval card ----------------------------------------------------------------------
 
-function Approvals({
+export function Approvals({
   rows,
   session,
   events,
   refetch,
+  title,
 }: {
   rows: Approval[]
   session: Session
   events: Event[]
   refetch: () => void
+  /** A heading for the group, rendered only while the group itself renders (the inbox uses it). */
+  title?: ReactNode
 }) {
   // One answer in flight for the whole screen: the operator should never be halfway through two
   // decisions, and a second click is not a second request.
@@ -246,6 +249,7 @@ function Approvals({
 
   return (
     <div className="approvals">
+      {title !== undefined ? <h3 className="approvals-title">{title}</h3> : null}
       {rows.map((approval) => (
         <ApprovalCard
           key={approval.permission_id}
