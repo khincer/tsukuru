@@ -269,7 +269,11 @@ function Screens({
       <h3 className="trace-head">Commands</h3>
       <CommandTrace
         rows={commandTraces(state.events, new Set(p.sessions.map((s) => s.id)))}
-        source={(t) => <a href={sessionHref(t.sessionId)}>{p.sessions.find((s) => s.id === t.sessionId)?.title || t.sessionId}</a>}
+        source={(t) => (
+          <a className="link" href={sessionHref(t.sessionId)}>
+            {p.sessions.find((s) => s.id === t.sessionId)?.title || t.sessionId}
+          </a>
+        )}
       />
     </>
   )
