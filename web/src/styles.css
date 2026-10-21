@@ -126,9 +126,13 @@ body {
   max-width: 72rem;
   margin: 0 auto;
   padding: 0 24px 64px;
+  display: grid;
+  grid-template-columns: 12rem minmax(0, 1fr);
+  column-gap: 32px;
 }
 
 .bar {
+  grid-column: 1 / -1;
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -143,6 +147,34 @@ body {
   font-weight: 500;
   letter-spacing: 0.16em;
   text-transform: uppercase;
+}
+
+/* The primary nav is a sidebar column on wide screens and a row of links under the bar on narrow ones
+   (see the media query at the end). Same element at every width, so Tab order is the visual order. */
+.nav {
+  padding-top: 32px;
+}
+
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nav-link {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+/* The current item is told by weight and underline, never by colour alone and never by the accent. */
+.nav-link[aria-current='page'] {
+  color: var(--text);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 /* The far end of the bar: what the connection is, and the way out of it. */
@@ -530,6 +562,20 @@ body {
   overflow-x: auto;
 }
 
+/* The inbox: one group per held session, each headed by a link to it. */
+.approvals-screen {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.approvals-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
 /* The prompt row is the quiet end of the screen: one field and two border buttons, no accent. */
 .controls {
   display: flex;
@@ -546,4 +592,21 @@ body {
 .controls .input {
   flex: 1 1 16rem;
   width: auto;
+}
+
+/* Narrow screens: the sidebar column folds into a compact row of links above the content. CSS only. */
+@media (max-width: 48rem) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .nav {
+    padding: 16px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .nav-list {
+    flex-direction: row;
+    gap: 16px;
+  }
 }

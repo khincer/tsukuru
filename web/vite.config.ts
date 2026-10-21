@@ -14,5 +14,8 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     setupFiles: ['src/test/setup.ts'],
+    // Vitest blanks every stylesheet import; the stylesheet text itself is what styles.test.ts and
+    // dist.test.ts assert on, so a ?raw import must keep its content.
+    css: { include: [/\.css\?raw$/] },
   },
 })
