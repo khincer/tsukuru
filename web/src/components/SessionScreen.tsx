@@ -3,6 +3,7 @@ import { api, type GitStatus, type Reply, type ReplyResponse } from '../api/clie
 import type { components } from '../api/schema'
 import { projectHref } from '../route'
 import type { State } from '../state/reducer'
+import type { Trace } from '../state/trace'
 import { GLYPH, StatusBadge } from './ProjectScreens'
 import { errorText } from './ui'
 
@@ -464,6 +465,38 @@ export function Feed({ rows, source }: { rows: Event[]; source?: (e: Event) => R
           </li>
         )
       })}
+    </ul>
+  )
+}
+
+// The reply is shown as the label of the button the operator pressed, never the raw enum.
+const REPLY: Record<Reply, string> = { once: 'Approve', reject: 'Reject' }
+
+// design.md 14: one compact timestamped row per command, every state it passed through on one line.
+// `source` is where the row came from (the project screen links the session), as in Feed.
+export function CommandTrace({ rows, source }: { rows: Trace[]; source?: (t: Trace) => ReactNode }) {
+  if (rows.length === 0) return <p className="meta">No commands yet.</p>
+  return (
+    <ul className="feed">
+      {rows.map((t) => (
+        <li className="entry" key={t.commandId} data-command={t.commandId} data-outcome={t.state}>
+          <time className="entry-time" dateTime={t.createdAt}>
+            {clock(t.createdAt)}
+          </time>
+          {t.completedAt ? (
+            <time className="entry-time trace-done" dateTime={t.completedAt}>
+              {clock(t.completedAt)}
+            </time>
+          ) : null}
+          {t.reply ? <span className="entry-label">{REPLY[t.reply]}</span> : null}
+          <span className="trace-path">{t.states.join(' → ')}</span>
+          <StatusBadge value={t.state} />
+          {t.reason ? <span className="result-reason">{REASON[t.reason] ?? t.reason}</span> : null}
+          {/* Text, always: the error is whatever the provider put in it. */}
+          {t.error ? <span className="trace-error">{`${t.error.code}: ${t.error.message}`}</span> : null}
+          {source ? <span className="entry-source">{source(t)}</span> : null}
+        </li>
+      ))}
     </ul>
   )
 }

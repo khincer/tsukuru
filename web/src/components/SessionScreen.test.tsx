@@ -9,7 +9,8 @@ import { lastSocket } from '../test/mockws'
 import { App } from './App'
 import { RESTARTED } from './session'
 import type { GitStatus } from '../api/client'
-import { ChangesTab, describeApproval, replyNote, SessionScreen } from './SessionScreen'
+import { commandTraces } from '../state/trace'
+import { ChangesTab, CommandTrace, describeApproval, replyNote, SessionScreen } from './SessionScreen'
 
 type Event = components['schemas']['Event']
 type CommandState = components['schemas']['CommandState']
@@ -840,4 +841,104 @@ it('changes: switching sessions re-reads the new tree', async () => {
   expect(screen.queryByText('s1.txt')).toBeNull()
   expect(first.calls).toHaveLength(1)
   expect(next.calls.map((c) => c.url)).toEqual(['/api/v1/git/status?session_id=s2'])
+})
+
+// --- the command trace ------------------------------------------------------------------------
+
+const T1 = '2026-01-01T10:01:00Z'
+const T2 = '2026-01-01T10:07:00Z'
+const hhmm = (ts: string) => new Date(ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+const stamped = (e: Event, ts: string): Event => ({ ...e, ts }) as Event
+
+const traced = (...events: Event[]) => render(<CommandTrace rows={commandTraces(events)} />)
+
+it('trace: a succeeded command shows Approve, the full path, the badge and both times', () => {
+  traced(
+    stamped(transition(1, 'cmd-a', 's1', 'REQUESTED', { reply: 'once' }), T1),
+    stamped(transition(2, 'cmd-a', 's1', 'ACKNOWLEDGED', { reply: 'once' }), T1),
+    stamped(transition(3, 'cmd-a', 's1', 'SUCCEEDED', { reply: 'once' }), T2),
+  )
+  const row = screen.getByRole('listitem')
+  expect(within(row).getByText('Approve')).toBeTruthy()
+  expect(row.textContent).toContain('REQUESTED → ACKNOWLEDGED → SUCCEEDED')
+  expect(row.querySelector('.badge')?.getAttribute('data-state')).toBe('SUCCEEDED')
+  const times = [...row.querySelectorAll('time')]
+  expect(times.map((t) => t.getAttribute('datetime'))).toEqual([T1, T2])
+  expect(times.map((t) => t.textContent)).toEqual([hhmm(T1), hhmm(T2)])
+})
+
+it('trace: a reject reply reads Reject, not the raw word', () => {
+  traced(
+    transition(1, 'cmd-a', 's1', 'REQUESTED', { reply: 'reject' }),
+    transition(2, 'cmd-a', 's1', 'REJECTED', { reply: 'reject' }),
+  )
+  const row = screen.getByRole('listitem')
+  expect(within(row).getByText('Reject')).toBeTruthy()
+  expect(row.textContent).not.toContain('reject')
+})
+
+it('trace: a failed command shows code and message on that row only, with a completion time', () => {
+  traced(
+    stamped(transition(1, 'cmd-a', 's1', 'REQUESTED', { reply: 'once' }), T1),
+    stamped(
+      transition(2, 'cmd-a', 's1', 'FAILED', {
+        reply: 'once',
+        error_code: 'provider_error',
+        error_message: 'the provider fell over',
+      }),
+      T2,
+    ),
+    transition(3, 'cmd-b', 's1', 'SUCCEEDED', { reply: 'once' }),
+  )
+  const [failed, fine] = screen.getAllByRole('listitem')
+  expect(failed?.textContent).toContain('provider_error: the provider fell over')
+  expect(failed?.querySelector('.badge')?.getAttribute('data-state')).toBe('FAILED')
+  expect(failed?.querySelectorAll('time')).toHaveLength(2)
+  expect(fine?.textContent).not.toContain('provider_error')
+})
+
+it('trace: a reason is mapped to its text; an in-flight row has one time and no error', () => {
+  traced(
+    transition(1, 'cmd-a', 's1', 'REJECTED', { reason: 'already_resolved', reply: 'once' }),
+    stamped(transition(2, 'cmd-b', 's1', 'ACKNOWLEDGED', { reply: 'once' }), T1),
+  )
+  const [done, flying] = screen.getAllByRole('listitem')
+  expect(done?.textContent).toContain('Already resolved — the answer was already in.')
+  expect(done?.querySelector('.badge')?.getAttribute('data-state')).toBe('REJECTED')
+  expect(done?.querySelectorAll('time')).toHaveLength(2)
+  expect(flying?.querySelector('.badge')?.getAttribute('data-state')).toBe('ACKNOWLEDGED')
+  expect([...(flying?.querySelectorAll('time') ?? [])].map((t) => t.getAttribute('datetime'))).toEqual([T1])
+  expect(flying?.querySelector('.trace-error')).toBeNull()
+})
+
+it('trace: an unmapped reason is shown as the Node wrote it', () => {
+  traced(transition(1, 'cmd-a', 's1', 'CANCELLED', { reason: 'operator_abort' }))
+  expect(screen.getByText('operator_abort')).toBeTruthy()
+})
+
+it('trace: an empty list says so and renders no item', () => {
+  render(<CommandTrace rows={commandTraces([note(1, 's1', 'not a command')])} />)
+  expect(screen.getByText('No commands yet.')).toBeTruthy()
+  expect(screen.queryAllByRole('listitem')).toHaveLength(0)
+})
+
+it('trace: two commands are one list of two items, no grid roles, glyphs hidden from assistive tech', () => {
+  const { container } = traced(
+    transition(1, 'cmd-a', 's1', 'REQUESTED'),
+    transition(2, 'cmd-b', 's1', 'SUCCEEDED'),
+  )
+  expect(screen.getAllByRole('list')).toHaveLength(1)
+  expect(screen.getAllByRole('listitem')).toHaveLength(2)
+  for (const role of ['table', 'grid', 'gridcell', 'row']) expect(screen.queryAllByRole(role)).toHaveLength(0)
+  const glyphs = [...container.querySelectorAll('.glyph')]
+  expect(glyphs.length).toBeGreaterThan(0)
+  for (const g of glyphs) expect(g.getAttribute('aria-hidden')).toBe('true')
+})
+
+it('trace: payload strings are text, never markup', () => {
+  const hostile = '<img src=x onerror=alert(1)><script>x()</script>'
+  traced(transition(1, 'cmd-a', 's1', 'FAILED', { error_code: 'e', error_message: hostile }))
+  expect(screen.getByText(`e: ${hostile}`)).toBeTruthy()
+  expect(document.querySelector('img')).toBeNull()
+  expect(document.querySelector('script')).toBeNull()
 })
