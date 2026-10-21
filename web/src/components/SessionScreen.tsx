@@ -1,8 +1,9 @@
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { api, type GitStatus, type Reply, type ReplyResponse } from '../api/client'
 import type { components } from '../api/schema'
 import { projectHref } from '../route'
 import type { State } from '../state/reducer'
+import { parseDiff, unquotePath, type DiffFile, type DiffLine } from '../state/diff'
 import { commandTraces, TERMINAL, type Trace } from '../state/trace'
 import { GLYPH, StatusBadge } from './ProjectScreens'
 import { errorText } from './ui'
@@ -510,6 +511,62 @@ export function CommandTrace({ rows, source }: { rows: Trace[]; source?: (t: Tra
 
 const FILES = (n: number): string => `${n} ${n === 1 ? 'file' : 'files'} changed`
 
+const PREFIX: Record<DiffLine['kind'], string> = { add: '+', del: '-', context: ' ', other: '' }
+
+// Every diff line is text with its own prefix put back; added and removed lines are ins and del so the
+// meaning survives without colour. A CR at the end of a line is kept and also shown, because a change
+// that only swaps line endings would otherwise read as two identical lines.
+function DiffLineView({ line }: { line: DiffLine }) {
+  const text = PREFIX[line.kind] + line.text
+  const body = (
+    <>
+      {text}
+      {line.text.endsWith('\r') ? <span className="diff-cr" title="CRLF">␍</span> : null}
+    </>
+  )
+  return (
+    <>
+      {line.kind === 'add' ? <ins>{body}</ins> : line.kind === 'del' ? <del>{body}</del> : <span>{body}</span>}
+      {line.noEol ? <span className="diff-meta">\ No newline at end of file</span> : null}
+    </>
+  )
+}
+
+function DiffFileView({ file, code }: { file: DiffFile; code: string }) {
+  const lines = (
+    <pre className="changes-diff">
+      {file.lines.map((l, i) => <DiffLineView key={`f${i}`} line={l} />)}
+      {file.hunks.map((h, i) => (
+        <Fragment key={i}>
+          <span className="diff-hunk">{h.header}</span>
+          {h.lines.map((l, j) => <DiffLineView key={j} line={l} />)}
+        </Fragment>
+      ))}
+    </pre>
+  )
+  const cut = file.partial ? <p className="notice">The diff was cut here.</p> : null
+  // text before the first diff header has no path to head a section: plain lines, nothing else
+  if (file.kind === 'other') return <>{lines}{cut}</>
+  const renamed = file.kind === 'renamed' || (file.oldPath !== '' && file.newPath !== '' && file.oldPath !== file.newPath)
+  // a binary, mode-only or pure-rename entry has nothing to list: say what happened instead
+  const message =
+    file.kind === 'binary' ? 'Binary file, no text diff'
+    : file.kind === 'mode' ? `Mode change ${file.oldMode} -> ${file.newMode}`
+    : renamed && file.hunks.length === 0 ? 'Renamed, no content change'
+    : null
+  return (
+    <details className="changes-file" open>
+      <summary>
+        <span className="changes-code">{code}</span>
+        <span className="changes-path">{renamed ? `${file.oldPath} -> ${file.newPath}` : file.newPath || file.oldPath}</span>
+        <span className="changes-count">{`+${file.added} -${file.removed}`}</span>
+      </summary>
+      {message === null ? lines : <p className="meta">{message}</p>}
+      {cut}
+    </details>
+  )
+}
+
 export function ChangesTab({ session }: { session: Session }) {
   const [open, setOpen] = useState(false)
   const [nonce, setNonce] = useState(0) // Refresh: a new read of the same tree
@@ -551,6 +608,10 @@ export function ChangesTab({ session }: { session: Session }) {
   }, [open, session.id, nonce])
 
   const files = tree?.files ?? []
+  const parsed = useMemo(() => (tree ? parseDiff(tree.diff, tree.truncated) : []), [tree])
+  // the porcelain code and the diff section meet on the path git printed, unquoted on both sides
+  const sectioned = new Set(parsed.map((d) => d.newPath || d.oldPath))
+  const codes = new Map(files.map((f) => [unquotePath(f.path), f.status]))
   return (
     <details className="changes" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>Changes</summary>
@@ -573,13 +634,19 @@ export function ChangesTab({ session }: { session: Session }) {
                   {/* The porcelain code and the path, both as text: a work tree can hold a file named
                       like markup, and this is the one place a repository names itself. */}
                   <span className="changes-code">{f.status}</span>
-                  <span className="changes-path">{f.path}</span>
+                  <span className="changes-path">{unquotePath(f.path)}</span>
+                  {sectioned.has(unquotePath(f.path)) ? null : (
+                    <span className="changes-note">
+                      {tree.truncated ? 'not in the shown diff' : 'no unstaged diff (staged or untracked)'}
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>
-            {tree.diff_stat ? <pre className="changes-diff">{tree.diff_stat}</pre> : null}
             {tree.truncated ? <p className="notice">The diff was cut — this is not the whole change.</p> : null}
-            {tree.diff ? <pre className="changes-diff">{tree.diff}</pre> : null}
+            {parsed.map((d, i) => (
+              <DiffFileView key={i} file={d} code={codes.get(d.newPath || d.oldPath) ?? ''} />
+            ))}
           </>
         ) : null}
       </div>

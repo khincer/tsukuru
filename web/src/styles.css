@@ -9,6 +9,9 @@
   --muted: #6e6b64;
   --subtle: #9a968d;
   --accent: #b6533c;
+  /* diff tints: muted sage and rust, text stays --text on them (about 13:1); never the only signal */
+  --diff-add: #e4ebdc;
+  --diff-del: #f2e0d9;
   --sans: 'Inter', 'Noto Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
 }
@@ -549,13 +552,37 @@ body {
 
 .changes-files li {
   display: flex;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   padding: 2px 0;
 }
 
 .changes-code {
   min-width: 2ch;
   color: var(--muted);
+}
+
+.changes-path {
+  overflow-wrap: anywhere;
+}
+
+.changes-note,
+.changes-count {
+  color: var(--muted);
+}
+
+/* One disclosure per changed file: the summary is the path, its porcelain code and its +/- counts. */
+.changes-file {
+  margin-top: 8px;
+}
+
+.changes-file > summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 12px;
 }
 
 .changes-diff {
@@ -567,6 +594,32 @@ body {
   font-size: 12px;
   white-space: pre-wrap;
   overflow-x: auto;
+}
+
+/* One line per element, so the tint spans the block; ins and del are the elements a screen reader and a
+   copy keep when the tint is gone, and they must not look underlined or struck through. */
+.changes-diff > * {
+  display: block;
+}
+
+.changes-diff ins,
+.changes-diff del {
+  color: var(--text);
+  text-decoration: none;
+}
+
+.changes-diff ins {
+  background: var(--diff-add);
+}
+
+.changes-diff del {
+  background: var(--diff-del);
+}
+
+.diff-hunk,
+.diff-meta,
+.diff-cr {
+  color: var(--muted);
 }
 
 /* The command trace (design.md 14): the session folds it away like the work tree; each command is one
