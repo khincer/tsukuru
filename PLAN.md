@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-20 against `origin/main` (`462a1fc`).
+Last reviewed: 2026-10-20 against `origin/main` (`cd8510c`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +9,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `462a1fc`, PRs #1–#33 merged |
+| `origin/main` | `cd8510c`, PRs #1–#36 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
-| Web tests (Vitest, 257 tests) | pass |
+| Web tests (Vitest, 293 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -271,6 +271,29 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 - Known ceiling: a socket already stuck connecting before the phone slept is not replaced by a
   nudge. Open: a real phone pass.
 
+### Phase 3, slice 1 — `p3-desktop-shell-layout` (shipped, PRs #35–#36)
+
+- A desktop layout for the web client, web only (no Node, API or schema change, no native shell).
+  A `Primary` nav (Projects, Approvals, Activity) beside the content; one `@media (max-width:
+  48rem)` rule collapses it to one column with the nav as a row. Focus moves to the first `h2` in
+  `main` (else `main`) on a route change, never on first load or a data update.
+- `#/approvals` (#35): every pending approval across sessions, grouped under a session link,
+  reusing the session screen's `Approvals`; the nav shows "Approvals (n)". Approvals of a session
+  not loaded yet show as one line and still count.
+- `#/activity` (#36): the whole event log, oldest first, one row per event, linked to its session
+  when the client holds it, plain text ("Node") otherwise; reuses `chronicle` and `Feed`.
+- User decisions (2026-10-20): committed `design.md` is the source of truth, so no bento overview
+  yet (the bento rules live only in the uncommitted `design.md` edits); nav limited to the three
+  pages with data; the inbox answers directly; activity oldest first.
+- Delivered as two stacked PRs; verify PASS (0 critical) for each and for the whole change. A live
+  check against a fake-provider Node (1280 px and 375 px) found an empty approvals group left behind
+  after an answered command settled; fixed test-first before merge.
+- Deviations: the mobile nav order stays Projects, Approvals, Activity (`design.md` §8 lists
+  Activity before Approvals) so the visual order equals the Tab order; the inbox locks replies per
+  session group; `vite.config.ts` keeps `?raw` CSS for the stylesheet tests.
+- Open: the activity view renders the whole log (no cap yet); the collapse is checked on the CSS
+  text and by hand, since jsdom does not evaluate media queries.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -343,7 +366,22 @@ Decided on 2026-10-20 (user, from the `p2-remote-rest` exploration):
 ### Phase 3 — desktop
 
 Reuses the same protocol: richer navigation, transcripts and diffs, logs, configuration,
-approval policies, usage information, native integration.
+approval policies, usage information, native integration. Scoped by the `p3-desktop` exploration
+(Engram #1016): start web-only and keep the client shell-agnostic.
+
+| # | Change (working name) | Scope | Why this position |
+|---|---|---|---|
+| 1 | ~~`p3-desktop-shell-layout`~~ | shipped (see Done, PRs #35–#36) | — |
+| 2 | `p3-event-timeline` | per-session and per-project timeline and command trace from the existing `/events` and commands endpoints | next; no Node change |
+| 3 | `p3-diff-view` | per-file unified diff rendered from the existing git payload, text only | no endpoint change |
+| 4 | `p3-devices-settings` | devices list and revoke UI, plus a read-only, secret-free effective config endpoint | small API addition |
+| 5 | `p3-transcripts` | provider `Messages` contract, OpenCode adapter and fake, REST, web view | largest; needs a live OpenCode shape check first |
+| 6 | `p3-native-pwa` or `p3-native-shell` | only if a native shell is wanted | depends on the user's shell decision |
+
+Decisions still with the user: native shell yes or no and which (PWA, Tauri, Electron);
+`p2-embed-web`; approval policies in Phase 3 or Phase 6; usage observed locally now or wait for
+provider data; transcripts read through the Node or stored in the log; config read-only or
+writable; committing the `design.md` edits (unlocks the bento overview).
 
 ### Phase 4 — mobile
 
@@ -395,3 +433,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p2-public-origin` | #983 |
 | `p2-pairing-codes` | #1005 (verify #1004) |
 | `p2-reconnect-nudge` | #1014 (explore #1007, verify #1013) |
+| `p3-desktop-shell-layout` | #1023 (explore #1016, verify #1022) |
