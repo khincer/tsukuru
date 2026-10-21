@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { parseDiff, type DiffFile } from './diff'
+import { parseDiff, unquotePath, type DiffFile } from './diff'
 
 // Fixtures are real `git diff` output (core.quotePath on, no colour). Line endings and tabs are written
 // as escapes so no literal CR or TAB lives in this file.
@@ -247,4 +247,98 @@ it('also starts an entry on `diff --combined` and returns to normal parsing afte
   const files = parseDiff(d('diff --combined k.ts', '@@@ -1 -1 +1 @@@', '++x') + TWO_FILES)
   expect(files.map((f) => f.newPath)).toEqual(['k.ts', 'a.ts', 'b.ts'])
   expect([files[0]!.added, files[1]!.added]).toEqual([0, 1])
+})
+
+// Non-ASCII: git C-quotes the header and ---/+++ paths (core.quotePath), octal bytes are UTF-8
+const CAFE = d(
+  'diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"',
+  'index a9074c7..b534f5e 100644',
+  '--- "a/caf\\303\\251.txt"',
+  '+++ "b/caf\\303\\251.txt"',
+  '@@ -1 +1 @@',
+  '-caf',
+  '+caf2',
+)
+
+it('decodes C-quoted octal UTF-8 paths from the header and the ---/+++ lines', () => {
+  expect(parseDiff(CAFE).map((f) => [f.oldPath, f.newPath])).toEqual([['café.txt', 'café.txt']])
+  // the header alone (a mode-only entry has no ---/+++)
+  const f = one(d('diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"', 'old mode 100644', 'new mode 100755'))
+  expect([f.oldPath, f.newPath]).toEqual(['café.txt', 'café.txt'])
+  // a 3-byte sequence and an unquoted file in the same diff
+  const g = parseDiff(d('diff --git "a/\\346\\227\\245.txt" "b/\\346\\227\\245.txt"', 'old mode 100644', 'new mode 100755') + TWO_FILES)
+  expect(g.map((x) => x.newPath)).toEqual(['日.txt', 'a.ts', 'b.ts'])
+})
+
+it('unquotePath decodes C escapes, leaves unquoted paths alone and never throws', () => {
+  expect(unquotePath('plain.ts')).toBe('plain.ts')
+  expect(unquotePath('"a\\tb"')).toBe('a\tb')
+  expect(unquotePath('"x\\"y"')).toBe('x"y')
+  expect(unquotePath('"x\\\\y"')).toBe('x\\y')
+  expect(unquotePath('"\\a\\b\\n\\v\\f\\r"')).toBe('\x07\b\n\v\f\r')
+  expect(unquotePath('"caf\\303\\251"')).toBe('café')
+  expect(unquotePath('"\\346\\227\\245"')).toBe('日')
+  expect(unquotePath('"keep é"')).toBe('keep é')
+  expect(unquotePath('"')).toBe('"')
+})
+
+// Added file
+it('reads an added file: --- /dev/null gives kind added and an empty oldPath', () => {
+  const f = one(d('diff --git a/nn.txt b/nn.txt', 'new file mode 100644', 'index 0000000..3e75765', '--- /dev/null', '+++ b/nn.txt', '@@ -0,0 +1 @@', '+new'))
+  expect(f).toMatchObject({ kind: 'added', oldPath: '', newPath: 'nn.txt', added: 1, removed: 0 })
+})
+
+it('reads a deleted file: +++ /dev/null gives kind deleted and an empty newPath', () => {
+  const f = one(d('diff --git a/d.txt b/d.txt', 'deleted file mode 100644', 'index abaddc0..0000000', '--- a/d.txt', '+++ /dev/null', '@@ -1 +0,0 @@', '-del'))
+  expect(f).toMatchObject({ kind: 'deleted', oldPath: 'd.txt', newPath: '', added: 0, removed: 1 })
+})
+
+it('reads an empty new or deleted file that has no ---/+++ lines', () => {
+  expect(one(d('diff --git a/e.txt b/e.txt', 'new file mode 100644', 'index 0000000..e69de29'))).toMatchObject({
+    kind: 'added',
+    oldPath: '',
+    newPath: 'e.txt',
+  })
+  expect(one(d('diff --git a/e.txt b/e.txt', 'deleted file mode 100644', 'index e69de29..0000000'))).toMatchObject({
+    kind: 'deleted',
+    oldPath: 'e.txt',
+    newPath: '',
+  })
+})
+
+// Path with a space: real git output has one trailing TAB on the ---/+++ lines
+const SPACE = d(
+  'diff --git a/a b.txt b/a b.txt',
+  'index 587be6b..975fbec 100644',
+  '--- a/a b.txt\t',
+  '+++ b/a b.txt\t',
+  '@@ -1 +1 @@',
+  '-x',
+  '+y',
+)
+
+it('strips the trailing TAB git adds to a path with a space and joins the files row', () => {
+  const f = one(SPACE)
+  expect([f.oldPath, f.newPath]).toEqual(['a b.txt', 'a b.txt'])
+  // `git status --porcelain` quotes the same path; both sides are unquoted before the join
+  const row = { path: '"a b.txt"', status: 'M' }
+  expect(unquotePath(row.path)).toBe(f.newPath)
+  expect(f.hunks[0]!.lines).toEqual([
+    { kind: 'del', text: 'x' },
+    { kind: 'add', text: 'y' },
+  ])
+})
+
+it('strips exactly one trailing TAB and only from ---/+++ lines', () => {
+  const f = one(d('diff --git a/q b/q', '--- a/q\t\t', '+++ b/q\t\t', '@@ -1 +1 @@', '-x', '+y'))
+  expect([f.oldPath, f.newPath]).toEqual(['q\t', 'q\t'])
+})
+
+it('splits an unquoted header with spaces at the equal halves, even around " b/"', () => {
+  expect(one(d('diff --git a/m s.sh b/m s.sh', 'old mode 100644', 'new mode 100755'))).toMatchObject({ oldPath: 'm s.sh', newPath: 'm s.sh' })
+  expect(one(d('diff --git a/x b/y b/x b/y', 'old mode 100644', 'new mode 100755'))).toMatchObject({ oldPath: 'x b/y', newPath: 'x b/y' })
+})
+
+it('does not guess the paths of a header whose halves differ and carries no other source', () => {
+  expect(one(d('diff --git a/one b/two', 'index 1..2 100644'))).toMatchObject({ oldPath: '', newPath: '' })
 })

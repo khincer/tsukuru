@@ -30,9 +30,47 @@ export interface DiffFile {
   partial: boolean
 }
 
-// Stub until batch 1.4 (C-quoted paths).
+const ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 }
+const utf8 = new TextEncoder()
+
+/** Undoes git's C-style quoting (`core.quotePath`): `\ooo` octal bytes are UTF-8. Unquoted input is returned as is. */
 export function unquotePath(p: string): string {
-  return p
+  if (p.length < 2 || !p.startsWith('"') || !p.endsWith('"')) return p
+  const bytes: number[] = []
+  const chars = Array.from(p.slice(1, -1)) // by code point
+  for (let i = 0; i < chars.length; i++) {
+    const c = chars[i]!
+    const octal = c === '\\' ? /^[0-7]{1,3}/.exec(chars.slice(i + 1, i + 4).join('')) : null
+    if (octal) {
+      bytes.push(parseInt(octal[0], 8) & 0xff)
+      i += octal[0].length
+    } else if (c === '\\' && ESCAPES[chars[i + 1] ?? ''] !== undefined) {
+      bytes.push(ESCAPES[chars[++i]!]!)
+    } else {
+      bytes.push(...utf8.encode(c))
+    }
+  }
+  return new TextDecoder('utf-8').decode(Uint8Array.from(bytes))
+}
+
+// Both paths of a `diff --git` line, or '' for each when they cannot be told apart (the other header
+// lines, which run later, then decide).
+function headerPaths(rest: string): [string, string] {
+  if (rest.startsWith('"')) {
+    const m = /^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/.exec(rest)
+    if (m) return [unquotePath(m[1]!).replace(/^a\//, ''), unquotePath(m[2]!).replace(/^b\//, '')]
+  } else if (rest.length % 2 === 1) {
+    // `a/P b/P`: the halves are equal, so a space or " b/" inside P is not ambiguous.
+    const path = rest.slice(2, 2 + (rest.length - 5) / 2)
+    if (rest === `a/${path} b/${path}`) return [path, path]
+  }
+  return ['', '']
+}
+
+// `---`/`+++` value: one trailing TAB (added for paths with a space) is dropped, then unquoted and stripped.
+function sidePath(value: string, prefix: 'a/' | 'b/'): string {
+  const p = unquotePath(value.replace(/\t$/, ''))
+  return p === '/dev/null' ? '' : p.startsWith(prefix) ? p.slice(2) : p
 }
 
 const newFile = (): DiffFile => ({
@@ -90,10 +128,9 @@ export function parseDiff(text: string, truncated = false): DiffFile[] {
     if (row.startsWith('diff --git ')) {
       cur = newFile()
       raw = false
-      const half = row.slice('diff --git '.length)
-      const mid = (half.length - 1) / 2
-      cur.oldPath = half.slice(2, mid)
-      cur.newPath = half.slice(mid + 3)
+      const [oldPath, newPath] = headerPaths(row.slice('diff --git '.length))
+      cur.oldPath = oldPath
+      cur.newPath = newPath
       files.push(cur)
       hunk = undefined
       last = undefined
@@ -118,7 +155,19 @@ export function parseDiff(text: string, truncated = false): DiffFile[] {
       newLeft = m[2] === undefined ? 1 : Number(m[2])
     } else if (row[0] === '\\') {
       if (last) last.noEol = true
-    } else if (!/^(---|\+\+\+) /.test(row)) {
+    } else if (row.startsWith('--- ')) {
+      cur.oldPath = sidePath(row.slice(4), 'a/')
+      if (cur.oldPath === '') cur.kind = 'added'
+    } else if (row.startsWith('+++ ')) {
+      cur.newPath = sidePath(row.slice(4), 'b/')
+      if (cur.newPath === '') cur.kind = 'deleted'
+    } else if (row.startsWith('new file mode ')) {
+      cur.kind = 'added'
+      cur.oldPath = ''
+    } else if (row.startsWith('deleted file mode ')) {
+      cur.kind = 'deleted'
+      cur.newPath = ''
+    } else {
       cur.lines.push({ kind: 'other', text: row })
     }
   }
