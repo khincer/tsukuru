@@ -1090,3 +1090,123 @@ it('#/activity marks only the Activity item current', async () => {
   await waitFor(() => expect(within(nav).getByRole('link', { name: 'Activity' })).toHaveAttribute('aria-current', 'page'))
   expect(within(nav).getAllByRole('link').filter((a) => a.hasAttribute('aria-current'))).toHaveLength(1)
 })
+
+// --- the project command list --------------------------------------------------------
+
+// A command step as the Node streams it. The envelope project_id is whatever the Node had (often
+// nothing), which is why the project screen must not scope by it.
+const step = (seq: number, commandId: string, sessionId: string, state: string, envProject = '') =>
+  JSON.stringify({
+    seq,
+    ts: `2026-01-01T00:00:${String(seq).padStart(2, '0')}Z`,
+    type: 'command.transitioned',
+    session_id: sessionId,
+    project_id: envProject,
+    payload: { command_id: commandId, kind: 'reply_permission', state, permission_id: 'per_1', reply: 'once' },
+  })
+
+// Two projects: p1 holds s1 and s2, p2 holds s3.
+const twoProjects = () =>
+  snap(0, [
+    one(),
+    one({ id: 's2', title: 'second' }),
+    one({ id: 's3', project_id: 'p2', title: 'billing work' }),
+  ])
+
+it('a project lists the commands of its held sessions, each linking to its session', async () => {
+  const { sockets } = boot(twoProjects(), approvalsRes(0), approvalsRes(9), approvalsRes(9), approvalsRes(9))
+  history.replaceState(null, '', '/#/projects/p1')
+  render(<App />)
+  await loaded()
+
+  await fold(
+    lastSocket(sockets),
+    step(1, 'cmd-1', 's1', 'REQUESTED'),
+    step(2, 'cmd-1', 's1', 'SUCCEEDED'),
+    step(3, 'cmd-2', 's2', 'REQUESTED'),
+    step(4, 'cmd-3', 's3', 'REQUESTED'),
+  )
+
+  const main = screen.getByRole('main')
+  expect(within(main).getByRole('heading', { level: 3, name: 'Commands' })).toBeInTheDocument()
+  const rows = main.querySelectorAll('li[data-command]')
+  expect([...rows].map((r) => r.getAttribute('data-command'))).toEqual(['cmd-1', 'cmd-2'])
+  const hrefs = [...rows].map((r) => r.querySelector('a')?.getAttribute('href'))
+  expect(hrefs).toEqual(['#/sessions/s1', '#/sessions/s2'])
+  expect(main.querySelector('[data-command="cmd-3"]')).toBeNull()
+})
+
+it('a command whose envelope project_id is empty still lists under its held session project', async () => {
+  const { sockets } = boot(twoProjects(), approvalsRes(0), approvalsRes(9))
+  history.replaceState(null, '', '/#/projects/p1')
+  render(<App />)
+  await loaded()
+
+  await fold(lastSocket(sockets), step(1, 'cmd-1', 's1', 'REQUESTED', ''))
+
+  const row = screen.getByRole('main').querySelector('li[data-command="cmd-1"]')
+  expect(row).not.toBeNull()
+  expect(row?.querySelector('a')).toHaveAttribute('href', '#/sessions/s1')
+})
+
+it('an envelope project_id naming another project does not move a command out of its held session project', async () => {
+  const { sockets } = boot(twoProjects(), approvalsRes(0), approvalsRes(9))
+  history.replaceState(null, '', '/#/projects/p1')
+  render(<App />)
+  await loaded()
+
+  await fold(lastSocket(sockets), step(1, 'cmd-1', 's1', 'REQUESTED', 'p2'))
+
+  expect(screen.getByRole('main').querySelector('li[data-command="cmd-1"]')).not.toBeNull()
+})
+
+it('a project with no commands shows the empty state under Commands', async () => {
+  boot(twoProjects(), approvalsRes(0))
+  history.replaceState(null, '', '/#/projects/p2')
+  render(<App />)
+  await loaded()
+
+  const main = screen.getByRole('main')
+  expect(within(main).getByRole('heading', { level: 3, name: 'Commands' })).toBeInTheDocument()
+  expect(within(main).getByText('No commands yet.')).toBeInTheDocument()
+  expect(main.querySelectorAll('li[data-command]')).toHaveLength(0)
+})
+
+it('the single-project index lists the commands too', async () => {
+  const { sockets } = boot(snap(0, [one()]), approvalsRes(0), approvalsRes(9))
+  render(<App />)
+  await loaded()
+
+  await fold(lastSocket(sockets), step(1, 'cmd-1', 's1', 'REQUESTED'))
+
+  const main = screen.getByRole('main')
+  expect(within(main).getByRole('heading', { level: 3, name: 'Commands' })).toBeInTheDocument()
+  expect(main.querySelector('li[data-command="cmd-1"] a')).toHaveAttribute('href', '#/sessions/s1')
+})
+
+it('route focus stays on the project h2, not on the Commands h3', async () => {
+  boot(twoProjects(), approvalsRes(0))
+  render(<App />)
+  await loaded()
+
+  await goto('#/projects/p1')
+
+  const h3 = screen.getByRole('heading', { level: 3, name: 'Commands' })
+  expect(document.activeElement?.tagName).toBe('H2')
+  expect(document.activeElement).toHaveTextContent('p1')
+  expect(h3).not.toHaveFocus()
+})
+
+it('command rows add no request beyond the snapshot and approvals reads', async () => {
+  const { calls, sockets } = boot(twoProjects(), approvalsRes(0), approvalsRes(9), approvalsRes(9))
+  history.replaceState(null, '', '/#/projects/p1')
+  render(<App />)
+  await loaded()
+
+  await fold(lastSocket(sockets), step(1, 'cmd-1', 's1', 'REQUESTED'), step(2, 'cmd-1', 's1', 'FAILED'))
+  await goto('#/sessions/s1')
+
+  expect(screen.getByRole('main').querySelector('li[data-command="cmd-1"]')).not.toBeNull()
+  expect(calls.length).toBeGreaterThanOrEqual(2)
+  for (const c of calls) expect(['/api/v1/sessions', '/api/v1/approvals?state=pending']).toContain(c.url)
+})

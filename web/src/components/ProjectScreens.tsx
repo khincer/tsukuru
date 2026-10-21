@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import type { components } from '../api/schema'
 import { projectHref, sessionHref } from '../route'
 
@@ -81,11 +82,13 @@ export function ProjectScreen({
   status,
   approvals,
   showRoot = false,
+  children,
 }: {
   project: Project
   status: Record<string, { value: string }>
   approvals: Approval[]
   showRoot?: boolean
+  children?: ReactNode
 }) {
   // The Node owns the pending rule, so this only counts what the snapshot says: nothing is derived
   // from the events that may have changed it.
@@ -116,6 +119,7 @@ export function ProjectScreen({
           </li>
         ))}
       </ul>
+      {children}
     </section>
   )
 }
