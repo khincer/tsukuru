@@ -969,6 +969,88 @@ it('changes: the diff is text, never markup', async () => {
   expect((globalThis as Record<string, unknown>).__pwnedPath).toBeUndefined()
 })
 
+it('changes: markup inside a hunk, and in a path, stays text', async () => {
+  boot(
+    json(200, tree({
+      files: [{ path: 'h.html', status: 'M' }],
+      diff:
+        'diff --git a/h.html b/h.html\n--- a/h.html\n+++ b/h.html\n@@ -1 +1 @@\n-<b>\n' +
+        '+<img src=x onerror="globalThis.__pwnedHunk=1"><script>globalThis.__pwnedHunk=2</script>\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(document.querySelector('ins')).toBeTruthy())
+  expect(document.querySelector('ins')?.textContent).toBe(
+    '+<img src=x onerror="globalThis.__pwnedHunk=1"><script>globalThis.__pwnedHunk=2</script>',
+  )
+  expect(document.querySelector('del')?.textContent).toBe('-<b>')
+  expect(document.querySelector('img, script, b')).toBeNull()
+  expect((globalThis as Record<string, unknown>).__pwnedHunk).toBeUndefined()
+})
+
+it('changes: a failed refresh keeps the file sections, and the next success replaces them', async () => {
+  boot(
+    json(200, tree({
+      files: [{ path: 'a.ts', status: 'M' }],
+      diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-one\n+two\n',
+    })),
+    json(502, { error: { code: 'provider_error', message: 'provider call failed' } }),
+    json(200, tree({
+      files: [{ path: 'b.ts', status: 'M' }],
+      diff: 'diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-three\n+four\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(document.querySelector('ins')?.textContent).toBe('+two'))
+
+  await userEvent.click(screen.getByRole('button', { name: /refresh/i }))
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('provider call failed'))
+  expect(document.querySelector('ins')?.textContent).toBe('+two')
+  expect(document.querySelector<HTMLDetailsElement>('details details')?.open).toBe(true)
+
+  await userEvent.click(screen.getByRole('button', { name: /refresh/i }))
+  await waitFor(() => expect(document.querySelector('ins')?.textContent).toBe('+four'))
+  expect(document.querySelector('del')?.textContent).toBe('-three')
+  expect(screen.queryByText('-one')).toBeNull()
+  expect(document.querySelectorAll('details details')).toHaveLength(1)
+})
+
+it('changes: a quoted porcelain path joins its diff section, and the section takes that row\'s code', async () => {
+  // porcelain quotes a path with a space or a non-ASCII byte; the diff header does not (the space) or
+  // quotes it differently, so the join is on the unquoted path
+  boot(
+    json(200, tree({
+      files: [{ path: '"a b.txt"', status: 'M' }, { path: '"caf\\303\\251.txt"', status: 'A' }],
+      diff:
+        'diff --git a/a b.txt b/a b.txt\n--- a/a b.txt\t\n+++ b/a b.txt\t\n@@ -1 +1 @@\n-x\n+y\n' +
+        'diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n+++ "b/caf\\303\\251.txt"\n@@ -1 +1 @@\n-p\n+q\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  const panel = screen.getByText('Changes').closest('details') as HTMLElement
+  await waitFor(() => expect(panel.querySelectorAll('details details')).toHaveLength(2))
+
+  expect(within(panel).queryByText(/no unstaged diff|not in the shown diff/)).toBeNull()
+  expect(section(panel, 0).querySelector('summary')?.textContent).toBe('Ma b.txt+1 -1')
+  expect(section(panel, 1).querySelector('summary')?.textContent).toBe('Acafé.txt+1 -1')
+})
+
+it('changes: a directory that is not a work tree shows no sections even when a diff came with it', async () => {
+  boot(
+    json(200, tree({
+      not_git_repo: true,
+      diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-x\n+y\n',
+    })),
+  )
+  render(<ChangesTab session={S1} />)
+  await openChanges()
+  await waitFor(() => expect(screen.getByText(/not a git repository/i)).toBeTruthy())
+  expect(document.querySelector('details details, ins, del')).toBeNull()
+})
+
 it('changes: switching sessions re-reads the new tree', async () => {
   const first = boot(json(200, tree({ files: [{ path: 's1.txt', status: ' M' }] })))
   const { rerender } = render(<ChangesTab session={S1} />)
