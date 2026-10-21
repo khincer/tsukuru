@@ -36,6 +36,18 @@ describe('parseRoute', () => {
   })
 })
 
+describe('approvals route', () => {
+  it('reads #/approvals and nothing longer', () => {
+    expect(parseRoute('#/approvals')).toEqual({ name: 'approvals' })
+    expect(parseRoute('#/approvals/x')).toEqual({ name: 'notfound' })
+    expect(parseRoute('#/approvals/')).toEqual({ name: 'notfound' })
+  })
+
+  it('leaves #/activity unrouted until the activity screen exists', () => {
+    expect(parseRoute('#/activity')).toEqual({ name: 'notfound' })
+  })
+})
+
 describe('hrefs', () => {
   it('round-trips an id through the parser', () => {
     for (const id of ['p1', 'a/b', 'a b', 'ses_x-1']) {

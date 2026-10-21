@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from 'react'
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
 import { api, type GitStatus, type Reply, type ReplyResponse } from '../api/client'
 import type { components } from '../api/schema'
 import { projectHref } from '../route'
@@ -194,16 +194,19 @@ export function replyNote(state: CommandState, reason?: string): ReplyNote {
 
 // --- the approval card ----------------------------------------------------------------------
 
-function Approvals({
+export function Approvals({
   rows,
   session,
   events,
   refetch,
+  title,
 }: {
   rows: Approval[]
   session: Session
   events: Event[]
   refetch: () => void
+  /** A heading for the group, rendered only while the group itself renders (the inbox uses it). */
+  title?: ReactNode
 }) {
   // One answer in flight for the whole screen: the operator should never be halfway through two
   // decisions, and a second click is not a second request.
@@ -221,7 +224,10 @@ function Approvals({
       .map((e) => e.payload.permission_id),
   )
 
-  if (rows.length === 0 && Object.keys(notes).length === 0) return null
+  // Only the notes still worth saying decide whether the group renders: a settled one is hidden, and an
+  // empty group would leave its title standing alone.
+  const shown = Object.entries(notes).filter(([permissionId]) => !settled.has(permissionId))
+  if (rows.length === 0 && shown.length === 0) return null
 
   async function answer(permissionId: string, reply: Reply): Promise<void> {
     if (busy !== null) return
@@ -246,6 +252,7 @@ function Approvals({
 
   return (
     <div className="approvals">
+      {title !== undefined ? <h3 className="approvals-title">{title}</h3> : null}
       {rows.map((approval) => (
         <ApprovalCard
           key={approval.permission_id}
@@ -255,20 +262,18 @@ function Approvals({
           onReply={(reply) => void answer(approval.permission_id, reply)}
         />
       ))}
-      {Object.entries(notes)
-        .filter(([permissionId]) => !settled.has(permissionId))
-        .map(([permissionId, note]) => (
-          <p
-            key={permissionId}
-            className="approval-note"
-            data-tone={note.tone}
-            role={note.tone === 'error' ? 'alert' : undefined}
-          >
-            {/* The rule may be gone by now, so the note says which answer it is about. */}
-            <span className="approval-note-id">{permissionId}</span>
-            {note.text}
-          </p>
-        ))}
+      {shown.map(([permissionId, note]) => (
+        <p
+          key={permissionId}
+          className="approval-note"
+          data-tone={note.tone}
+          role={note.tone === 'error' ? 'alert' : undefined}
+        >
+          {/* The rule may be gone by now, so the note says which answer it is about. */}
+          <span className="approval-note-id">{permissionId}</span>
+          {note.text}
+        </p>
+      ))}
     </div>
   )
 }

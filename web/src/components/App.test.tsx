@@ -773,7 +773,7 @@ it('one project: the sessions list shows directly, with no project list and no P
   expect(await screen.findByText('i18n work')).toBeInTheDocument()
   expect(screen.getByText('src/web')).toBeInTheDocument()
   expect(projectLinks()).toHaveLength(0)
-  expect(screen.queryByText(/^Projects$/)).toBeNull()
+  expect(within(screen.getByRole('main')).queryByText(/^Projects$/)).toBeNull()
 })
 
 it('two projects: a list of 2, and selecting one navigates to #/projects/{id}', async () => {
@@ -781,7 +781,7 @@ it('two projects: a list of 2, and selecting one navigates to #/projects/{id}', 
   const u = userEvent.setup()
   render(<App />)
 
-  const links = await screen.findAllByRole('link')
+  const links = within(await screen.findByRole('main')).getAllByRole('link')
   expect(links.map((a) => a.getAttribute('href'))).toEqual(['#/projects/p1', '#/projects/p2'])
   // the index names projects, it does not list their sessions
   expect(screen.queryByText('billing work')).toBeNull()
@@ -805,7 +805,7 @@ it.each(['#/sessions/nope', '#/projects/nope', '#/zzz'])('%s is not found and li
   history.replaceState(null, '', `/${hash}`)
   render(<App />)
 
-  expect(await screen.findByRole('link', { name: /projects/i })).toHaveAttribute('href', '#/')
+  expect(await within(screen.getByRole('main')).findByRole('link', { name: /projects/i })).toHaveAttribute('href', '#/')
   expect(screen.queryByText('i18n work')).toBeNull()
 })
 
@@ -950,4 +950,119 @@ it('a frame right after the snapshot commits is matched against that snapshot', 
   await act(async () => {})
 
   expect(calls.map((c) => c.url)).toEqual(['/api/v1/sessions', '/api/v1/approvals?state=pending'])
+})
+// --- the shell: landmarks, focus, the pending count ----------------------------------------
+
+// A hash change is delivered on a later task, like a real navigation.
+async function goto(hash: string): Promise<void> {
+  location.hash = hash
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0))
+  })
+}
+
+const loaded = () => waitFor(() => expect(screen.queryByText('Loading')).toBeNull())
+
+it.each(['#/', '#/approvals', '#/sessions/s1', '#/nope'])(
+  '%s has exactly one banner, one Primary navigation and one main',
+  async (hash) => {
+    boot(snap(0, [one()]), approvalsRes(0))
+    history.replaceState(null, '', `/${hash}`)
+    render(<App />)
+    await loaded()
+
+    expect(screen.getAllByRole('banner')).toHaveLength(1)
+    expect(screen.getAllByRole('navigation')).toHaveLength(1)
+    expect(screen.getByRole('navigation', { name: 'Primary' })).toBeInTheDocument()
+    expect(screen.getAllByRole('main')).toHaveLength(1)
+  },
+)
+
+it('the token prompt has no navigation and calls nothing', () => {
+  const calls = stubQueuedFetch()
+  render(<App />)
+
+  expect(screen.getByLabelText(PROMPT)).toBeInTheDocument()
+  expect(screen.queryByRole('navigation')).toBeNull()
+  expect(calls).toHaveLength(0)
+})
+
+it('does not move focus on first load', async () => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  history.replaceState(null, '', '/#/approvals')
+  render(<App />)
+  await loaded()
+
+  expect(document.activeElement).toBe(document.body)
+})
+
+it('a route change to a screen with a heading focuses that h2', async () => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  render(<App />)
+  await loaded()
+
+  await goto('#/approvals')
+
+  expect(screen.getByRole('heading', { level: 2, name: 'Approvals' })).toHaveFocus()
+})
+
+it('a route change to a screen without a heading focuses main', async () => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  render(<App />)
+  await loaded()
+
+  await goto('#/nope')
+
+  expect(screen.getByRole('main')).toHaveFocus()
+})
+
+it('a refetch or an event keeps focus where it is', async () => {
+  const { sockets } = boot(snap(0, [one()]), approvalsRes(0), approvalsRes(1, 1))
+  render(<App />)
+  await loaded()
+  await goto('#/approvals')
+  // the operator has moved on to another control; data arriving must not pull focus back
+  const signOut = screen.getByRole('button', { name: /sign out/i })
+  act(() => signOut.focus())
+
+  await fold(lastSocket(sockets), asked(1))
+  await screen.findByText('per_0')
+
+  expect(signOut).toHaveFocus()
+})
+
+it('the nav count is the snapshot size, live, and counts approvals of sessions not loaded yet', async () => {
+  const { sockets } = boot(snap(0, [one()]), approvalsFor(0, 's9', 2), approvalsFor(1, 's9', 1))
+  render(<App />)
+
+  expect(await screen.findByRole('link', { name: 'Approvals (2)' })).toHaveAttribute('href', '#/approvals')
+
+  await fold(lastSocket(sockets), asked(1))
+
+  expect(await screen.findByRole('link', { name: 'Approvals (1)' })).toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: 'Approvals (2)' })).toBeNull()
+})
+
+it('the approvals route renders the inbox and marks only Approvals current', async () => {
+  boot(snap(0, [one()]), approvalsFor(0, 's1', 1))
+  history.replaceState(null, '', '/#/approvals')
+  render(<App />)
+
+  const main = screen.getByRole('main')
+  expect(await within(main).findByRole('heading', { level: 2, name: 'Approvals' })).toBeInTheDocument()
+  expect(within(main).getByRole('button', { name: 'Approve' })).toBeInTheDocument()
+  const nav = screen.getByRole('navigation', { name: 'Primary' })
+  expect(within(nav).getByRole('link', { name: 'Approvals (1)' })).toHaveAttribute('aria-current', 'page')
+  expect(within(nav).getByRole('link', { name: 'Projects' })).not.toHaveAttribute('aria-current')
+})
+
+it('#/activity is not routed yet: not found, a way back, and no Activity item', async () => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  history.replaceState(null, '', '/#/activity')
+  render(<App />)
+
+  const main = screen.getByRole('main')
+  expect(await within(main).findByText('That address holds nothing.')).toBeInTheDocument()
+  expect(within(main).getByRole('link', { name: /projects/i })).toHaveAttribute('href', '#/')
+  expect(screen.queryByRole('link', { name: 'Activity' })).toBeNull()
 })
