@@ -1036,6 +1036,9 @@ it('changes: a quoted porcelain path joins its diff section, and the section tak
   expect(within(panel).queryByText(/no unstaged diff|not in the shown diff/)).toBeNull()
   expect(section(panel, 0).querySelector('summary')?.textContent).toBe('Ma b.txt+1 -1')
   expect(section(panel, 1).querySelector('summary')?.textContent).toBe('Acafé.txt+1 -1')
+  // the file list names a path the way its section does, not in git's quoting
+  const listed = Array.from(panel.querySelectorAll('.changes-files .changes-path')).map((n) => n.textContent)
+  expect(listed).toEqual(['a b.txt', 'café.txt'])
 })
 
 it('changes: a directory that is not a work tree shows no sections even when a diff came with it', async () => {

@@ -634,7 +634,7 @@ export function ChangesTab({ session }: { session: Session }) {
                   {/* The porcelain code and the path, both as text: a work tree can hold a file named
                       like markup, and this is the one place a repository names itself. */}
                   <span className="changes-code">{f.status}</span>
-                  <span className="changes-path">{f.path}</span>
+                  <span className="changes-path">{unquotePath(f.path)}</span>
                   {sectioned.has(unquotePath(f.path)) ? null : (
                     <span className="changes-note">
                       {tree.truncated ? 'not in the shown diff' : 'no unstaged diff (staged or untracked)'}
