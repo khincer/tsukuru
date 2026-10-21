@@ -522,7 +522,7 @@ body {
 
 /* The work tree, folded away until asked for: a summary line, the changed paths, the diff. */
 .changes {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
   padding-top: 12px;
 }
 
