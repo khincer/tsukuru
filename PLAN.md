@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-21 against `origin/main` (`1f9f31c`).
+Last reviewed: 2026-10-21 against `origin/main` (`6e595ad`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +9,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `1f9f31c`, PRs #1–#39 merged |
+| `origin/main` | `6e595ad`, PRs #1–#42 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
-| Web tests (Vitest, 328 tests) | pass |
+| Web tests (Vitest, 375 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -314,6 +314,23 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   0 warnings) for each and for the whole change; checked live at 1280 px and 375 px.
 - Open: the trace renders the whole log (no cap); its layout has no automated test.
 
+### Phase 3, slice 3 — `p3-diff-view` (shipped, PRs #41–#42)
+
+- The Changes tab shows one section per changed file, open by default: the path (renames as
+  `old -> new`), a `+a -r` count, and the hunks with added and removed lines in muted green and
+  rust tints. Every state says what it is: binary, mode change, pure rename, a missing newline at
+  end of file, a CRLF `␍` marker, and the point where a truncated diff was cut.
+- Built only from the existing git payload. #41: the pure parser `parseDiff`/`unquotePath` in
+  `web/src/state/diff.ts` (git's C-quoted paths decoded, combined diffs kept as raw lines). #42:
+  the sections in `SessionScreen.tsx`; the raw `diff_stat` block is gone and the file list shows
+  decoded paths. No Node, API or schema change.
+- User decisions (2026-10-21): staged and untracked files are labelled "no unstaged diff" in the
+  list; files open by default; drop `diff_stat`; muted tints; renames as `old -> new`. Verify PASS
+  with one warning (spec wording, fixed at archive); checked live at 1280 px and 375 px.
+- Open, follow-ups: the Node should diff against `HEAD` so staged changes show a diff;
+  `parsePorcelain` trims the status code (`node/internal/api/handlers.go`), which contradicts
+  `openapi.yaml` (`" M"`), so the client must not parse the raw `status` field.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -393,8 +410,8 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 |---|---|---|---|
 | 1 | ~~`p3-desktop-shell-layout`~~ | shipped (see Done, PRs #35–#36) | — |
 | 2 | ~~`p3-event-timeline`~~ | shipped (see Done, PRs #38–#39) | — |
-| 3 | `p3-diff-view` | per-file unified diff rendered from the existing git payload, text only | next; no endpoint change |
-| 4 | `p3-devices-settings` | devices list and revoke UI, plus a read-only, secret-free effective config endpoint | small API addition |
+| 3 | ~~`p3-diff-view`~~ | shipped (see Done, PRs #41–#42) | — |
+| 4 | `p3-devices-settings` | devices list and revoke UI, plus a read-only, secret-free effective config endpoint | next; small API addition |
 | 5 | `p3-transcripts` | provider `Messages` contract, OpenCode adapter and fake, REST, web view | largest; needs a live OpenCode shape check first |
 | 6 | `p3-native-pwa` or `p3-native-shell` | only if a native shell is wanted | depends on the user's shell decision |
 
