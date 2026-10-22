@@ -56,7 +56,8 @@ function stubApi(devices: Dev[] | Response | Promise<Response>, { node = json(20
   return calls
 }
 
-const show = () => render(<SettingsScreen onSignOut={async () => {}} />)
+const show = (props: { onSignOut?: () => Promise<void>; signingOut?: boolean } = {}) =>
+  render(<SettingsScreen onSignOut={props.onSignOut ?? (async () => {})} signingOut={props.signingOut ?? false} />)
 
 it('shows the Settings title and the node id, version and start time as text', async () => {
   const calls = stubApi([])
@@ -264,6 +265,43 @@ it('a failed revoke shows the error text and the row stays active', async () => 
   expect(btn(rowOf('device B'), 'Revoke')).toBeEnabled()
   expect(screen.queryByText(/^Revoked /)).toBeNull()
   expect(screen.queryByRole('status')).toBeNull()
+})
+
+it('revoking the current device goes through onSignOut once and sends no DELETE itself', async () => {
+  const onSignOut = vi.fn(async () => {})
+  const calls = stubApi([dev('B', { current: true }), dev('C')])
+  const u = userEvent.setup()
+  show({ onSignOut })
+  await screen.findByText('device B')
+  await u.click(btn(rowOf('device B'), 'Revoke'))
+  expect(onSignOut).not.toHaveBeenCalled()
+  await u.click(btn(rowOf('device B'), 'Confirm'))
+  expect(onSignOut).toHaveBeenCalledTimes(1)
+  expect(deletes(calls)).toEqual([])
+})
+
+it('revoking another device never calls onSignOut', async () => {
+  const onSignOut = vi.fn(async () => {})
+  stubApi([dev('B', { current: true }), dev('C')], {
+    del: () => new Response(null, { status: 204 }),
+    afterDelete: [dev('B', { current: true }), dev('C', { revoked_at: revokedB })],
+  })
+  const u = userEvent.setup()
+  show({ onSignOut })
+  await screen.findByText('device C')
+  await u.click(btn(rowOf('device C'), 'Revoke'))
+  await u.click(btn(rowOf('device C'), 'Confirm'))
+  expect(await screen.findByRole('status')).toHaveTextContent('Revoked.')
+  expect(onSignOut).not.toHaveBeenCalled()
+})
+
+it('disables every Revoke while a sign-out is in flight', async () => {
+  stubApi([dev('B', { current: true }), dev('C')])
+  show({ signingOut: true })
+  await screen.findByText('device B')
+  const buttons = screen.getAllByRole('button', { name: 'Revoke' })
+  expect(buttons).toHaveLength(2)
+  for (const b of buttons) expect(b).toBeDisabled()
 })
 
 it('shows an unparseable timestamp as the raw text', async () => {

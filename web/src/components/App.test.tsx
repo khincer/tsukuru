@@ -1241,3 +1241,60 @@ it('renders Settings while the sessions snapshot is still pending, with no Loadi
   expect(screen.queryByText('Loading')).toBeNull()
   expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page')
 })
+
+// Settings is the second door to the same sign-out: it must behave like the bar button.
+function stubSettingsApp(del: Response | Promise<Response>) {
+  const calls: Array<[string, string]> = []
+  const devices = [
+    { id: 'd1', name: 'laptop', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: true },
+    { id: 'd2', name: 'phone', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: false },
+  ]
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET'
+      calls.push([method, url])
+      if (method === 'DELETE') return del
+      if (url === '/api/v1/auth/devices') return json(200, devices)
+      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z' })
+      if (url === '/api/v1/sessions') return sessionsRes(0)
+      return approvalsRes(0)
+    }),
+  )
+  stubWebSocket()
+  withCredential()
+  history.replaceState(null, '', '/#/settings')
+  return calls
+}
+
+it('revoking the current device from Settings signs out cleanly: one DELETE, no RESTARTED notice', async () => {
+  const calls = stubSettingsApp(noContent())
+  const u = userEvent.setup()
+  render(<App />)
+
+  const row = (await screen.findByText('laptop')).closest('li') as HTMLElement
+  await u.click(within(row).getByRole('button', { name: 'Revoke' }))
+  await u.click(within(row).getByRole('button', { name: 'Confirm' }))
+
+  await screen.findByLabelText(PROMPT)
+  expect(calls.filter(([m]) => m === 'DELETE')).toEqual([['DELETE', '/api/v1/auth/devices/d1']])
+  expect(screen.queryByText(RESTARTED)).toBeNull()
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('while the current device is being revoked, every Revoke and the bar Sign out are disabled', async () => {
+  const revoke = gate204()
+  stubSettingsApp(revoke.promise)
+  const u = userEvent.setup()
+  render(<App />)
+
+  const row = (await screen.findByText('laptop')).closest('li') as HTMLElement
+  const other = (await screen.findByText('phone')).closest('li') as HTMLElement
+  await u.click(within(row).getByRole('button', { name: 'Revoke' }))
+  await u.click(within(row).getByRole('button', { name: 'Confirm' }))
+
+  await waitFor(() => expect(within(other).getByRole('button', { name: 'Revoke' })).toBeDisabled())
+  expect(screen.getByRole('button', { name: /sign out/i })).toBeDisabled()
+  await openGate(() => revoke.open())
+  await screen.findByLabelText(PROMPT)
+})

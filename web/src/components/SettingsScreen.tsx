@@ -11,7 +11,13 @@ function when(ts: string): string {
 // Screen-local state on purpose: devices and node info are not in the event stream, so nothing here
 // is lifted into the Shell. The Shell's "a screen must never take its own second snapshot" rule is
 // about sessions and approvals only.
-export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Promise<void> }) {
+export function SettingsScreen({
+  onSignOut,
+  signingOut,
+}: {
+  onSignOut: () => Promise<void>
+  signingOut: boolean
+}) {
   const [node, setNode] = useState<NodeInfo | null>(null)
   const [nodeError, setNodeError] = useState<string | null>(null)
   // No answer and no failure yet means a read is in flight (the ChangesTab pattern).
@@ -63,6 +69,7 @@ export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Pro
     }
   }, [nonce])
 
+  const locked = busy || signingOut
   const open = (id: string) => {
     setConfirming(id)
     setFocusBack(null)
@@ -73,7 +80,14 @@ export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Pro
     setConfirming(null)
     setFocusBack(id)
   }
-  const confirm = (id: string) => {
+  const confirm = (d: Device) => {
+    // The current device is revoked by the Shell's sign-out, which also clears the stores and
+    // shows the clean notice; the screen never sends that DELETE itself.
+    if (d.current) {
+      void onSignOut()
+      return
+    }
+    const id = d.id
     setBusy(true)
     api
       .revoke(id)
@@ -128,19 +142,19 @@ export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Pro
                     key="confirm"
                     className="device-actions"
                     onKeyDown={(e) => {
-                      if (e.key === 'Escape' && !busy) cancel(d.id)
+                      if (e.key === 'Escape' && !locked) cancel(d.id)
                     }}
                   >
-                    <button className="action" disabled={busy} onClick={() => confirm(d.id)}>
+                    <button className="action" disabled={locked} onClick={() => confirm(d)}>
                       Confirm
                     </button>
-                    <button className="quiet" autoFocus disabled={busy} onClick={() => cancel(d.id)}>
+                    <button className="quiet" autoFocus disabled={locked} onClick={() => cancel(d.id)}>
                       Cancel
                     </button>
                   </div>
                 ) : (
                   <div key="idle" className="device-actions">
-                    <button className="quiet" autoFocus={focusBack === d.id} disabled={busy} onClick={() => open(d.id)}>
+                    <button className="quiet" autoFocus={focusBack === d.id} disabled={locked} onClick={() => open(d.id)}>
                       Revoke
                     </button>
                   </div>

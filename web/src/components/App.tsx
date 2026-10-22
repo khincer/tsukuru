@@ -242,6 +242,7 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
           loaded={loaded}
           refetch={() => void loaders.approvals()}
           onSignOut={beginSignOut}
+          signingOut={signingOut}
         />
         <p className="meta">
           sessions {state.sessions.length} · approvals {state.approvals.length} · events{' '}
@@ -261,16 +262,18 @@ function Screens({
   loaded,
   refetch,
   onSignOut,
+  signingOut,
 }: {
   route: Route
   state: State
   loaded: boolean
   refetch: () => void
   onSignOut: () => Promise<void>
+  signingOut: boolean
 }) {
   // Settings reads its own data (devices and node info are not in the event stream), so it must not
   // wait on the sessions gate below.
-  if (route.name === 'settings') return <SettingsScreen onSignOut={onSignOut} />
+  if (route.name === 'settings') return <SettingsScreen onSignOut={onSignOut} signingOut={signingOut} />
   // Nothing here can be answered before the sessions land, not even "not found": saying so early
   // would be a guess that a real session may contradict a tick later.
   if (!loaded) return <p className="meta">Loading</p>
