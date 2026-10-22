@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-22 against `origin/main` (`4be5946`).
+Last reviewed: 2026-10-22 against `origin/main` (`010daee`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,7 +9,7 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `4be5946`, PRs #1–#45 merged |
+| `origin/main` | `010daee`, PRs #1–#47 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
 | Web tests (Vitest, 400 tests) | pass |
@@ -358,6 +358,27 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   restarted" (an existing race); `design.md` §8's mobile list omits Settings; the node card shows
   `started_at` as raw ISO text.
 
+### Phase 3, slice 5 — `p3-opencode-v2-gate` (shipped, PR #47)
+
+- A live check against OpenCode 2.0.29 (2026-10-22, existing sessions only, nothing created)
+  showed every v1 route the adapter uses (`/global/health`, `/session`, `/event`, `/permission`,
+  `/session/{id}/message`, `/session/status`) answers 200 with the web UI's HTML page. The v2 API
+  lives under `/api/*` behind Basic `opencode:<server password>` (generated at startup), with
+  `{data, cursor}` paging and a flat message union on `type`. Record: Engram #1093.
+- The adapter's version check had only a minimum, and on 2.x the health call failed with an
+  opaque JSON decode error. Now `versionOK` has an exclusive `MaxVersion = "2.0.0"`, and
+  `client.Health` decodes the reply itself: a body that is not 1.x health JSON with a version is
+  refused with one message naming the media type and the supported range (`>= 1.18.33, < 2.0.0`).
+  Decode first, so a real 1.x server with any Content-Type still connects. No body, decode error,
+  header value or password reaches an error. Startup is unchanged (exit 1 before binding); the
+  README states the range.
+- User decision (2026-10-22): ship this gate first, then `p3-transcripts` on 1.x shapes; OpenCode
+  2.x support is a later change. On this machine (OpenCode 2.0.29) the Node now refuses to start
+  with that message.
+- Verify PASS (0 critical); design and apply each needed one corrective re-run (a missing startup
+  test; pinning the full refusal message). The spec's Content-Type clause was amended to
+  decode-first at archive.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -439,7 +460,9 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 | 2 | ~~`p3-event-timeline`~~ | shipped (see Done, PRs #38–#39) | — |
 | 3 | ~~`p3-diff-view`~~ | shipped (see Done, PRs #41–#42) | — |
 | 4 | ~~`p3-devices-settings`~~ | shipped (see Done, PRs #44–#45); the effective-config endpoint is deferred | — |
-| 5 | `p3-transcripts` | provider `Messages` contract, OpenCode adapter and fake, REST, web view | next; largest; needs a live OpenCode shape check first |
+| 4b | ~~`p3-opencode-v2-gate`~~ | shipped (see Done, PR #47): OpenCode 2.x refused with a clear error | — |
+| 5 | `p3-transcripts` | provider `Messages` contract, OpenCode 1.x adapter and fake, REST, web view | next; largest; the adapter slice needs a live OpenCode **1.x** shape check |
+| 5b | `p5-opencode-v2` (working name) | an OpenCode 2.x adapter on `/api/*` (health, sessions, event stream, permissions, prompt, abort, messages) | needed before Tsukuru runs on OpenCode 2.x; another live check first |
 | 6 | `p3-native-pwa` or `p3-native-shell` | only if a native shell is wanted | depends on the user's shell decision |
 
 Decisions still with the user: native shell yes or no and which (PWA, Tauri, Electron);
@@ -468,8 +491,9 @@ notification preferences, orchestration across providers.
 - OpenCode specifics never checked against a live instance: how `/event` is scoped to a
   directory, the unit of `time.updated`, whether the plain TUI serves HTTP, and a real
   second-client approval race (it was only simulated).
-- The permission API differs across OpenCode versions; the adapter pins a minimum
-  (1.18.33) and gates on `/global/health`.
+- The permission API differs across OpenCode versions; the adapter accepts `>= 1.18.33, < 2.0.0`
+  and gates on `/global/health`. OpenCode 2.x dropped the v1 API (verified live on 2.0.29), so
+  the Node refuses it until a v2 adapter exists.
 - Verbatim command text and prompts sit in an append-only log that cannot be purged.
 - Migration 002 is irreversible.
 - `//go:linkname` is used by one test seam; a future Go release may reject it (the build
@@ -500,3 +524,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p3-desktop-shell-layout` | #1023 (explore #1016, verify #1022) |
 | `p3-event-timeline` | #1031 (proposal #1024, verify #1029) |
 | `p3-devices-settings` | #1085 (explore #1078, verify #1084) |
+| `p3-opencode-v2-gate` | #1105 (live check #1093, verify #1104) |
