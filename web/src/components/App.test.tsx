@@ -1210,3 +1210,28 @@ it('command rows add no request beyond the snapshot and approvals reads', async 
   expect(calls.length).toBeGreaterThanOrEqual(2)
   for (const c of calls) expect(['/api/v1/sessions', '/api/v1/approvals?state=pending']).toContain(c.url)
 })
+
+it('renders Settings while the sessions snapshot is still pending, with no Loading gate', async () => {
+  const sessionsGate = gate() // never opened: the sessions read stays in flight for the whole test
+  // Child effects fetch before Shell's reload, so answer by URL, not by queue order.
+  const calls: string[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) => {
+      calls.push(url)
+      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z' })
+      if (url === '/api/v1/sessions') return sessionsGate.promise
+      return approvalsRes(0)
+    }),
+  )
+  stubWebSocket()
+  setToken(TOKEN)
+  history.replaceState(null, '', '/#/settings')
+  render(<App />)
+
+  expect(await screen.findByRole('heading', { level: 2, name: 'Settings' })).toBeInTheDocument()
+  expect(await screen.findByText('node-abc')).toBeInTheDocument()
+  expect(calls).toContain('/api/v1/sessions') // the sessions read really is pending
+  expect(screen.queryByText('Loading')).toBeNull()
+  expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page')
+})
