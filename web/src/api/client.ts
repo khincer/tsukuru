@@ -7,6 +7,8 @@ export type ApprovalsResponse = Schemas['ApprovalsResponse']
 export type ReplyResponse = Schemas['ReplyResponse']
 export type Reply = Schemas['Reply']
 export type GitStatus = Schemas['GitStatus']
+export type Device = Schemas['Device']
+export type NodeInfo = Schemas['NodeInfo']
 
 // status 0 / code 'network' when fetch rejects; a body that is not the error envelope is `http_<status>`.
 export class ApiError extends Error {
@@ -89,6 +91,8 @@ export const api = {
   // token '' = send no Authorization: the code is the credential here, and a 401 must not clear a stored session
   exchange: async (code: string) =>
     read<Schemas['ExchangeResult']>(await request('/auth/exchange', { method: 'POST', body: { code }, token: '' })),
+  devices: async () => read<Device[]>(await request('/auth/devices')),
+  node: async () => read<NodeInfo>(await request('/node')),
   // 401/404 mean the device is already gone: the caller wanted it revoked, so that is success.
   // The credential is passed explicitly so a 401 does not clear the store: signOut clears after its message.
   revoke: async (id: string) => {
