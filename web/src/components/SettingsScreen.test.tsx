@@ -267,6 +267,34 @@ it('a failed revoke shows the error text and the row stays active', async () => 
   expect(screen.queryByRole('status')).toBeNull()
 })
 
+it('a failed refetch after a revoke keeps the old list and shows the error text', async () => {
+  let deleted = false
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET'
+      if (url === '/api/v1/node') return json(200, INFO)
+      if (url === '/api/v1/auth/devices' && method === 'GET')
+        return deleted
+          ? json(500, { error: { code: 'internal', message: 'list exploded' } })
+          : json(200, [dev('B'), dev('C')])
+      if (method === 'DELETE' && url === '/api/v1/auth/devices/B') {
+        deleted = true
+        return new Response(null, { status: 204 })
+      }
+      throw new Error(`unexpected ${method} ${url}`)
+    }),
+  )
+  const u = userEvent.setup()
+  show()
+  await screen.findByText('device B')
+  await u.click(btn(rowOf('device B'), 'Revoke'))
+  await u.click(btn(rowOf('device B'), 'Confirm'))
+  expect(await within(devicesRegion()).findByRole('alert')).toHaveTextContent('list exploded')
+  expect(within(devicesRegion()).getByText('device B')).toBeInTheDocument()
+  expect(within(devicesRegion()).getByText('device C')).toBeInTheDocument()
+})
+
 it('revoking the current device goes through onSignOut once and sends no DELETE itself', async () => {
   const onSignOut = vi.fn(async () => {})
   const calls = stubApi([dev('B', { current: true }), dev('C')])
