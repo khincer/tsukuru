@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -423,6 +424,69 @@ func TestConnectFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A reply that is not OpenCode 1.x health JSON is refused with one clear message that
+// names only the media type; a body that decodes is accepted whatever its Content-Type.
+func TestHealthNotV1(t *testing.T) {
+	const pw = "s3cret"
+	serve := func(ct, body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ct == "" {
+				w.Header()["Content-Type"] = nil // otherwise net/http sniffs one
+			} else {
+				w.Header().Set("Content-Type", ct)
+			}
+			io.WriteString(w, body)
+		}))
+	}
+	for _, tc := range []struct{ name, ct, body, media string }{
+		{"html", "text/html; charset=utf-8", "<!doctype html><html>web ui</html>", "text/html"},
+		{"json not health", "application/json", `{"foo":1}`, "application/json"},
+		{"plain not json", "text/plain", "not json", "text/plain"},
+	} {
+		t.Run("refuse "+tc.name, func(t *testing.T) {
+			srv := serve(tc.ct, tc.body)
+			defer srv.Close()
+			a, err := New(NewConfig(srv.URL, pw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch, err := a.Connect(bg)
+			if err == nil || ch != nil {
+				t.Fatalf("want error and nil channel, got ch=%v err=%v", ch, err)
+			}
+			msg := err.Error()
+			for _, want := range []string{">= 1.18.33", "< 2", "2.x is not supported", "(got " + tc.media + ")"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q lacks %q", msg, want)
+				}
+			}
+			for _, bad := range []string{pw, "opencode:" + pw, "doctype", "invalid character", tc.body, "charset"} {
+				if strings.Contains(msg, bad) {
+					t.Errorf("error %q leaks %q", msg, bad)
+				}
+			}
+		})
+	}
+	for _, tc := range []struct{ name, ct string }{{"text/plain", "text/plain"}, {"missing header", ""}} {
+		t.Run("accept "+tc.name, func(t *testing.T) {
+			srv := serve(tc.ct, `{"healthy":true,"version":"1.18.33"}`)
+			defer srv.Close()
+			h, err := newClient(srv.URL, pw).Health(bg)
+			if err != nil || !h.Healthy || h.Version != "1.18.33" {
+				t.Fatalf("Health = %+v, %v; want healthy 1.18.33", h, err)
+			}
+		})
+	}
+	t.Run("refuse no content type", func(t *testing.T) {
+		srv := serve("", "")
+		defer srv.Close()
+		_, err := newClient(srv.URL, pw).Health(bg)
+		if err == nil || !strings.Contains(err.Error(), "(got no content type)") {
+			t.Fatalf("err = %v, want one naming no content type", err)
+		}
+	})
 }
 
 func TestConnectAcceptsLastOneX(t *testing.T) {

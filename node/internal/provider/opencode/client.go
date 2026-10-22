@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"time"
@@ -122,8 +123,23 @@ func (c *client) call(ctx context.Context, method, path string, body, out any) e
 	return nil
 }
 
+// Health decodes GET /global/health. A body that is not health JSON with a version is
+// OpenCode 2.x (its web UI answers here) or not OpenCode at all. The error names only the
+// media type: never the body, the decode error or any header value.
 func (c *client) Health(ctx context.Context) (h health, err error) {
-	return h, c.call(ctx, "GET", "/global/health", nil, &h)
+	resp, err := c.send(ctx, c.rest, "GET", "/global/health", nil)
+	if err != nil {
+		return h, err
+	}
+	defer resp.Body.Close()
+	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h) != nil || h.Version == "" {
+		mt, _, perr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if perr != nil {
+			mt = "no content type"
+		}
+		return health{}, fmt.Errorf("opencode: GET /global/health did not return OpenCode 1.x health JSON (got %s), so the server is OpenCode 2.x or not OpenCode; %s", mt, unsupported)
+	}
+	return h, nil
 }
 
 func (c *client) ReplyPermission(ctx context.Context, sid, pid string, r provider.Reply) error {
