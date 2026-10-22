@@ -392,15 +392,15 @@ func TestConnectFailsClosed(t *testing.T) {
 	tests := []struct {
 		name, serverPW, clientPW, version string
 		healthy                           bool
-		contains                          string
+		contains                          []string
 	}{
-		{"wrong password", "right", "s3cret-wrong", "1.18.33", true, "401"},
-		{"missing password", "right", "", "1.18.33", true, "401"},
-		{"old version", "", "", "1.18.32", true, MinVersion},
-		{"unparsable version", "", "", "dev", true, MinVersion},
-		{"2.0.0", "", "s3cret", "2.0.0", true, "< 2"},
-		{"2.0.29", "", "s3cret", "2.0.29", true, "< 2"},
-		{"unhealthy", "", "", "1.18.33", false, "unhealthy"},
+		{"wrong password", "right", "s3cret-wrong", "1.18.33", true, []string{"401"}},
+		{"missing password", "right", "", "1.18.33", true, []string{"401"}},
+		{"old version", "", "", "1.18.32", true, []string{">= " + MinVersion}},
+		{"unparsable version", "", "", "dev", true, []string{">= " + MinVersion}},
+		{"2.0.0", "", "s3cret", "2.0.0", true, []string{">= 1.18.33", "< 2", "2.x is not supported"}},
+		{"2.0.29", "", "s3cret", "2.0.29", true, []string{">= 1.18.33", "< 2", "2.x is not supported"}},
+		{"unhealthy", "", "", "1.18.33", false, []string{"unhealthy"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -416,8 +416,10 @@ func TestConnectFailsClosed(t *testing.T) {
 			if err == nil || ch != nil {
 				t.Fatalf("want error and nil channel, got ch=%v err=%v", ch, err)
 			}
-			if !strings.Contains(err.Error(), tc.contains) {
-				t.Errorf("error %q lacks %q", err, tc.contains)
+			for _, want := range tc.contains {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q lacks %q", err, want)
+				}
 			}
 			if tc.clientPW != "" && strings.Contains(err.Error(), tc.clientPW) {
 				t.Errorf("error leaks the password: %v", err)
