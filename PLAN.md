@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-21 against `origin/main` (`6e595ad`).
+Last reviewed: 2026-10-22 against `origin/main` (`4be5946`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +9,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `6e595ad`, PRs #1–#42 merged |
+| `origin/main` | `4be5946`, PRs #1–#45 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
-| Web tests (Vitest, 375 tests) | pass |
+| Web tests (Vitest, 400 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -331,6 +331,33 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   `parsePorcelain` trims the status code (`node/internal/api/handlers.go`), which contradicts
   `openapi.yaml` (`" M"`), so the client must not parse the raw `status` field.
 
+### Phase 3, slice 4 — `p3-devices-settings` (shipped, PRs #44–#45)
+
+- A Settings page, last in the primary nav (`#/settings`). It fetches its own data, so `Screens`
+  renders it before the sessions "Loading" gate. Web only: the Node already had
+  `GET /auth/devices` (with `current`) and `DELETE /auth/devices/{id}`; no Node, API or schema change.
+- #44: `api.devices()` and `api.node()`, the route and nav link, and a Node card (node id, version,
+  start time). #45: the device list — active first, revoked ones after, muted and labelled
+  "Revoked <date>"; "This device" only on the `current` row (a static-token session has none);
+  "never" for a device never used — and an inline two-step revoke (Revoke → Confirm or Cancel, one
+  row at a time, Cancel focused, Escape returns focus to Revoke). Revoking another device refetches
+  with a "Revoked." status; a failed refetch keeps the old list and shows the error. Revoking this
+  device goes only through the Shell's sign-out (`beginSignOut`), so the sign-out notice shows, and
+  every Revoke and the bar's Sign out stay disabled while it is in flight.
+- User decisions (2026-10-22): the effective-config endpoint is later (a fixed allowlist struct and
+  a sentinel-secret test if built); inline two-step confirm (committed `design.md` has no
+  destructive-action rule, recorded as a deviation); revoked devices shown muted; add-device and
+  rename out of scope (minting a pairing code stays stdin-only).
+- Verify PASS (0 critical); the one real gap it found (no test that a failed refetch keeps the old
+  list) was closed with a test before merge. PR 2 ran 501 lines at apply (529 merged, with that
+  test), kept as one PR; its ledger attempt hit a 500-line cap and needed a reset, which the user
+  authorized. The whole change is 11 files, +704/−7.
+- Open, not defects: `beginSignOut` has no re-entry guard of its own (the screen's lock and the
+  disabled bar button prevent a double call); the bar's Retry and an open Confirm can both be
+  accented; a socket closed for revocation before sign-out finishes can still show "Node
+  restarted" (an existing race); `design.md` §8's mobile list omits Settings; the node card shows
+  `started_at` as raw ISO text.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -411,8 +438,8 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 | 1 | ~~`p3-desktop-shell-layout`~~ | shipped (see Done, PRs #35–#36) | — |
 | 2 | ~~`p3-event-timeline`~~ | shipped (see Done, PRs #38–#39) | — |
 | 3 | ~~`p3-diff-view`~~ | shipped (see Done, PRs #41–#42) | — |
-| 4 | `p3-devices-settings` | devices list and revoke UI, plus a read-only, secret-free effective config endpoint | next; small API addition |
-| 5 | `p3-transcripts` | provider `Messages` contract, OpenCode adapter and fake, REST, web view | largest; needs a live OpenCode shape check first |
+| 4 | ~~`p3-devices-settings`~~ | shipped (see Done, PRs #44–#45); the effective-config endpoint is deferred | — |
+| 5 | `p3-transcripts` | provider `Messages` contract, OpenCode adapter and fake, REST, web view | next; largest; needs a live OpenCode shape check first |
 | 6 | `p3-native-pwa` or `p3-native-shell` | only if a native shell is wanted | depends on the user's shell decision |
 
 Decisions still with the user: native shell yes or no and which (PWA, Tauri, Electron);
@@ -472,3 +499,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p2-reconnect-nudge` | #1014 (explore #1007, verify #1013) |
 | `p3-desktop-shell-layout` | #1023 (explore #1016, verify #1022) |
 | `p3-event-timeline` | #1031 (proposal #1024, verify #1029) |
+| `p3-devices-settings` | #1085 (explore #1078, verify #1084) |
