@@ -37,6 +37,8 @@ operation it asks for. `fake` answers without a real agent; drop
 `engines` asks (22.22.2+, 24.15+ or 26+), and in PowerShell set the two variables
 with `$env:NAME = 'value'` before the command rather than with the POSIX prefix.
 
+Supported OpenCode versions: >= 1.18.33, < 2 (OpenCode 2.x is refused at startup).
+
 ## Dev mode
 
 ```sh
