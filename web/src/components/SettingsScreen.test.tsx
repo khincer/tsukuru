@@ -1,4 +1,5 @@
 import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { gate, openGate, TOKEN } from '../test/harness'
 import { json } from '../test/fetch'
@@ -25,17 +26,30 @@ const dev = (id: string, over: Partial<Dev> = {}): Dev => ({
 })
 const local = (ts: string) => new Date(ts).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
-// Answer by method and URL: the devices and node reads start in the same effect pass.
-function stubApi(devices: Array<Dev | Response> | Response | Promise<Response>, node: Response | Promise<Response> = json(200, INFO)) {
+// Answer by method and URL: the devices and node reads start in the same effect pass. Once a DELETE
+// has happened the list read answers with `afterDelete`, like the Node would.
+interface Opts {
+  node?: Response | Promise<Response>
+  del?: (id: string) => Response | Promise<Response>
+  afterDelete?: Dev[]
+}
+function stubApi(devices: Dev[] | Response | Promise<Response>, { node = json(200, INFO), del, afterDelete }: Opts = {}) {
   const calls: Array<[string, string]> = []
+  let deleted = false
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init: RequestInit = {}) => {
       const method = init.method ?? 'GET'
       calls.push([method, url])
       if (url === '/api/v1/node') return node
-      if (url === '/api/v1/auth/devices' && method === 'GET')
-        return Array.isArray(devices) ? json(200, devices) : devices
+      if (url === '/api/v1/auth/devices' && method === 'GET') {
+        const list = deleted && afterDelete ? afterDelete : devices
+        return Array.isArray(list) ? json(200, list) : list
+      }
+      if (method === 'DELETE' && url.startsWith('/api/v1/auth/devices/') && del) {
+        deleted = true
+        return del(url.slice('/api/v1/auth/devices/'.length))
+      }
       throw new Error(`unexpected ${method} ${url}`)
     }),
   )
@@ -58,7 +72,7 @@ it('shows the Settings title and the node id, version and start time as text', a
 
 it('shows a loading text while the node is pending, then the error text in an alert', async () => {
   const pending = gate()
-  stubApi([], pending.promise)
+  stubApi([], { node: pending.promise })
   show()
   expect(screen.getByText('Loading node')).toBeInTheDocument()
   await openGate(() => pending.open({ error: { code: 'internal', message: 'node exploded' } }, 500))
@@ -67,7 +81,7 @@ it('shows a loading text while the node is pending, then the error text in an al
 })
 
 it('a node failure does not stop the Devices region from mounting', async () => {
-  stubApi([], json(500, { error: { code: 'internal', message: 'node exploded' } }))
+  stubApi([], { node: json(500, { error: { code: 'internal', message: 'node exploded' } }) })
   show()
   expect(await screen.findByRole('alert')).toHaveTextContent('node exploded')
   expect(screen.getByRole('heading', { level: 3, name: 'Devices' })).toBeInTheDocument()
@@ -137,6 +151,119 @@ it('renders a hostile device name literally and never a hash, token or code', as
   expect(await screen.findByText(name)).toBeInTheDocument()
   expect(document.querySelector('img')).toBeNull()
   expect(document.body.textContent).not.toMatch(/HASH-SECRET|CODE-SECRET/)
+})
+
+const deletes = (calls: Array<[string, string]>) => calls.filter(([m]) => m === 'DELETE')
+const btn = (row: HTMLElement, name: string) => within(row).getByRole('button', { name })
+const revokedB = '2026-03-04T05:06:00Z'
+
+it('Revoke sends nothing and reveals Confirm and Cancel for that row only, with Cancel focused', async () => {
+  const calls = stubApi([dev('B'), dev('C')])
+  const u = userEvent.setup()
+  show()
+  await screen.findByText('device B')
+  await u.click(btn(rowOf('device B'), 'Revoke'))
+  expect(btn(rowOf('device B'), 'Confirm')).toBeInTheDocument()
+  expect(btn(rowOf('device B'), 'Cancel')).toHaveFocus()
+  expect(within(rowOf('device B')).queryByRole('button', { name: 'Revoke' })).toBeNull()
+  expect(within(rowOf('device C')).queryByRole('button', { name: 'Confirm' })).toBeNull()
+  expect(btn(rowOf('device C'), 'Revoke')).toBeInTheDocument()
+  expect(deletes(calls)).toEqual([])
+})
+
+it('only one confirm is open at a time: opening another row closes the first', async () => {
+  stubApi([dev('B'), dev('C')])
+  const u = userEvent.setup()
+  show()
+  await screen.findByText('device B')
+  await u.click(btn(rowOf('device B'), 'Revoke'))
+  await u.click(btn(rowOf('device C'), 'Revoke'))
+  expect(screen.getAllByRole('button', { name: 'Confirm' })).toHaveLength(1)
+  expect(btn(rowOf('device C'), 'Confirm')).toBeInTheDocument()
+  expect(btn(rowOf('device B'), 'Revoke')).toBeInTheDocument()
+})
+
+it('Cancel restores Revoke with focus on it and sends nothing', async () => {
+  const calls = stubApi([dev('B')])
+  const u = userEvent.setup()
+  show()
+  await screen.findByText('device B')
+  await u.click(btn(rowOf('device B'), 'Revoke'))
+  await u.click(btn(rowOf('device B'), 'Cancel'))
+  expect(btn(rowOf('device B'), 'Revoke')).toHaveFocus()
+  expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull()
+  expect(deletes(calls)).toEqual([])
+})
+
+it('Escape cancels the confirm and returns focus to that row Revoke', async () => {
+  const calls = stubApi([dev('B'), dev('C')])
+  const u = userEvent.setup()
+  show()
+  await screen.findByText('device B')
+  await u.click(btn(rowOf('device C'), 'Revoke'))
+  expect(btn(rowOf('device C'), 'Cancel')).toHaveFocus()
+  await u.keyboard('{Escape}')
+  expect(btn(rowOf('device C'), 'Revoke')).toHaveFocus()
+  expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull()
+  expect(deletes(calls)).toEqual([])
+})
+
+it('Confirm sends one DELETE then refetches: the device is muted, last, and "Revoked." is announced', async () => {
+  const calls = stubApi([dev('B'), dev('C')], {
+    del: () => new Response(null, { status: 204 }),
+    afterDelete: [dev('B', { revoked_at: revokedB }), dev('C')],
+  })
+  const u = userEvent.setup()
+  show()
+  await screen.findByText('device B')
+  await u.click(btn(rowOf('device B'), 'Revoke'))
+  await u.click(btn(rowOf('device B'), 'Confirm'))
+  expect(await screen.findByText(`Revoked ${local(revokedB)}`)).toBeInTheDocument()
+  expect(screen.getByRole('status')).toHaveTextContent('Revoked.')
+  expect(calls.filter(([, url]) => url !== '/api/v1/node').slice(1)).toEqual([
+    ['DELETE', '/api/v1/auth/devices/B'],
+    ['GET', '/api/v1/auth/devices'],
+  ])
+  const names = within(devicesRegion())
+    .getAllByRole('listitem')
+    .map((li) => within(li).getByText(/^device /).textContent)
+  expect(names).toEqual(['device C', 'device B'])
+  expect(within(rowOf('device B')).queryByRole('button')).toBeNull()
+})
+
+it('disables every action while the revoke is in flight', async () => {
+  let release!: () => void
+  const pending = new Promise<Response>((r) => {
+    release = () => r(new Response(null, { status: 204 }))
+  })
+  stubApi([dev('B'), dev('C')], {
+    del: () => pending,
+    afterDelete: [dev('B', { revoked_at: revokedB }), dev('C')],
+  })
+  const u = userEvent.setup()
+  show()
+  await screen.findByText('device B')
+  await u.click(btn(rowOf('device B'), 'Revoke'))
+  await u.click(btn(rowOf('device B'), 'Confirm'))
+  expect(btn(rowOf('device B'), 'Confirm')).toBeDisabled()
+  expect(btn(rowOf('device B'), 'Cancel')).toBeDisabled()
+  expect(btn(rowOf('device C'), 'Revoke')).toBeDisabled()
+  await openGate(release)
+  expect(await screen.findByRole('status')).toHaveTextContent('Revoked.')
+  expect(btn(rowOf('device C'), 'Revoke')).toBeEnabled()
+})
+
+it('a failed revoke shows the error text and the row stays active', async () => {
+  stubApi([dev('B')], { del: () => json(500, { error: { code: 'internal', message: 'revoke exploded' } }) })
+  const u = userEvent.setup()
+  show()
+  await screen.findByText('device B')
+  await u.click(btn(rowOf('device B'), 'Revoke'))
+  await u.click(btn(rowOf('device B'), 'Confirm'))
+  expect(await within(devicesRegion()).findByRole('alert')).toHaveTextContent('revoke exploded')
+  expect(btn(rowOf('device B'), 'Revoke')).toBeEnabled()
+  expect(screen.queryByText(/^Revoked /)).toBeNull()
+  expect(screen.queryByRole('status')).toBeNull()
 })
 
 it('shows an unparseable timestamp as the raw text', async () => {

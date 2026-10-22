@@ -2,15 +2,15 @@ import { useEffect, useState } from 'react'
 import { api, type Device, type NodeInfo } from '../api/client'
 import { errorText } from './ui'
 
-// Screen-local state on purpose: devices and node info are not in the event stream, so nothing here
-// is lifted into the Shell. The Shell's "a screen must never take its own second snapshot" rule is
-// about sessions and approvals only.
 // Local date and time: the time-only clock in SessionScreen is wrong for a device paired days ago.
 function when(ts: string): string {
   const d = new Date(ts)
   return Number.isNaN(d.getTime()) ? ts : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+// Screen-local state on purpose: devices and node info are not in the event stream, so nothing here
+// is lifted into the Shell. The Shell's "a screen must never take its own second snapshot" rule is
+// about sessions and approvals only.
 export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Promise<void> }) {
   const [node, setNode] = useState<NodeInfo | null>(null)
   const [nodeError, setNodeError] = useState<string | null>(null)
@@ -33,6 +33,14 @@ export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Pro
 
   const [devices, setDevices] = useState<Device[] | null>(null)
   const [devicesError, setDevicesError] = useState<string | null>(null)
+  // Bumped after a revoke so the list is read again; the old list stays up until the new one lands.
+  const [nonce, setNonce] = useState(0)
+  // One confirm open at a time. `focusBack` is the row whose Revoke takes focus after a cancel.
+  const [confirming, setConfirming] = useState<string | null>(null)
+  const [focusBack, setFocusBack] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [revokeError, setRevokeError] = useState<string | null>(null)
+  const [revoked, setRevoked] = useState(false)
   const devicesLoading = devices === null && devicesError === null
   // Active first, revoked after; the server order holds inside each group.
   const ordered = devices ? [...devices.filter((d) => !d.revoked_at), ...devices.filter((d) => d.revoked_at)] : []
@@ -42,7 +50,10 @@ export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Pro
     api
       .devices()
       .then((next) => {
-        if (!stale) setDevices(next)
+        if (!stale) {
+          setDevices(next)
+          setDevicesError(null)
+        }
       })
       .catch((reason: unknown) => {
         if (!stale) setDevicesError(errorText(reason))
@@ -50,7 +61,35 @@ export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Pro
     return () => {
       stale = true
     }
-  }, [])
+  }, [nonce])
+
+  const open = (id: string) => {
+    setConfirming(id)
+    setFocusBack(null)
+    setRevokeError(null)
+    setRevoked(false)
+  }
+  const cancel = (id: string) => {
+    setConfirming(null)
+    setFocusBack(id)
+  }
+  const confirm = (id: string) => {
+    setBusy(true)
+    api
+      .revoke(id)
+      .then(() => {
+        setRevoked(true)
+        setNonce((n) => n + 1)
+      })
+      .catch((reason: unknown) => {
+        setRevokeError(errorText(reason))
+        setFocusBack(id)
+      })
+      .finally(() => {
+        setConfirming(null)
+        setBusy(false)
+      })
+  }
 
   return (
     <div>
@@ -61,6 +100,16 @@ export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Pro
         {devicesError ? (
           <p className="notice" role="alert">
             {devicesError}
+          </p>
+        ) : null}
+        {revokeError ? (
+          <p className="notice" role="alert">
+            {revokeError}
+          </p>
+        ) : null}
+        {revoked ? (
+          <p className="meta" role="status">
+            Revoked.
           </p>
         ) : null}
         {devices ? (
@@ -74,7 +123,28 @@ export function SettingsScreen({ onSignOut: _onSignOut }: { onSignOut: () => Pro
                   {d.revoked_at ? <span className="meta">Revoked {when(d.revoked_at)}</span> : null}
                 </div>
                 {d.current ? <span className="meta">This device</span> : null}
-                {d.revoked_at ? null : <button className="quiet">Revoke</button>}
+                {d.revoked_at ? null : confirming === d.id ? (
+                  <div
+                    key="confirm"
+                    className="device-actions"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && !busy) cancel(d.id)
+                    }}
+                  >
+                    <button className="action" disabled={busy} onClick={() => confirm(d.id)}>
+                      Confirm
+                    </button>
+                    <button className="quiet" autoFocus disabled={busy} onClick={() => cancel(d.id)}>
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <div key="idle" className="device-actions">
+                    <button className="quiet" autoFocus={focusBack === d.id} disabled={busy} onClick={() => open(d.id)}>
+                      Revoke
+                    </button>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
