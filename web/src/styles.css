@@ -482,6 +482,22 @@ body {
   margin-top: 0;
 }
 
+/* A revoked device stays listed but recedes; its "Revoked <date>" text carries the state, not the colour. */
+.device-revoked {
+  color: var(--muted);
+}
+
+.device-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.device-actions .action,
+.device-actions .quiet {
+  align-self: center;
+  margin-top: 0;
+}
+
 .approval-note {
   margin: 16px 0 0;
   padding: 8px 0 8px 12px;
