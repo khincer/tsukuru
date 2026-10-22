@@ -378,3 +378,26 @@ describe('errors', () => {
     for (const s of spies) expect(s).not.toHaveBeenCalled()
   })
 })
+
+describe('devices and node', () => {
+  it('devices() GETs /auth/devices and node() GETs /node with the Bearer header, bodies read as typed', async () => {
+    const device = {
+      id: 'd1',
+      name: 'Browser',
+      created_at: '2026-01-01T00:00:00Z',
+      last_used_at: null,
+      revoked_at: null,
+      current: true,
+    }
+    const info = { node_id: 'n1', version: '0.1.0', started_at: '2026-01-01T00:00:00Z' }
+    const calls = stubFetch(json(200, [device]), json(200, info))
+    const devices = await api.devices()
+    const node = await api.node()
+    expect(calls.map((c) => [c.method, c.url, c.headers.get('Authorization')])).toEqual([
+      ['GET', '/api/v1/auth/devices', `Bearer ${T}`],
+      ['GET', '/api/v1/node', `Bearer ${T}`],
+    ])
+    expect(devices).toEqual([device])
+    expect(node).toEqual(info)
+  })
+})

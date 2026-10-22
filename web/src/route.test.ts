@@ -52,6 +52,14 @@ describe('activity route', () => {
   })
 })
 
+describe('settings route', () => {
+  it('reads #/settings and nothing longer', () => {
+    expect(parseRoute('#/settings')).toEqual({ name: 'settings' })
+    expect(parseRoute('#/settings/x')).toEqual({ name: 'notfound' })
+    expect(parseRoute('#/settings/')).toEqual({ name: 'notfound' })
+  })
+})
+
 describe('hrefs', () => {
   it('round-trips an id through the parser', () => {
     for (const id of ['p1', 'a/b', 'a b', 'ses_x-1']) {

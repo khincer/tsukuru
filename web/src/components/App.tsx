@@ -11,6 +11,7 @@ import { groupProjects, ProjectScreen, ProjectsScreen, type Project } from './Pr
 import { ActivityScreen } from './ActivityScreen'
 import { ApprovalsScreen } from './ApprovalsScreen'
 import { Nav } from './Nav'
+import { SettingsScreen } from './SettingsScreen'
 import { CommandTrace, SessionScreen } from './SessionScreen'
 import { connect, RESTARTED, SESSION_ONLY, signOut } from './session'
 import { TokenPrompt } from './TokenPrompt'
@@ -178,6 +179,12 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
 
   useEffect(reload, [token, epoch, loaders])
 
+  // The one way to sign out, shared by the bar button and the Settings screen.
+  const beginSignOut = (): Promise<void> => {
+    setSigningOut(true)
+    return onSignOut()
+  }
+
   const onEvent = (e: Event): void => {
     dispatch({ type: 'events', events: [e] })
     // Pending approvals are never derived here: the Node owns the rule, so any event that could have
@@ -206,10 +213,7 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
           <button
             className="quiet"
             disabled={signingOut}
-            onClick={() => {
-              setSigningOut(true)
-              void onSignOut()
-            }}
+            onClick={() => void beginSignOut()}
           >
             Sign out
           </button>
@@ -232,7 +236,13 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
             ) : null}
           </p>
         ) : null}
-        <Screens route={route} state={state} loaded={loaded} refetch={() => void loaders.approvals()} />
+        <Screens
+          route={route}
+          state={state}
+          loaded={loaded}
+          refetch={() => void loaders.approvals()}
+          onSignOut={beginSignOut}
+        />
         <p className="meta">
           sessions {state.sessions.length} · approvals {state.approvals.length} · events{' '}
           {state.events.length} · log {state.lastSeq}
@@ -250,12 +260,17 @@ function Screens({
   state,
   loaded,
   refetch,
+  onSignOut,
 }: {
   route: Route
   state: State
   loaded: boolean
   refetch: () => void
+  onSignOut: () => Promise<void>
 }) {
+  // Settings reads its own data (devices and node info are not in the event stream), so it must not
+  // wait on the sessions gate below.
+  if (route.name === 'settings') return <SettingsScreen onSignOut={onSignOut} />
   // Nothing here can be answered before the sessions land, not even "not found": saying so early
   // would be a guess that a real session may contradict a tick later.
   if (!loaded) return <p className="meta">Loading</p>

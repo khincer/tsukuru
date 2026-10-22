@@ -24,6 +24,11 @@ export function Nav({ route, pending }: { route: Route; pending: number }) {
             Activity
           </a>
         </li>
+        <li>
+          <a className="nav-link" href="#/settings" aria-current={here(route.name === 'settings')}>
+            Settings
+          </a>
+        </li>
       </ul>
     </nav>
   )
