@@ -1,4 +1,4 @@
-// Package opencode is the OpenCode >= 1.18.33 HTTP/SSE implementation of provider.Provider.
+// Package opencode is the OpenCode >= 1.18.33, < 2.0.0 HTTP/SSE implementation of provider.Provider.
 package opencode
 
 import (
@@ -23,6 +23,12 @@ import (
 
 // MinVersion is the oldest OpenCode whose /event and permission API this adapter targets.
 const MinVersion = "1.18.33"
+
+// MaxVersion is the first unsupported OpenCode: 2.x drops the v1 API (exclusive bound).
+const MaxVersion = "2.0.0"
+
+// unsupported is the suffix of every version-gate refusal.
+const unsupported = "OpenCode 2.x is not supported; supported versions are >= " + MinVersion + ", < " + MaxVersion
 
 const chanCap = 256
 
@@ -95,7 +101,7 @@ func loopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// versionOK reports whether v is a strict x.y.z version >= MinVersion.
+// versionOK reports whether v is a strict x.y.z version with MinVersion <= v < MaxVersion.
 func versionOK(v string) bool {
 	parse := func(s string) (n [3]int, ok bool) {
 		parts := strings.Split(s, ".")
@@ -112,7 +118,8 @@ func versionOK(v string) bool {
 	}
 	got, ok := parse(v)
 	min, _ := parse(MinVersion)
-	return ok && slices.Compare(got[:], min[:]) >= 0
+	max, _ := parse(MaxVersion)
+	return ok && slices.Compare(got[:], min[:]) >= 0 && slices.Compare(got[:], max[:]) < 0
 }
 
 // Connect runs the health and version gate, subscribes to /event, waits for
@@ -134,7 +141,7 @@ func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 	case !h.Healthy:
 		return nil, errors.New("opencode: server reports unhealthy")
 	case !versionOK(h.Version):
-		return nil, fmt.Errorf("opencode: server version %q is not supported, minimum is %s", h.Version, MinVersion)
+		return nil, fmt.Errorf("opencode: server version %q is not supported; %s", h.Version, unsupported)
 	}
 
 	tr := newTracker()

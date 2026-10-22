@@ -102,8 +102,8 @@ func TestConfigRedactsUserinfo(t *testing.T) {
 
 func TestVersionOK(t *testing.T) {
 	for v, want := range map[string]bool{
-		"1.18.33": true, "1.18.34": true, "1.19.0": true, "2.0.0": true, "1.100.0": true,
-		"1.18.32": false, "1.9.99": false, "0.99.99": false,
+		"1.18.33": true, "1.18.34": true, "1.19.0": true, "1.99.0": true, "1.100.0": true,
+		"2.0.0": false, "2.0.29": false, "3.0.0": false, "1.18.32": false, "1.9.99": false, "0.99.99": false,
 		"dev": false, "": false, "1.18": false, "1.18.x": false, "1.18.33.1": false, "v1.18.33": false,
 	} {
 		if got := versionOK(v); got != want {
@@ -397,6 +397,8 @@ func TestConnectFailsClosed(t *testing.T) {
 		{"missing password", "right", "", "1.18.33", true, "401"},
 		{"old version", "", "", "1.18.32", true, MinVersion},
 		{"unparsable version", "", "", "dev", true, MinVersion},
+		{"2.0.0", "", "s3cret", "2.0.0", true, "< 2"},
+		{"2.0.29", "", "s3cret", "2.0.29", true, "< 2"},
 		{"unhealthy", "", "", "1.18.33", false, "unhealthy"},
 	}
 	for _, tc := range tests {
@@ -420,6 +422,21 @@ func TestConnectFailsClosed(t *testing.T) {
 				t.Errorf("error leaks the password: %v", err)
 			}
 		})
+	}
+}
+
+func TestConnectAcceptsLastOneX(t *testing.T) {
+	stub := ocstub.New("")
+	defer stub.Close()
+	stub.SetVersion("1.99.0")
+	a, err := New(NewConfig(stub.URL(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	if ch, err := a.Connect(ctx); err != nil || ch == nil {
+		t.Fatalf("1.99.0 must connect, got ch=%v err=%v", ch, err)
 	}
 }
 

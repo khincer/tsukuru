@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,6 +31,7 @@ import (
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
+	"tsukuru/node/internal/provider/opencode"
 )
 
 var urlRe = regexp.MustCompile(`tsukuru: open (\S+)`)
@@ -744,6 +746,38 @@ func TestRunOpenCodeDownFailsFast(t *testing.T) {
 	}
 	if s := n.out.String(); strings.Contains(s, "#token=") || urlRe.MatchString(s) {
 		t.Errorf("a URL or token was printed:\n%s", s)
+	}
+	if !refused(addr) {
+		t.Error("something listens on the chosen port")
+	}
+}
+
+// A real OpenCode adapter against a 2.x server must fail the version gate at startup:
+// exit 1, the gate error in the log, nothing bound, no URL, token or password printed.
+func TestRunRefusedProviderExits1(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"healthy":true,"version":"2.0.29"}`))
+	}))
+	defer srv.Close()
+	swapProvider(t, func() (provider.Provider, error) {
+		return opencode.New(opencode.NewConfig(srv.URL, "s3cret"))
+	})
+	addr := freeAddr(t)
+	n := start(t, map[string]string{"TSUKURU_ADDR": addr})
+	if code := n.exit(); code != 1 {
+		t.Fatalf("exit %d, want 1; stderr:\n%s", code, n.out)
+	}
+	out := n.out.String()
+	for _, want := range []string{"msg=provider", "OpenCode 2.x is not supported"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{"tsukuru: open", "tsukuru: pair", "#code=", "token=", "s3cret"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("output contains %q:\n%s", bad, out)
+		}
 	}
 	if !refused(addr) {
 		t.Error("something listens on the chosen port")
