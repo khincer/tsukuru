@@ -1220,6 +1220,10 @@ it('renders Settings while the sessions snapshot is still pending, with no Loadi
     vi.fn(async (url: string) => {
       calls.push(url)
       if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z' })
+      if (url === '/api/v1/auth/devices')
+        return json(200, [
+          { id: 'd1', name: 'laptop', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: true },
+        ])
       if (url === '/api/v1/sessions') return sessionsGate.promise
       return approvalsRes(0)
     }),
@@ -1231,6 +1235,8 @@ it('renders Settings while the sessions snapshot is still pending, with no Loadi
 
   expect(await screen.findByRole('heading', { level: 2, name: 'Settings' })).toBeInTheDocument()
   expect(await screen.findByText('node-abc')).toBeInTheDocument()
+  const row = (await screen.findByText('laptop')).closest('li') as HTMLElement
+  expect(within(row).getByText('This device')).toBeInTheDocument()
   expect(calls).toContain('/api/v1/sessions') // the sessions read really is pending
   expect(screen.queryByText('Loading')).toBeNull()
   expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page')
