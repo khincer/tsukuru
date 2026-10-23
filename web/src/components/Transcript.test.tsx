@@ -426,3 +426,20 @@ it('transcript: two messages with the same provider id are both drawn, with no k
   expect(spy).not.toHaveBeenCalled()
   vi.restoreAllMocks()
 })
+
+it('transcript: a tool part with only an output draws one <pre>, not an empty one for the input', async () => {
+  boot(reply(msg('m1', 'assistant', 1, tool('ls', 'completed', '', 'only out'))))
+  render(<Transcript session={S1} />)
+  await openTranscript()
+  const summary = await screen.findByText('Input and output', { selector: 'summary' })
+  const pres = Array.from((summary.closest('details') as HTMLElement).querySelectorAll('pre'))
+  expect(pres.map((p) => p.textContent)).toEqual(['only out'])
+})
+
+it('transcript: a cut tool part with nothing left to show still says it was cut', async () => {
+  boot(reply(msg('m1', 'assistant', 1, tool('ls', 'completed', '', '', true))))
+  render(<Transcript session={S1} />)
+  await openTranscript()
+  await screen.findByText('ls — completed')
+  expect(screen.getByText('(cut)')).toBeTruthy()
+})
