@@ -33,8 +33,10 @@ type Fake struct {
 	SessionStatusMapErr      error
 	// SessionErrorsErr, when set, makes SessionErrors fail.
 	SessionErrorsErr error
+	// MessagesErr, when set, makes Messages fail (after the ctx check).
+	MessagesErr error
 
-	mu       sync.Mutex // guards Calls, pending, replied, closed, ch, sessions, status and prompts
+	mu       sync.Mutex // guards Calls, pending, replied, closed, ch, sessions, status, prompts and msgs
 	ch       chan provider.Event
 	pending  map[string]string // permission id -> session id
 	replied  map[string]bool
@@ -43,11 +45,12 @@ type Fake struct {
 	status   map[string]string          // session id -> busy|idle, from the status events emitted
 	errs     map[string]json.RawMessage // session id -> error of its newest run, from session.error events
 	prompts  int
+	msgs     map[string][]provider.Message // session id -> transcript, oldest first
 }
 
 func New() *Fake {
 	f := &Fake{ch: make(chan provider.Event, 64), pending: map[string]string{}, replied: map[string]bool{},
-		status: map[string]string{}, errs: map[string]json.RawMessage{}}
+		status: map[string]string{}, errs: map[string]json.RawMessage{}, msgs: map[string][]provider.Message{}}
 	f.OnReply = func(c Call) ([]provider.Event, error) {
 		return []provider.Event{
 			{Type: provider.PermissionReplied, SessionID: c.SessionID, PermissionID: c.PermissionID},
@@ -274,6 +277,51 @@ func (f *Fake) SessionErrors(_ context.Context, sids []string) (map[string]json.
 		}
 	}
 	return out, nil
+}
+
+// SetMessages seeds the transcript of sid, oldest first, and lists the session.
+func (f *Fake) SetMessages(sid string, ms []provider.Message) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.see(sid)
+	f.msgs[sid] = cloneMessages(ms)
+}
+
+// Messages returns a copy of the newest limit seeded messages, oldest first. A session
+// with no seeded transcript is unknown; a cancelled ctx wins over MessagesErr.
+func (f *Fake) Messages(ctx context.Context, sid string, limit int) ([]provider.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.MessagesErr != nil {
+		return nil, f.MessagesErr
+	}
+	ms, ok := f.msgs[sid]
+	if !ok {
+		return nil, provider.ErrSessionNotFound
+	}
+	if limit <= 0 {
+		return []provider.Message{}, nil
+	}
+	return cloneMessages(ms[max(0, len(ms)-limit):]), nil
+}
+
+// cloneMessages deep-copies ms so neither side can change the other's parts.
+func cloneMessages(ms []provider.Message) []provider.Message {
+	out := make([]provider.Message, len(ms))
+	for i, m := range ms {
+		m.Parts = slices.Clone(m.Parts)
+		for j, p := range m.Parts {
+			if p.Tool != nil {
+				t := *p.Tool
+				m.Parts[j].Tool = &t
+			}
+		}
+		out[i] = m
+	}
+	return out
 }
 
 var _ provider.Provider = (*Fake)(nil)

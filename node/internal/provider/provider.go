@@ -34,6 +34,37 @@ const (
 // when the permission was already resolved elsewhere.
 var ErrAlreadyResolved = errors.New("provider: permission already resolved")
 
+// ErrSessionNotFound is returned (wrapped; use errors.Is) by Messages when the
+// provider does not know the session.
+var ErrSessionNotFound = errors.New("provider: session not found")
+
+// Message is one transcript entry. Role is user, assistant, system or other; Time is
+// unix milliseconds.
+type Message struct {
+	ID    string `json:"id"`
+	Role  string `json:"role"`
+	Time  int64  `json:"time"`
+	Parts []Part `json:"parts"`
+}
+
+// Part is one piece of a Message. Type is text, reasoning, tool or other; a provider
+// type outside the first three is other and carries no payload. File URLs, metadata
+// and base64 are never carried. Truncated is set by the API when it cut the part.
+type Part struct {
+	Type      string    `json:"type"`
+	Text      string    `json:"text,omitempty"`
+	Tool      *ToolCall `json:"tool,omitempty"`
+	Truncated bool      `json:"truncated"`
+}
+
+// ToolCall is a tool part: Input and Output are text (Input is the raw JSON of the call).
+type ToolCall struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Input  string `json:"input"`
+	Output string `json:"output"`
+}
+
 // Session is a provider session as listed to the API. Updated is the provider's
 // last-update timestamp (OpenCode: time.updated, unit unverified).
 type Session struct {
@@ -71,4 +102,10 @@ type Provider interface {
 	// one are absent. A failing query returns an error; it never guesses, because
 	// "not in the map" would read as "no failure".
 	SessionErrors(ctx context.Context, sessionIDs []string) (map[string]json.RawMessage, error)
+
+	// Messages returns the newest limit messages of a session, oldest first. An
+	// unknown session returns ErrSessionNotFound (wrapped); a limit <= 0 returns an
+	// empty slice, since clamping a caller's limit is the API's job. Content is
+	// returned as the provider holds it: scrubbing and capping happen above.
+	Messages(ctx context.Context, sessionID string, limit int) ([]Message, error)
 }

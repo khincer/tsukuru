@@ -437,6 +437,12 @@ func lastError(msgs []message) json.RawMessage {
 	return m.Info.Error
 }
 
+// Messages is a placeholder until the OpenCode 1.x transcript mapping lands: it reports
+// the capability as unsupported, which the API surfaces as a provider failure.
+func (a *Adapter) Messages(context.Context, string, int) ([]provider.Message, error) {
+	return nil, fmt.Errorf("opencode: messages: %w", errors.ErrUnsupported)
+}
+
 // CreateSession creates a session with the given permission rules and returns its id.
 func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, error) {
 	return a.c.CreateSession(ctx, rules)
