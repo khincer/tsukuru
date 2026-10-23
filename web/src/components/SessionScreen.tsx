@@ -6,6 +6,7 @@ import type { State } from '../state/reducer'
 import { parseDiff, unquotePath, type DiffFile, type DiffLine } from '../state/diff'
 import { commandTraces, TERMINAL, type Trace } from '../state/trace'
 import { GLYPH, StatusBadge } from './ProjectScreens'
+import { Transcript } from './Transcript'
 import { errorText } from './ui'
 
 type Session = components['schemas']['Session']
@@ -97,6 +98,7 @@ export function SessionScreen({ session, events, status, commands, approvals, re
       </details>
       <Feed rows={chronicle(events, session.id)} />
       <ChangesTab session={session} />
+      <Transcript session={session} />
       <Controls session={session} />
     </section>
   )

@@ -540,12 +540,14 @@ body {
 }
 
 /* The work tree, folded away until asked for: a summary line, the changed paths, the diff. */
-.changes {
+.changes,
+.transcript {
   border-top: 1px solid var(--border);
   padding-top: 12px;
 }
 
 .changes > summary,
+.transcript > summary,
 .trace > summary {
   cursor: pointer;
   color: var(--muted);
@@ -610,6 +612,53 @@ body {
   font-size: 12px;
   white-space: pre-wrap;
   overflow-x: auto;
+}
+
+/* A transcript is text the operator reads, so it wraps instead of scrolling the page sideways. */
+.transcript-body {
+  margin-top: 12px;
+}
+
+.transcript-messages {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.transcript-message {
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+.transcript-who {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.transcript-role {
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.transcript-text {
+  margin: 8px 0 0;
+  padding: 12px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.transcript-thinking > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 8px;
 }
 
 /* One line per element, so the tint spans the block; ins and del are the elements a screen reader and a
