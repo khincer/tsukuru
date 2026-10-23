@@ -119,8 +119,9 @@ export function Transcript({ session }: { session: Session }) {
         {loading ? <p className="meta">Reading the transcript…</p> : null}
         {data ? (
           <ul className="transcript-messages">
-            {data.messages.map((m) => (
-              <li key={m.id} className="transcript-message">
+            {data.messages.map((m, n) => (
+              // the provider's id is not promised unique, and a repeated key makes React drop or double a row
+              <li key={`${n}:${m.id}`} className="transcript-message">
                 <div className="transcript-who">
                   <span className="transcript-role">{m.role}</span>
                   <span className="meta">{clock(m.time)}</span>

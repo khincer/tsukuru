@@ -415,3 +415,14 @@ it('transcript: a server-side [scrubbed] tool input shows as is, and a planted s
   expect(screen.getByText('{"password":"[scrubbed]"}').tagName).toBe('PRE')
   expect(document.body.textContent).not.toContain('hunter2-planted')
 })
+
+it('transcript: two messages with the same provider id are both drawn, with no key warning', async () => {
+  const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+  boot(reply(msg('dup', 'user', 1, text('one')), msg('dup', 'assistant', 2, text('two'))))
+  render(<Transcript session={S1} />)
+  await openTranscript()
+  await waitFor(() => expect(screen.getByText('two')).toBeTruthy())
+  expect(screen.getByText('one')).toBeTruthy()
+  expect(spy).not.toHaveBeenCalled()
+  vi.restoreAllMocks()
+})
