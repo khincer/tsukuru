@@ -16,22 +16,49 @@ const clock = (ms: number): string => {
   return Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
 }
 
+// A part the server cut says so next to the part: a transcript that stops mid-line must not look whole.
+const Cut = ({ part }: { part: Part }) => (part.truncated ? <p className="meta">(cut)</p> : null)
+
 function PartView({ part }: { part: Part }) {
   switch (part.type) {
     case 'text':
-      return <pre className="transcript-text">{part.text ?? ''}</pre>
+      return (
+        <>
+          <pre className="transcript-text">{part.text ?? ''}</pre>
+          <Cut part={part} />
+        </>
+      )
     case 'reasoning':
       // Closed on purpose: the model's working is context, not the answer.
       return (
         <details className="transcript-thinking">
           <summary>Thinking</summary>
           <pre className="transcript-text">{part.text ?? ''}</pre>
+          <Cut part={part} />
         </details>
       )
-    default:
-      // tool parts arrive in a later change; until then they read like any part this screen does not draw
-      return <p className="meta">[other]</p>
+    case 'tool': {
+      const call = part.tool
+      if (!call) break // a tool part with no payload has nothing to draw: it reads like any other unknown part
+      // Input and output are the bulky, least-trusted strings, so they stay behind a closed disclosure;
+      // an empty side is left out rather than drawn as an empty box.
+      const shown = call.input !== '' || call.output !== '' || part.truncated
+      return (
+        <>
+          <p className="meta">{`${call.name} — ${call.status}`}</p>
+          {shown ? (
+            <details className="transcript-thinking">
+              <summary>Input and output</summary>
+              {call.input !== '' ? <pre className="transcript-text">{call.input}</pre> : null}
+              {call.output !== '' ? <pre className="transcript-text">{call.output}</pre> : null}
+              <Cut part={part} />
+            </details>
+          ) : null}
+        </>
+      )
+    }
   }
+  return <p className="meta">[other]</p>
 }
 
 export function Transcript({ session }: { session: Session }) {
