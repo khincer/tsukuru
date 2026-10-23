@@ -1176,3 +1176,16 @@ func TestReconnectMissedFailure(t *testing.T) {
 		wantIdle(t, ch)
 	})
 }
+
+// Until the 1.x mapping lands the adapter reports transcripts as unsupported, which the
+// API surfaces as a provider failure; it must not pose as "no such session".
+func TestAdapterMessagesUnsupported(t *testing.T) {
+	a, err := New(Config{URL: "http://127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.Messages(context.Background(), "s1", 5)
+	if !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, provider.ErrSessionNotFound) || got != nil {
+		t.Errorf("Messages = %v, %v; want nil and ErrUnsupported only", got, err)
+	}
+}

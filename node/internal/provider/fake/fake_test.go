@@ -416,3 +416,88 @@ func TestSessionErrors(t *testing.T) {
 		t.Fatalf("got %s, %v, want nil, boom", got, err)
 	}
 }
+
+func msgs(ids ...string) []provider.Message {
+	var out []provider.Message
+	for i, id := range ids {
+		out = append(out, provider.Message{ID: id, Role: "user", Time: int64(i + 1),
+			Parts: []provider.Part{{Type: "text", Text: "t-" + id}}})
+	}
+	return out
+}
+
+func TestFakeMessagesNewestLimitOldestFirst(t *testing.T) {
+	f := New()
+	f.SetMessages("s1", msgs("a", "b", "c"))
+	got, err := f.Messages(context.Background(), "s1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := msgs("a", "b", "c")[1:]; !reflect.DeepEqual(got, want) {
+		t.Errorf("Messages(s1, 2) = %+v, want the last two oldest-first %+v", got, want)
+	}
+	if all, _ := f.Messages(context.Background(), "s1", 99); len(all) != 3 {
+		t.Errorf("limit above the count returned %d messages, want 3", len(all))
+	}
+}
+
+func TestFakeMessagesUnknownSession(t *testing.T) {
+	if _, err := New().Messages(context.Background(), "nope", 5); !errors.Is(err, provider.ErrSessionNotFound) {
+		t.Errorf("err = %v, want ErrSessionNotFound", err)
+	}
+}
+
+func TestFakeMessagesCancelledCtx(t *testing.T) {
+	f := New()
+	f.SetMessages("s1", msgs("a"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.Messages(ctx, "s1", 5); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestFakeMessagesLimitZeroEmpty(t *testing.T) {
+	f := New()
+	f.SetMessages("s1", msgs("a"))
+	for _, n := range []int{0, -3} {
+		got, err := f.Messages(context.Background(), "s1", n)
+		if err != nil || got == nil || len(got) != 0 {
+			t.Errorf("Messages(limit %d) = %#v, %v; want an empty non-nil slice", n, got, err)
+		}
+	}
+}
+
+func TestFakeMessagesErrField(t *testing.T) {
+	f := New()
+	f.SetMessages("s1", msgs("a"))
+	f.MessagesErr = context.DeadlineExceeded
+	if got, err := f.Messages(context.Background(), "s1", 5); !errors.Is(err, context.DeadlineExceeded) || got != nil {
+		t.Errorf("Messages = %v, %v; want nil and MessagesErr", got, err)
+	}
+}
+
+func TestFakeSetMessagesSeesSession(t *testing.T) {
+	f := New()
+	f.SetMessages("s9", msgs("a"))
+	ss, _ := f.Sessions(context.Background())
+	if len(ss) != 1 || ss[0].ID != "s9" {
+		t.Errorf("Sessions = %+v, want s9 registered", ss)
+	}
+	f.SetMessages("s9", msgs("a", "b")) // a second seed must not list it twice
+	if ss, _ = f.Sessions(context.Background()); len(ss) != 1 {
+		t.Errorf("Sessions = %+v after re-seeding, want one", ss)
+	}
+}
+
+func TestFakeMessagesReturnsCopy(t *testing.T) {
+	f := New()
+	f.SetMessages("s1", msgs("a"))
+	got, _ := f.Messages(context.Background(), "s1", 5)
+	got[0].ID = "mutated"
+	got[0].Parts[0].Text = "mutated"
+	again, _ := f.Messages(context.Background(), "s1", 5)
+	if again[0].ID != "a" || again[0].Parts[0].Text != "t-a" {
+		t.Errorf("the fake changed through a returned slice: %+v", again[0])
+	}
+}
