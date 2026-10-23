@@ -18,7 +18,7 @@ const (
 var (
 	// startRe is where a token prefix may begin: a word boundary, or right after a JSON escape
 	// (\n, \t, < ...), which glues to the next letter and so has no boundary of its own.
-	startRe = `(\b|\\(?:[nrt]|u[0-9a-fA-F]{4}))`
+	startRe = `(\b|\\(?:[nrtbf]|u[0-9a-fA-F]{4}))`
 	// ghTokenRe matches GitHub personal-access-token prefixes and the token run that follows.
 	ghTokenRe = regexp.MustCompile(startRe + `gh([pousr])_[^\s"\\]+`)
 	// skRe matches OpenAI/Anthropic-style secret-key prefixes at a word boundary so
