@@ -5,7 +5,6 @@ package ocstub
 
 import (
 	"cmp"
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -165,20 +164,8 @@ func (s *Stub) Idle(sid string) {
 	s.setIdle(sid)
 }
 
-// authed enforces basic auth (user opencode) with a constant-time compare.
-func (s *Stub) authed(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.pw != "" {
-			u, p, ok := r.BasicAuth()
-			if !ok || subtle.ConstantTimeCompare([]byte(u), []byte("opencode"))&subtle.ConstantTimeCompare([]byte(p), []byte(s.pw)) != 1 {
-				w.Header().Set("WWW-Authenticate", `Basic realm="Secure Area"`)
-				w.WriteHeader(401)
-				return
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
+// authed enforces basic auth (user opencode) on every route, health included.
+func (s *Stub) authed(next http.Handler) http.Handler { return basicAuth(s.pw, next) }
 
 // emit broadcasts one frame to every subscriber (mu held). ponytail: a full
 // subscriber buffer drops the frame; tests never queue 256 events.

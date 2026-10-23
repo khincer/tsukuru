@@ -12,7 +12,13 @@ import (
 
 func do(t *testing.T, s *Stub, method, path, body, pw string) (int, string, http.Header) {
 	t.Helper()
-	req, _ := http.NewRequest(method, s.URL()+path, strings.NewReader(body))
+	return doAt(t, s.URL(), method, path, body, pw)
+}
+
+// doAt sends one request to base and returns status, trimmed body and headers.
+func doAt(t *testing.T, base, method, path, body, pw string) (int, string, http.Header) {
+	t.Helper()
+	req, _ := http.NewRequest(method, base+path, strings.NewReader(body))
 	if pw != "" {
 		req.SetBasicAuth("opencode", pw)
 	}

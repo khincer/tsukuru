@@ -5,9 +5,6 @@ import (
 	"testing"
 )
 
-// v1 must satisfy the backend seam; the adapter routes every call through it.
-var _ backend = v1{}
-
 func TestBackendV1Satisfied(t *testing.T) {
 	var b backend = v1{newClient("http://127.0.0.1:1", "")}
 	if got := b.idle(); got != idleDefault {

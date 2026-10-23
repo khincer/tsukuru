@@ -1,0 +1,216 @@
+package ocstub
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"sync"
+)
+
+// V2 is an in-process stand-in for the OpenCode 2.0.29 HTTP/SSE server. Unlike the v1 stub
+// its health endpoint is public text/html and only /api/* requires the Basic credential.
+// Every body it serves validates against testdata/opencode-2.0.29-subset.json. Test support only.
+type V2 struct {
+	srv  *httptest.Server
+	done chan struct{}
+	once sync.Once
+
+	mu      sync.Mutex // guards everything below
+	seq     int
+	ids     []string          // session ids GET /api/session lists, in first-seen order
+	pending map[string]string // permission id -> session id
+	active  map[string]bool   // sessions GET /api/session/active lists
+}
+
+// NewV2 starts a v2 stub. An empty password disables auth.
+func NewV2(password string) *V2 {
+	s := &V2{done: make(chan struct{}), pending: map[string]string{}, active: map[string]bool{}}
+	api := http.NewServeMux()
+	api.HandleFunc("GET /api/info", s.info)
+	api.HandleFunc("GET /api/session", s.listSessions)
+	api.HandleFunc("POST /api/session", s.createSession)
+	api.HandleFunc("GET /api/session/active", s.listActive)
+	api.HandleFunc("GET /api/permission/request", s.listPermissions)
+	api.HandleFunc("GET /api/session/{id}/message", s.messages)
+	api.HandleFunc("POST /api/session/{id}/permission/{pid}/reply", s.reply)
+	api.HandleFunc("POST /api/session/{id}/prompt", s.prompt)
+	api.HandleFunc("POST /api/session/{id}/interrupt", s.interrupt)
+	api.HandleFunc("GET /api/event", s.event)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /global/health", s.health)
+	mux.Handle("/api/", basicAuth(password, api))
+	s.srv = httptest.NewServer(mux)
+	return s
+}
+
+func (s *V2) URL() string { return s.srv.URL }
+
+// Close stops every stream handler, then the server.
+func (s *V2) Close() {
+	s.once.Do(func() { close(s.done) })
+	s.srv.Close()
+}
+
+// AddSession seeds a session that GET /api/session lists; each id once.
+func (s *V2) AddSession(sid string) { s.mu.Lock(); defer s.mu.Unlock(); s.know(sid) }
+
+// Ask simulates the agent asking: the session is active and pid is pending.
+func (s *V2) Ask(sid, pid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.know(sid)
+	s.active[sid] = true
+	s.pending[pid] = sid
+}
+
+// know lists sid unless it already is (mu held).
+func (s *V2) know(sid string) {
+	if !slices.Contains(s.ids, sid) {
+		s.ids = append(s.ids, sid)
+	}
+}
+
+// basicAuth enforces Basic auth (user opencode) with a constant-time compare; an empty
+// password disables it.
+func basicAuth(pw string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pw != "" {
+			u, p, ok := r.BasicAuth()
+			if !ok || subtle.ConstantTimeCompare([]byte(u), []byte("opencode"))&subtle.ConstantTimeCompare([]byte(p), []byte(pw)) != 1 {
+				w.Header().Set("WWW-Authenticate", `Basic realm="Secure Area"`)
+				w.WriteHeader(401)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *V2) health(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(w, "<!doctype html><html><body>OpenCode</body></html>")
+}
+
+func (s *V2) info(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"version": "2.0.29", "pid": 1, "urls": []string{s.srv.URL}, "paths": map[string]string{"tmp": "/tmp"}})
+}
+
+// session is the Session.Info the stub serves for id.
+func session(id string) map[string]any {
+	return map[string]any{"id": id, "projectID": "prj_stub", "title": "Session " + id, "cost": 0,
+		"tokens":   map[string]any{"input": 0, "output": 0, "reasoning": 0, "cache": map[string]int{"read": 0, "write": 0}},
+		"time":     map[string]int{"created": 1, "updated": 2},
+		"location": map[string]string{"directory": "/stub"}}
+}
+
+func (s *V2) listSessions(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	out := []map[string]any{}
+	for _, id := range s.ids {
+		out = append(out, session(id))
+	}
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"data": out, "cursor": map[string]any{}})
+}
+
+func (s *V2) createSession(w http.ResponseWriter, r *http.Request) {
+	var body json.RawMessage
+	json.NewDecoder(r.Body).Decode(&body)
+	s.mu.Lock()
+	s.seq++
+	id := "ses_" + strconv.Itoa(s.seq)
+	s.know(id)
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"data": session(id)})
+}
+
+func (s *V2) listActive(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	out := map[string]map[string]string{}
+	for sid := range s.active {
+		out[sid] = map[string]string{"type": "running"}
+	}
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"data": out})
+}
+
+func (s *V2) listPermissions(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	out := []map[string]any{}
+	for _, pid := range slices.Sorted(maps.Keys(s.pending)) {
+		out = append(out, map[string]any{"id": pid, "sessionID": s.pending[pid], "action": "bash", "resources": []string{"echo hi"}})
+	}
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"location": map[string]string{"directory": "/stub"}, "data": out})
+}
+
+// messages answers the session's history, a user message then a succeeded idle message;
+// order=desc reverses it and limit keeps the first n of that order. Unknown sessions are 404.
+func (s *V2) messages(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	s.mu.Lock()
+	known := slices.Contains(s.ids, sid)
+	s.mu.Unlock()
+	if !known {
+		writeJSON(w, 404, map[string]string{"_tag": "SessionNotFoundError", "sessionID": sid})
+		return
+	}
+	msgs := []map[string]any{
+		{"id": "msg_1", "type": "user", "text": "hi", "time": map[string]int{"created": 1}},
+		{"id": "msg_2", "type": "idle", "outcome": "succeeded", "time": map[string]int{"created": 2}},
+	}
+	if r.URL.Query().Get("order") == "desc" {
+		slices.Reverse(msgs)
+	}
+	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n >= 0 && n < len(msgs) {
+		msgs = msgs[:n]
+	}
+	writeJSON(w, 200, map[string]any{"data": msgs, "cursor": map[string]any{}})
+}
+
+// reply resolves a pending permission (204); an unknown one is 404 PermissionNotFoundError.
+func (s *V2) reply(w http.ResponseWriter, r *http.Request) {
+	pid := r.PathValue("pid")
+	s.mu.Lock()
+	_, ok := s.pending[pid]
+	delete(s.pending, pid)
+	s.mu.Unlock()
+	if !ok {
+		writeJSON(w, 404, map[string]string{"_tag": "PermissionNotFoundError", "requestID": pid})
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *V2) prompt(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Text, Delivery string }
+	json.NewDecoder(r.Body).Decode(&body)
+	writeJSON(w, 200, map[string]any{"data": map[string]any{"id": "msg_p", "sessionID": r.PathValue("id"), "time": map[string]int{"created": 3},
+		"type": "user", "payload": map[string]string{"text": body.Text}, "delivery": body.Delivery}})
+}
+
+func (s *V2) interrupt(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]bool{"interrupted": true})
+}
+
+// event holds an SSE stream open after the connect frame; frames are added with the event slices.
+func (s *V2) event(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		w.WriteHeader(500)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(200)
+	fmt.Fprint(w, "data: {\"type\":\"server.connected\",\"properties\":{}}\n\n")
+	fl.Flush()
+	select {
+	case <-r.Context().Done():
+	case <-s.done:
+	}
+}
