@@ -1229,3 +1229,21 @@ it('mounts a closed Transcript section right after Changes, and a closed section
   expect(transcript.open).toBe(false)
   expect(calls).toHaveLength(0)
 })
+
+it('switching session remounts the Transcript, so the previous session talk is gone in the same commit', async () => {
+  const { calls } = boot(json(200, { messages: [{ id: 'm1', role: 'user', time: 1, parts: [{ type: 'text', text: 'belongs to s1', truncated: false }] }], truncated: false }))
+  const { rerender } = show()
+  const before = screen.getByText('Transcript', { selector: 'summary' }).closest('details') as HTMLDetailsElement
+  await userEvent.click(screen.getByText('Transcript', { selector: 'summary' }))
+  await waitFor(() => expect(screen.getByText('belongs to s1')).toBeTruthy())
+
+  rerender(<SessionScreen {...view({ session: S2 })} />)
+
+  // a reset that runs in an effect lets one frame show s1 words under s2; a new mount cannot
+  const after = screen.getByText('Transcript', { selector: 'summary' }).closest('details') as HTMLDetailsElement
+  expect(after).not.toBe(before)
+  expect(before.isConnected).toBe(false)
+  expect(after.open).toBe(false)
+  expect(screen.queryByText('belongs to s1')).toBeNull()
+  expect(calls).toHaveLength(1) // closed again: nothing is read for s2 until it is opened
+})
