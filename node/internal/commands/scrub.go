@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -15,11 +16,14 @@ const (
 )
 
 var (
+	// startRe is where a token prefix may begin: a word boundary, or right after a JSON escape
+	// (\n, \t, < ...), which glues to the next letter and so has no boundary of its own.
+	startRe = `(\b|\\(?:[nrtbf]|u[0-9a-fA-F]{4}))`
 	// ghTokenRe matches GitHub personal-access-token prefixes and the token run that follows.
-	ghTokenRe = regexp.MustCompile(`\bgh([pousr])_[^\s"\\]+`)
+	ghTokenRe = regexp.MustCompile(startRe + `gh([pousr])_[^\s"\\]+`)
 	// skRe matches OpenAI/Anthropic-style secret-key prefixes at a word boundary so
 	// innocuous words like "task-" or "desk-" do not trigger it.
-	skRe = regexp.MustCompile(`\bsk-[^\s"\\]+`)
+	skRe = regexp.MustCompile(startRe + `sk-[^\s"\\]+`)
 	// bearerRe matches a "Bearer " authorization prefix case-insensitively.
 	bearerRe = regexp.MustCompile(`(?i)Bearer [^\s"\\]+`)
 	// keyValueRe matches key=value pairs for common secret keys. Bare "key=" is
@@ -46,10 +50,8 @@ func scrub(raw json.RawMessage, secrets []string) json.RawMessage {
 	}
 
 	// Common secret prefixes and key=value pairs.
-	s = ghTokenRe.ReplaceAllStringFunc(s, func(match string) string {
-		return match[:4] + scrubbedMarker
-	})
-	s = skRe.ReplaceAllString(s, "sk-[scrubbed]")
+	s = ghTokenRe.ReplaceAllString(s, "${1}gh${2}_"+scrubbedMarker)
+	s = skRe.ReplaceAllString(s, "${1}sk-[scrubbed]")
 	s = bearerRe.ReplaceAllStringFunc(s, func(match string) string {
 		i := strings.IndexByte(match, ' ')
 		return match[:i+1] + scrubbedMarker
@@ -71,6 +73,75 @@ func scrub(raw json.RawMessage, secrets []string) json.RawMessage {
 	}
 
 	return json.RawMessage(s)
+}
+
+// scrubDecode decodes ScrubText's JSON string back to text. It is a variable only so a test can
+// force the failure path, which a string that was just marshalled never reaches.
+var scrubDecode = json.Unmarshal
+
+// sensitiveKeys are the JSON object keys whose value ScrubToolInput always replaces.
+var sensitiveKeys = map[string]bool{"password": true, "token": true, "secret": true, "api_key": true, "apikey": true}
+
+// ScrubText scrubs free text with the same rules as the log (Secrets, token shapes, key=value) by
+// running it through scrub as one JSON string. The bool reports that scrub's own length cap cut the
+// text (the result gained a "[truncated]" suffix the input lacked). A decode failure fails closed:
+// "[scrubbed]", true. It takes secretsMu only, never mu, so it cannot wait on a provider call.
+func (s *Service) ScrubText(text string) (string, bool) {
+	b, err := json.Marshal(text) // invalid UTF-8 becomes U+FFFD; a string never fails to marshal
+	if err != nil {
+		return scrubbedMarker, true
+	}
+	s.secretsMu.RLock()
+	b = scrub(b, s.Secrets)
+	s.secretsMu.RUnlock()
+	var out string
+	if err := scrubDecode(b, &out); err != nil {
+		return scrubbedMarker, true
+	}
+	cut := out != text && strings.HasSuffix(out, truncatedMarker) && !strings.HasSuffix(text, truncatedMarker)
+	return out, cut
+}
+
+// ScrubToolInput is ScrubText for a tool call's input. keyValueRe only sees key=value, so a JSON
+// input first has the value of every password, token, secret, api_key and apikey key (any depth,
+// any case, any value type) replaced with "[scrubbed]". Text that is not exactly one JSON value goes
+// to ScrubText alone, and an input with no such key is not re-marshalled.
+func (s *Service) ScrubToolInput(text string) (string, bool) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err == nil {
+		if _, err := dec.Token(); err == io.EOF {
+			if red, hit := redactKeys(v); hit {
+				if b, err := json.Marshal(red); err == nil {
+					text = string(b)
+				}
+			}
+		}
+	}
+	return s.ScrubText(text)
+}
+
+// redactKeys replaces the value of every sensitive key in place and reports whether it replaced any.
+func redactKeys(v any) (any, bool) {
+	hit := false
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if sensitiveKeys[strings.ToLower(k)] {
+				x[k], hit = scrubbedMarker, true
+				continue
+			}
+			c, h := redactKeys(val)
+			x[k], hit = c, hit || h
+		}
+	case []any:
+		for i, val := range x {
+			c, h := redactKeys(val)
+			x[i], hit = c, hit || h
+		}
+	}
+	return v, hit
 }
 
 // jsonEscape returns the escaped form of s as encoding/json would write it inside a JSON
