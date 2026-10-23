@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { json, stubFetch } from '../test/fetch'
 import { getId, getToken, setCredential, setToken, subscribe } from '../token/token'
-import { api, ApiError } from './client'
+import { api, ApiError, type MessagesResponse } from './client'
 
 const T = 'tok-SECRET_123'
 const envelope = (status: number, code: string, message: string) => json(status, { error: { code, message } })
@@ -122,6 +122,34 @@ describe('requests', () => {
     expect(calls[0]?.headers.has('Idempotency-Key')).toBe(false)
     expect(calls[0]?.headers.get('Authorization')).toBe(`Bearer ${T}`)
     expect(calls[0]?.url).not.toContain(T)
+  })
+
+  it('messages reads one session transcript: GET, encoded id, no limit, no key, token header-only', async () => {
+    const body = {
+      messages: [{ id: 'm1', role: 'user', time: 1, parts: [{ type: 'text', text: 'hi', truncated: false }] }],
+      truncated: false,
+    }
+    const calls = stubFetch(json(200, body))
+    const res: MessagesResponse = await api.messages('a/b c')
+    expect(res).toEqual(body)
+    expect([calls[0]?.method, calls[0]?.url, calls[0]?.body]).toEqual([
+      'GET',
+      '/api/v1/sessions/a%2Fb%20c/messages',
+      null,
+    ])
+    // the server default (50) applies: no limit is sent. A read, so no Idempotency-Key.
+    expect(calls[0]?.url).not.toContain('limit')
+    expect(calls[0]?.headers.has('Idempotency-Key')).toBe(false)
+    expect(calls[0]?.headers.get('Authorization')).toBe(`Bearer ${T}`)
+    expect(calls[0]?.url).not.toContain(T)
+  })
+
+  it('messages surfaces the error envelope as an ApiError without the token', async () => {
+    stubFetch(envelope(502, 'provider_error', 'provider call failed'))
+    const e = await caught(api.messages('s1'))
+    expect(e).toBeInstanceOf(ApiError)
+    expect([e.status, e.code]).toEqual([502, 'provider_error'])
+    expect(e.message).not.toContain(T)
   })
 
   it('gitStatus surfaces the not_git_repo answer as data, not an error', async () => {

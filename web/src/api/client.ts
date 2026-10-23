@@ -7,6 +7,7 @@ export type ApprovalsResponse = Schemas['ApprovalsResponse']
 export type ReplyResponse = Schemas['ReplyResponse']
 export type Reply = Schemas['Reply']
 export type GitStatus = Schemas['GitStatus']
+export type MessagesResponse = Schemas['MessagesResponse']
 export type Device = Schemas['Device']
 export type NodeInfo = Schemas['NodeInfo']
 
@@ -78,6 +79,9 @@ export const api = {
   // a read, so no Idempotency-Key; not_git_repo is a 200 answer, not a failure to catch
   gitStatus: async (sid: string) =>
     read<GitStatus>(await request(`/git/status?session_id=${enc(sid)}`)),
+  // a read, so no Idempotency-Key. No limit is sent: the Node's default (50) applies.
+  messages: async (sid: string) =>
+    read<MessagesResponse>(await request(`/sessions/${enc(sid)}/messages`)),
   reply: async (pid: string, reply: Reply) =>
     read<ReplyResponse>(await request(`/approvals/${enc(pid)}/reply`, { method: 'POST', body: { reply }, idempotent: true })),
   // 202 and 204 carry no body: it is not read
