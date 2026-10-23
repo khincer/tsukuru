@@ -81,11 +81,43 @@ func (c *client) send(ctx context.Context, hc *http.Client, method, path string,
 // errNotFound marks a 404 other than a lost permission race.
 var errNotFound = errors.New("not found")
 
-// notFound keeps the status text unchanged while matching errNotFound.
-type notFound string
+// errUnauthorized marks a 401: the credential is missing or wrong.
+var errUnauthorized = errors.New("unauthorized")
 
-func (e notFound) Error() string        { return string(e) }
-func (e notFound) Is(target error) bool { return target == errNotFound }
+// statusError is a non-2xx reply: the code and the body's _tag classify it, the text carries
+// only method, path, status and tag. It matches errNotFound (404 but a lost permission race),
+// errUnauthorized (401) and, for PermissionNotFoundError, unwraps to ErrAlreadyResolved.
+type statusError struct {
+	msg  string
+	Code int
+	Tag  string
+}
+
+func (e *statusError) Error() string { return e.msg }
+
+func (e *statusError) Is(target error) bool {
+	switch target {
+	case errNotFound:
+		return e.Code == http.StatusNotFound && e.Tag != "PermissionNotFoundError"
+	case errUnauthorized:
+		return e.Code == http.StatusUnauthorized
+	}
+	return false
+}
+
+func (e *statusError) Unwrap() error {
+	if e.Code == http.StatusNotFound && e.Tag == "PermissionNotFoundError" {
+		return provider.ErrAlreadyResolved
+	}
+	return nil
+}
+
+// sessionGone reports that the server no longer has the session (404 SessionNotFoundError).
+// A 404 LocationNotFoundError names a missing directory, not a missing session.
+func sessionGone(err error) bool {
+	var se *statusError
+	return errors.As(err, &se) && se.Code == http.StatusNotFound && se.Tag == "SessionNotFoundError"
+}
 
 // statusErr never includes headers or bodies, only status and the body's _tag.
 func statusErr(method, path string, resp *http.Response) error {
@@ -93,17 +125,14 @@ func statusErr(method, path string, resp *http.Response) error {
 		Tag string `json:"_tag"`
 	}
 	json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&b) // untagged body: Tag stays empty
-	msg := fmt.Sprintf("opencode: %s %s: status %d", method, path, resp.StatusCode)
+	e := &statusError{msg: fmt.Sprintf("opencode: %s %s: status %d", method, path, resp.StatusCode), Code: resp.StatusCode, Tag: b.Tag}
 	if b.Tag != "" {
-		msg += " (" + b.Tag + ")"
+		e.msg += " (" + b.Tag + ")"
 	}
-	if resp.StatusCode == http.StatusNotFound && b.Tag == "PermissionNotFoundError" {
-		return fmt.Errorf("%s: %w", msg, provider.ErrAlreadyResolved)
+	if e.Unwrap() != nil {
+		e.msg += ": " + e.Unwrap().Error()
 	}
-	if resp.StatusCode == http.StatusNotFound {
-		return notFound(msg)
-	}
-	return fmt.Errorf("%s", msg)
+	return e
 }
 
 // call is a REST request that decodes a JSON response into out (when non-nil).

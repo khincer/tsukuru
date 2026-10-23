@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -186,5 +187,74 @@ func TestMessages(t *testing.T) {
 	stub.FailMessages(500)
 	if _, err = c.Messages(bg, "s1"); err == nil || errors.Is(err, errNotFound) {
 		t.Fatalf("500: %v", err)
+	}
+}
+
+func TestStatusErrorClasses(t *testing.T) {
+	tests := []struct {
+		name                             string
+		status                           int
+		body                             string
+		notFound, resolved, unauth, gone bool
+		text                             string
+	}{
+		{"session not found", 404, `{"_tag":"SessionNotFoundError","sessionID":"s1","message":"SECRETBODY"}`, true, false, false, true, "opencode: GET /p: status 404 (SessionNotFoundError)"},
+		{"location not found", 404, `{"_tag":"LocationNotFoundError","message":"SECRETBODY"}`, true, false, false, false, "opencode: GET /p: status 404 (LocationNotFoundError)"},
+		{"permission not found", 404, `{"_tag":"PermissionNotFoundError","requestID":"p1","message":"SECRETBODY"}`, false, true, false, false, "opencode: GET /p: status 404 (PermissionNotFoundError): " + provider.ErrAlreadyResolved.Error()},
+		{"untagged 404", 404, `not json SECRETBODY`, true, false, false, false, "opencode: GET /p: status 404"},
+		{"unauthorized", 401, `{"_tag":"UnauthorizedError","message":"SECRETBODY"}`, false, false, true, false, "opencode: GET /p: status 401 (UnauthorizedError)"},
+		{"unauthorized empty", 401, ``, false, false, true, false, "opencode: GET /p: status 401"},
+		{"server error", 500, `{"_tag":"StubFailure","message":"SECRETBODY"}`, false, false, false, false, "opencode: GET /p: status 500 (StubFailure)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			err := newClient(srv.URL, "s3cret").call(bg, "GET", "/p", nil, nil)
+			if err == nil {
+				t.Fatal("want error")
+			}
+			if err.Error() != tc.text {
+				t.Errorf("text = %q, want %q", err, tc.text)
+			}
+			for _, c := range []struct {
+				what string
+				got  bool
+				want bool
+			}{
+				{"errNotFound", errors.Is(err, errNotFound), tc.notFound},
+				{"ErrAlreadyResolved", errors.Is(err, provider.ErrAlreadyResolved), tc.resolved},
+				{"errUnauthorized", errors.Is(err, errUnauthorized), tc.unauth},
+				{"sessionGone", sessionGone(err), tc.gone},
+			} {
+				if c.got != c.want {
+					t.Errorf("%s = %v, want %v", c.what, c.got, c.want)
+				}
+			}
+			for _, s := range []string{"SECRETBODY", "s3cret", "Authorization", "Basic"} {
+				if strings.Contains(err.Error(), s) {
+					t.Errorf("error %q leaks %q", err, s)
+				}
+			}
+		})
+	}
+}
+
+// sessionGone sees through wrapping and ignores every non-status error.
+func TestSessionGone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(404)
+		w.Write([]byte(`{"_tag":"SessionNotFoundError"}`))
+	}))
+	defer srv.Close()
+	err := newClient(srv.URL, "").call(bg, "GET", "/p", nil, nil)
+	if !sessionGone(fmt.Errorf("resync: %w", err)) {
+		t.Error("wrapped SessionNotFoundError must be gone")
+	}
+	if sessionGone(nil) || sessionGone(errors.New("opencode: GET /p: status 404 (SessionNotFoundError)")) {
+		t.Error("nil and plain text errors are never gone")
 	}
 }

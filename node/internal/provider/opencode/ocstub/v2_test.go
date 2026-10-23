@@ -27,6 +27,13 @@ func TestOcstubV2Auth(t *testing.T) {
 			t.Errorf("%s right password: %d", path, code)
 		}
 	}
+	// Writes are protected too.
+	if code, _, h := doAt(t, s.srv.URL, "POST", "/api/session", `{"permissions":[]}`, ""); code != 401 || h.Get("WWW-Authenticate") == "" {
+		t.Errorf("POST /api/session without credential: %d %v", code, h)
+	}
+	if code, _, _ := doAt(t, s.srv.URL, "POST", "/api/session", `{"permissions":[]}`, "pw"); code != 200 {
+		t.Errorf("POST /api/session right password: %d", code)
+	}
 	open := NewV2("")
 	defer open.Close()
 	if code, _, _ := doAt(t, open.srv.URL, "GET", "/api/info", "", ""); code != 200 {
@@ -115,4 +122,14 @@ func TestOcstubV2SchemaConformance(t *testing.T) {
 	if code, out = post("/api/session/ses_1/permission/per_1/reply", `{"decision":"once"}`); code != 204 || out != "" {
 		t.Fatalf("reply: %d %q", code, out)
 	}
+
+	// The typed 404 bodies the adapter classifies by _tag carry every required field.
+	if code, out, _ = doAt(t, s.srv.URL, "GET", "/api/session/nope/message", "", ""); code != 404 {
+		t.Fatalf("unknown session: %d %s", code, out)
+	}
+	check("SessionNotFoundErrorEncoded", out)
+	if code, out = post("/api/session/ses_1/permission/gone/reply", `{"decision":"once"}`); code != 404 {
+		t.Fatalf("unknown permission: %d %s", code, out)
+	}
+	check("PermissionNotFoundErrorEncoded", out)
 }

@@ -157,7 +157,7 @@ func (s *V2) messages(w http.ResponseWriter, r *http.Request) {
 	known := slices.Contains(s.ids, sid)
 	s.mu.Unlock()
 	if !known {
-		writeJSON(w, 404, map[string]string{"_tag": "SessionNotFoundError", "sessionID": sid})
+		writeJSON(w, 404, map[string]string{"_tag": "SessionNotFoundError", "sessionID": sid, "message": "session not found"})
 		return
 	}
 	msgs := []map[string]any{
@@ -181,7 +181,7 @@ func (s *V2) reply(w http.ResponseWriter, r *http.Request) {
 	delete(s.pending, pid)
 	s.mu.Unlock()
 	if !ok {
-		writeJSON(w, 404, map[string]string{"_tag": "PermissionNotFoundError", "requestID": pid})
+		writeJSON(w, 404, map[string]string{"_tag": "PermissionNotFoundError", "requestID": pid, "message": "permission request not found"})
 		return
 	}
 	w.WriteHeader(204)
