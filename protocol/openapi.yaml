@@ -138,6 +138,29 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+  /api/v1/sessions/{session_id}/messages:
+    get:
+      operationId: listSessionMessages
+      summary: The newest messages of a session, read through from the provider, oldest first
+      description: >-
+        A read-through transcript: the node asks the provider on every request and stores nothing, so
+        it appends nothing to the event log. Text, reasoning and tool input and output are redacted
+        with the same rules as the log, then cut at 500 lines or 50 KiB per field (the part then has
+        truncated true). Redaction is reduced protection, not a guarantee. limit counts messages and
+        keeps the NEWEST ones; the response is truncated when older messages exist. A session the
+        provider does not know is 404. Any provider failure is 502 with a fixed message, never the
+        provider text. This route never answers 500.
+      security: [{bearer: []}]
+      parameters:
+        - {name: session_id, in: path, required: true, schema: {type: string, minLength: 1}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200, default: 50}, description: 'Values above 200 are capped; zero, negative or non-numeric values are a 400'}
+      responses:
+        '200': {description: The newest messages, oldest first, content: {application/json: {schema: {$ref: '#/components/schemas/MessagesResponse'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
   /api/v1/sessions/{session_id}/prompt:
     post:
       operationId: promptSession
@@ -505,6 +528,44 @@ components:
           description: The oldest commands of the session; never null.
           items: {$ref: '#/components/schemas/CommandView'}
         truncated: {type: boolean, description: True when commands beyond the oldest 1000 were left out}
+    MessagesResponse:
+      type: object
+      additionalProperties: false
+      required: [messages, truncated]
+      properties:
+        messages:
+          type: array
+          maxItems: 200
+          description: The newest messages, oldest first; never null.
+          items: {$ref: '#/components/schemas/Message'}
+        truncated: {type: boolean, description: 'True when older messages exist or a part of a message was cut'}
+    Message:
+      type: object
+      additionalProperties: false
+      required: [id, role, time, parts]
+      properties:
+        id: {type: string}
+        role: {type: string, enum: [user, assistant, system, other]}
+        time: {type: integer, minimum: 0, description: Provider creation time; the unit is the provider's}
+        parts: {type: array, items: {$ref: '#/components/schemas/Part'}}
+    Part:
+      type: object
+      additionalProperties: false
+      required: [type, truncated]
+      properties:
+        type: {type: string, enum: [text, reasoning, tool, other]}
+        text: {type: string, description: Present on text and reasoning parts}
+        tool: {$ref: '#/components/schemas/ToolCall'}
+        truncated: {type: boolean, description: True when this part was cut}
+    ToolCall:
+      type: object
+      additionalProperties: false
+      required: [name, status, input, output]
+      properties:
+        name: {type: string}
+        status: {type: string}
+        input: {type: string, description: The redacted input as text}
+        output: {type: string, description: The redacted output as text}
     PromptRequest:
       type: object
       additionalProperties: false

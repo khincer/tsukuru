@@ -138,6 +138,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{session_id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The newest messages of a session, read through from the provider, oldest first
+         * @description A read-through transcript: the node asks the provider on every request and stores nothing, so it appends nothing to the event log. Text, reasoning and tool input and output are redacted with the same rules as the log, then cut at 500 lines or 50 KiB per field (the part then has truncated true). Redaction is reduced protection, not a guarantee. limit counts messages and keeps the NEWEST ones; the response is truncated when older messages exist. A session the provider does not know is 404. Any provider failure is 502 with a fixed message, never the provider text. This route never answers 500.
+         */
+        get: operations["listSessionMessages"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{session_id}/prompt": {
         parameters: {
             query?: never;
@@ -416,6 +436,37 @@ export interface components {
             commands: components["schemas"]["CommandView"][];
             /** @description True when commands beyond the oldest 1000 were left out */
             truncated: boolean;
+        };
+        MessagesResponse: {
+            /** @description The newest messages, oldest first; never null. */
+            messages: components["schemas"]["Message"][];
+            /** @description True when older messages exist or a part of a message was cut */
+            truncated: boolean;
+        };
+        Message: {
+            id: string;
+            /** @enum {string} */
+            role: "user" | "assistant" | "system" | "other";
+            /** @description Provider creation time; the unit is the provider's */
+            time: number;
+            parts: components["schemas"]["Part"][];
+        };
+        Part: {
+            /** @enum {string} */
+            type: "text" | "reasoning" | "tool" | "other";
+            /** @description Present on text and reasoning parts */
+            text?: string;
+            tool?: components["schemas"]["ToolCall"];
+            /** @description True when this part was cut */
+            truncated: boolean;
+        };
+        ToolCall: {
+            name: string;
+            status: string;
+            /** @description The redacted input as text */
+            input: string;
+            /** @description The redacted output as text */
+            output: string;
         };
         PromptRequest: {
             text: string;
@@ -779,6 +830,36 @@ export interface operations {
             403: components["responses"]["Error"];
             404: components["responses"]["Error"];
             500: components["responses"]["Error"];
+        };
+    };
+    listSessionMessages: {
+        parameters: {
+            query?: {
+                /** @description Values above 200 are capped; zero, negative or non-numeric values are a 400 */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The newest messages */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessagesResponse"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            502: components["responses"]["Error"];
         };
     };
     promptSession: {

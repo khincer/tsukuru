@@ -1306,6 +1306,7 @@ func TestPathsDefined(t *testing.T) {
 	if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "node.abort", ProjectID: "x", SessionID: "x", Payload: []byte(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
+	g.f.SetMessages("x", nil) // the transcript route reads the provider, which must know x too
 	param := regexp.MustCompile(`\{[^}]+\}`)
 	for p, item := range paths {
 		if strings.HasPrefix(p, "/api/v1/auth/") {
