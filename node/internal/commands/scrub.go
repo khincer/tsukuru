@@ -16,11 +16,14 @@ const (
 )
 
 var (
+	// startRe is where a token prefix may begin: a word boundary, or right after a JSON escape
+	// (\n, \t, < ...), which glues to the next letter and so has no boundary of its own.
+	startRe = `(\b|\\(?:[nrt]|u[0-9a-fA-F]{4}))`
 	// ghTokenRe matches GitHub personal-access-token prefixes and the token run that follows.
-	ghTokenRe = regexp.MustCompile(`\bgh([pousr])_[^\s"\\]+`)
+	ghTokenRe = regexp.MustCompile(startRe + `gh([pousr])_[^\s"\\]+`)
 	// skRe matches OpenAI/Anthropic-style secret-key prefixes at a word boundary so
 	// innocuous words like "task-" or "desk-" do not trigger it.
-	skRe = regexp.MustCompile(`\bsk-[^\s"\\]+`)
+	skRe = regexp.MustCompile(startRe + `sk-[^\s"\\]+`)
 	// bearerRe matches a "Bearer " authorization prefix case-insensitively.
 	bearerRe = regexp.MustCompile(`(?i)Bearer [^\s"\\]+`)
 	// keyValueRe matches key=value pairs for common secret keys. Bare "key=" is
@@ -47,10 +50,8 @@ func scrub(raw json.RawMessage, secrets []string) json.RawMessage {
 	}
 
 	// Common secret prefixes and key=value pairs.
-	s = ghTokenRe.ReplaceAllStringFunc(s, func(match string) string {
-		return match[:4] + scrubbedMarker
-	})
-	s = skRe.ReplaceAllString(s, "sk-[scrubbed]")
+	s = ghTokenRe.ReplaceAllString(s, "${1}gh${2}_"+scrubbedMarker)
+	s = skRe.ReplaceAllString(s, "${1}sk-[scrubbed]")
 	s = bearerRe.ReplaceAllStringFunc(s, func(match string) string {
 		i := strings.IndexByte(match, ' ')
 		return match[:i+1] + scrubbedMarker

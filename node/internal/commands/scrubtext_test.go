@@ -170,3 +170,20 @@ func TestScrubToolInputLargeJSONRedactedBeforeCap(t *testing.T) {
 		t.Fatalf("not capped: %d bytes", len(got))
 	}
 }
+
+// A JSON-escaped control character glues to the token after it ("\n" then "sk-" is n then s, no word
+// boundary), so a token that starts a line must still be found, in scrub itself and in ScrubText.
+func TestScrubTokenAfterEscapedControlChar(t *testing.T) {
+	for _, sep := range []string{`\n`, `\r`, `\t`, `<`, `\u0001`} {
+		raw := `{"cmd":"echo` + sep + `sk-planted-abc123 ` + sep + `ghp_plantedtoken99"}`
+		got := string(scrub([]byte(raw), nil))
+		if strings.Contains(got, "planted") || !strings.Contains(got, sep+"sk-[scrubbed]") || !strings.Contains(got, sep+"ghp_[scrubbed]") {
+			t.Fatalf("scrub(%s): %s", sep, got)
+		}
+	}
+	svc, _ := newService(t, fake.New())
+	got, _ := svc.ScrubText("a\nsk-planted-abc123\n\tghp_plantedtoken99\r<sk-planted-zzz>")
+	if strings.Contains(got, "planted") || !strings.Contains(got, "\n") {
+		t.Fatalf("ScrubText: %q", got)
+	}
+}
