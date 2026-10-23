@@ -662,6 +662,18 @@ body {
   margin-top: 8px;
 }
 
+/* Thinking and tool input/output are long and secondary: each block scrolls inside itself, and the
+   text still wraps, so a 375px screen never scrolls the page sideways. */
+.transcript-thinking > .transcript-text {
+  max-height: 240px;
+  overflow: auto;
+}
+
+/* A long tool name or status wraps too. */
+.transcript-message .meta {
+  overflow-wrap: anywhere;
+}
+
 /* One line per element, so the tint spans the block; ins and del are the elements a screen reader and a
    copy keep when the tint is gone, and they must not look underlined or struck through. */
 .changes-diff > * {
