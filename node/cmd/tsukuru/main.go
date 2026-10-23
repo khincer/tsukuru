@@ -152,14 +152,17 @@ func newHTTPServer(h http.Handler, base context.Context) *http.Server {
 	}
 }
 
-// keepLease refreshes the lease every `every` until ctx ends. The first failure of any
+// keepLease runs beat (a lease refresh) `every` after the previous one ended, until ctx ends. The first failure of any
 // kind (a lost lease or an unwritable store) is sent on errc and then calls abort, so
 // the Node stops rather than run unguarded. The returned channel closes when it has stopped.
-func keepLease(ctx context.Context, st *events.Store, instance string, every time.Duration, errc chan<- error, abort func()) <-chan struct{} {
+func keepLease(ctx context.Context, beat func(context.Context) error, every time.Duration, errc chan<- error, abort func()) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		t := time.NewTicker(every)
+		// A timer re-armed after each beat, not a ticker: a beat slower than `every` must
+		// not be followed at once by the next, or back-to-back writes starve every other
+		// connection of the database (SQLITE_BUSY once their busy_timeout runs out).
+		t := time.NewTimer(every)
 		defer t.Stop()
 		for {
 			select {
@@ -168,7 +171,7 @@ func keepLease(ctx context.Context, st *events.Store, instance string, every tim
 			case <-t.C:
 			}
 			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := st.Heartbeat(wctx, instance)
+			err := beat(wctx)
 			cancel()
 			if err != nil {
 				if ctx.Err() == nil { // a write cut short by shutdown is not a failure
@@ -177,6 +180,7 @@ func keepLease(ctx context.Context, st *events.Store, instance string, every tim
 				}
 				return
 			}
+			t.Reset(every)
 		}
 	}()
 	return done
@@ -265,7 +269,8 @@ func run(ctx context.Context, stderr io.Writer, stdin io.Reader) int {
 	root, cancel := context.WithCancel(ctx)
 	defer cancel()
 	leaseErr := make(chan error, 1)
-	hbDone := keepLease(root, st, instance, heartbeatEvery, leaseErr, cancel)
+	beat := func(ctx context.Context) error { return st.Heartbeat(ctx, instance) }
+	hbDone := keepLease(root, beat, heartbeatEvery, leaseErr, cancel)
 	defer func() {
 		cancel()
 		<-hbDone // no heartbeat may touch a released lease or a closed store
