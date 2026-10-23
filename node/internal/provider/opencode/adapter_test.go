@@ -1189,3 +1189,39 @@ func TestAdapterMessagesUnsupported(t *testing.T) {
 		t.Errorf("Messages = %v, %v; want nil and ErrUnsupported only", got, err)
 	}
 }
+
+// New stores the configured idle timeout as given; Connect fills the backend's default
+// only when it is unset, and keeps an explicit value.
+func TestConnectSetsIdleFromBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		set, wantNew time.Duration
+		want         time.Duration
+	}{
+		{"unset", 0, 0, idleDefault},
+		{"negative", -time.Second, -time.Second, idleDefault},
+		{"explicit", 5 * time.Minute, 5 * time.Minute, 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := ocstub.New("")
+			t.Cleanup(stub.Close)
+			cfg := NewConfig(stub.URL(), "")
+			cfg.IdleTimeout = tc.set
+			a, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.idle != tc.wantNew {
+				t.Fatalf("idle after New = %v, want %v (stored as given)", a.idle, tc.wantNew)
+			}
+			ctx, cancel := context.WithCancel(bg)
+			t.Cleanup(cancel)
+			if _, err := a.Connect(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if a.idle != tc.want {
+				t.Fatalf("idle after Connect = %v, want %v", a.idle, tc.want)
+			}
+		})
+	}
+}

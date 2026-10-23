@@ -62,11 +62,12 @@ func (c Config) safeURL() string {
 // Adapter is the OpenCode provider. Errors never include the password.
 type Adapter struct {
 	c       *client
-	idle    time.Duration
+	idle    time.Duration // read by pump only, after Connect has defaulted it
 	backoff func(int) time.Duration
 
 	mu      sync.Mutex
 	started bool
+	be      backend // v1 until Connect selects; always read through backend()
 }
 
 // New validates the URL: no userinfo, http(s) only, and plain http only to loopback.
@@ -83,10 +84,8 @@ func New(cfg Config) (*Adapter, error) {
 	case u.Scheme == "http" && !loopback(u.Hostname()):
 		return nil, fmt.Errorf("opencode: http is only allowed for loopback hosts, use https for %q", u.Hostname())
 	}
-	a := &Adapter{c: newClient(strings.TrimRight(cfg.URL, "/"), cfg.password), idle: cfg.IdleTimeout, backoff: cfg.Backoff}
-	if a.idle <= 0 {
-		a.idle = idleDefault
-	}
+	c := newClient(strings.TrimRight(cfg.URL, "/"), cfg.password)
+	a := &Adapter{c: c, be: v1{c}, idle: cfg.IdleTimeout, backoff: cfg.Backoff}
 	if a.backoff == nil {
 		a.backoff = defaultBackoff
 	}
@@ -99,6 +98,13 @@ func loopback(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// backend returns the selected backend; v1 until Connect selects one.
+func (a *Adapter) backend() backend {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.be
 }
 
 // versionOK reports whether v is a strict x.y.z version with MinVersion <= v < MaxVersion.
@@ -144,6 +150,9 @@ func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 		return nil, fmt.Errorf("opencode: server version %q is not supported; %s", h.Version, unsupported)
 	}
 
+	if a.idle <= 0 {
+		a.idle = a.backend().idle()
+	}
 	tr := newTracker()
 	s, evs, err := a.attach(ctx, tr)
 	if err != nil {
@@ -171,7 +180,7 @@ func (a *Adapter) open(ctx context.Context) (*stream, error) {
 	cctx, cancel := context.WithCancel(ctx)
 	guard := time.AfterFunc(restTimeout, cancel)
 	defer guard.Stop()
-	body, err := a.c.subscribe(cctx)
+	body, err := a.backend().subscribe(cctx)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -183,7 +192,7 @@ func (a *Adapter) open(ctx context.Context) (*stream, error) {
 			s.close()
 			return nil, fmt.Errorf("opencode: waiting for server.connected: %w", err)
 		}
-		if typ, _ := decode(data); typ == "server.connected" {
+		if typ, _, _, _ := a.backend().decode(data); typ == "server.connected" {
 			return s, nil
 		}
 	}
@@ -252,6 +261,7 @@ func send(ctx context.Context, ch chan<- provider.Event, ev provider.Event) bool
 // It returns false when ctx is done.
 func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Event, s *stream) bool {
 	defer s.close()
+	be := a.backend()
 	watchdog := time.AfterFunc(a.idle, s.cancel)
 	defer watchdog.Stop()
 	for {
@@ -260,7 +270,8 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 			return ctx.Err() == nil
 		}
 		watchdog.Reset(a.idle)
-		if ev := tr.data(data); ev != nil {
+		typ, props, _, _ := be.decode(data)
+		if ev := tr.frame(typ, props); ev != nil {
 			a.stamp(ctx, tr, ev)
 			if !send(ctx, ch, *ev) {
 				return false
@@ -273,11 +284,11 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 // errors of sessions that stopped being busy, and diffs them against tr. The tracker
 // is untouched when any read fails.
 func (a *Adapter) resync(ctx context.Context, tr *tracker) ([]provider.Event, error) {
-	perms, err := a.c.Permissions(ctx)
+	perms, err := a.backend().permissions(ctx)
 	if err != nil {
 		return nil, err
 	}
-	status, err := a.c.SessionStatus(ctx)
+	status, err := a.backend().status(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +306,7 @@ func (a *Adapter) resync(ctx context.Context, tr *tracker) ([]provider.Event, er
 	}
 	// Best effort: attribution never fails a reconnect. A list that works starts a new
 	// epoch (replaces the map); one that fails keeps the old map.
-	if ss, err := a.c.Sessions(ctx); err == nil {
+	if ss, err := a.backend().sessions(ctx); err == nil {
 		tr.projects = make(map[string]string, len(ss))
 		for _, s := range ss {
 			tr.projects[s.ID] = s.ProjectID
@@ -316,7 +327,7 @@ func (a *Adapter) stamp(ctx context.Context, tr *tracker, ev *provider.Event) {
 		return
 	}
 	if _, ok := tr.projects[ev.SessionID]; !ok {
-		if ss, err := a.c.Sessions(ctx); err == nil {
+		if ss, err := a.backend().sessions(ctx); err == nil {
 			for _, s := range ss {
 				tr.projects[s.ID] = s.ProjectID
 			}
@@ -342,20 +353,20 @@ func defaultBackoff(attempt int) time.Duration {
 }
 
 func (a *Adapter) ReplyPermission(ctx context.Context, sid, pid string, r provider.Reply) error {
-	return a.c.ReplyPermission(ctx, sid, pid, r)
+	return a.backend().reply(ctx, sid, pid, r)
 }
 
 func (a *Adapter) SendPrompt(ctx context.Context, sid, text string) error {
-	return a.c.SendPrompt(ctx, sid, text)
+	return a.backend().prompt(ctx, sid, text)
 }
 
 // Abort aborts the session, then rejects every permission still pending for it so
 // nothing stays blocked; a permission someone else resolved meanwhile is fine.
 func (a *Adapter) Abort(ctx context.Context, sid string) error {
-	if err := a.c.Abort(ctx, sid); err != nil {
+	if err := a.backend().interrupt(ctx, sid); err != nil {
 		return err
 	}
-	perms, err := a.c.Permissions(ctx)
+	perms, err := a.backend().permissions(ctx)
 	if err != nil {
 		return err
 	}
@@ -364,20 +375,22 @@ func (a *Adapter) Abort(ctx context.Context, sid string) error {
 		if p.SessionID != sid {
 			continue
 		}
-		if err := a.c.ReplyPermission(ctx, sid, p.ID, provider.Reject); err != nil && !errors.Is(err, provider.ErrAlreadyResolved) {
+		if err := a.backend().reply(ctx, sid, p.ID, provider.Reject); err != nil && !errors.Is(err, provider.ErrAlreadyResolved) {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (a *Adapter) Sessions(ctx context.Context) ([]provider.Session, error) { return a.c.Sessions(ctx) }
+func (a *Adapter) Sessions(ctx context.Context) ([]provider.Session, error) {
+	return a.backend().sessions(ctx)
+}
 
 // UnresolvedPermissions reports the ids still pending on the server (GET /permission).
 // A read that fails returns the error: an empty list would read as "everything is
 // resolved", which is the one answer recovery must never guess.
 func (a *Adapter) UnresolvedPermissions(ctx context.Context) ([]string, error) {
-	perms, err := a.c.Permissions(ctx)
+	perms, err := a.backend().permissions(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +406,7 @@ func (a *Adapter) UnresolvedPermissions(ctx context.Context) ([]string, error) {
 // left out rather than mapped to "idle": the caller's absent-means-idle rule needs the
 // absence to survive this hop.
 func (a *Adapter) SessionStatusMap(ctx context.Context) (map[string]string, error) {
-	st, err := a.c.SessionStatus(ctx)
+	st, err := a.backend().status(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -410,70 +423,31 @@ func (a *Adapter) SessionStatusMap(ctx context.Context) (map[string]string, erro
 func (a *Adapter) SessionErrors(ctx context.Context, sids []string) (map[string]json.RawMessage, error) {
 	out := map[string]json.RawMessage{}
 	for _, sid := range sids {
-		msgs, err := a.c.Messages(ctx, sid)
+		r, err := a.backend().lastRun(ctx, sid)
 		if errors.Is(err, errNotFound) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if e := lastError(msgs); e != nil {
-			out[sid] = e
+		if r.Err != nil {
+			out[sid] = r.Err
 		}
 	}
 	return out, nil
 }
 
-// lastError is the error of the last message when it is an assistant message with a
-// non-null error, else nil. It never branches on the error's name.
-func lastError(msgs []message) json.RawMessage {
-	if len(msgs) == 0 {
-		return nil
-	}
-	m := msgs[len(msgs)-1]
-	if m.Info.Role != "assistant" || len(m.Info.Error) == 0 || string(m.Info.Error) == "null" {
-		return nil
-	}
-	return m.Info.Error
-}
-
-// Messages is a placeholder until the OpenCode 1.x transcript mapping lands: it reports
-// the capability as unsupported, which the API surfaces as a provider failure.
-func (a *Adapter) Messages(context.Context, string, int) ([]provider.Message, error) {
-	return nil, fmt.Errorf("opencode: messages: %w", errors.ErrUnsupported)
+// Messages lists a session's transcript through the backend.
+func (a *Adapter) Messages(ctx context.Context, sid string, limit int) ([]provider.Message, error) {
+	return a.backend().messages(ctx, sid, limit)
 }
 
 // CreateSession creates a session with the given permission rules and returns its id.
 func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, error) {
-	return a.c.CreateSession(ctx, rules)
+	return a.backend().createSession(ctx, rules)
 }
 
 var _ provider.Provider = (*Adapter)(nil)
-
-// decode unwraps a plain {type,properties} or wrapped {payload:{type,properties}} frame.
-func decode(data string) (typ string, props json.RawMessage) {
-	var f struct {
-		Type       string
-		Properties json.RawMessage
-		Payload    *struct {
-			Type       string
-			Properties json.RawMessage
-		}
-	}
-	if json.Unmarshal([]byte(data), &f) != nil {
-		return "", nil
-	}
-	if f.Payload != nil {
-		return f.Payload.Type, f.Payload.Properties
-	}
-	return f.Type, f.Properties
-}
-
-// perm is one entry of GET /permission.
-type perm struct {
-	ID        string `json:"id"`
-	SessionID string `json:"sessionID"`
-}
 
 // tracker turns raw frames into deduped provider events. It is owned by a
 // single goroutine and holds no lock.
