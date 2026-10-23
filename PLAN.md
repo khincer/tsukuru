@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-22 against `origin/main` (`010daee`).
+Last reviewed: 2026-10-23 against `origin/main` (`ade1e34`).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +9,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `010daee`, PRs #1–#47 merged |
+| `origin/main` | `ade1e34`, PRs #1–#55 merged |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
-| Web tests (Vitest, 400 tests) | pass |
+| Web tests (Vitest, 440 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -379,6 +379,31 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
   test; pinning the full refusal message). The spec's Content-Type clause was amended to
   decode-first at archive.
 
+### Phase 3, slice 6 — `p3-transcripts` (slices 1–6 shipped, PRs #49–#55; slice 7 pending)
+
+- Read-through session transcripts: `GET /api/v1/sessions/{session_id}/messages?limit=` (default
+  50, at most 200) reads `Provider.Messages` on each request and never writes to the event log.
+  Statuses are exactly 200/400/401/403/404/502 (provider failures are 502 with fixed text; the
+  cause is only logged).
+- Every field is scrubbed before it is capped (text, JSON-aware tool input, tool output, labels),
+  so a secret straddling the cut is fully redacted; each cut part carries `truncated`.
+- Fixed in passing (#50): an `sk-`/`ghp_` token right after a JSON escape (`\n`, `\t`, `\b`, `\f`,
+  `\uXXXX`) escaped the scrubber, on the existing `permission.asked` log path too. Tokens already
+  written that way stay in the append-only log.
+- Web: a "Transcript" section on the session screen, closed by default and loaded on open. Text
+  and "Thinking" are plain text; tool calls show `name — status` with collapsed input and output;
+  "(cut)" markers; a secrets notice and a cut notice; Refresh; an error state; stale responses
+  dropped; remounted per session.
+- Slices: 1 provider contract and fake (#49); 2a scrub functions (#50) and 2b handler (#51), split
+  for the review budget; 3 OpenAPI and types (#52); 4–6 web (#53–#55). Verify PASS for each.
+- Pending — slice 7 (R3, R4): the OpenCode 1.x mapping. `opencode.Adapter.Messages` is still a
+  placeholder, so a real Node answers 502 for transcripts. It needs a read-only live check against
+  an installed OpenCode **1.x** (response shape, time unit, part types and keys, tool statuses,
+  `?limit` order, unknown-session status, large output), then `client.Transcript` with an 8 MiB
+  bound. Archive follows slice 7.
+- Records: proposal #1094, decision #1098, spec #1106, design #1107, design gate #1121, tasks
+  #1120, apply #1122, verify #1123.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -461,7 +486,7 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 | 3 | ~~`p3-diff-view`~~ | shipped (see Done, PRs #41–#42) | — |
 | 4 | ~~`p3-devices-settings`~~ | shipped (see Done, PRs #44–#45); the effective-config endpoint is deferred | — |
 | 4b | ~~`p3-opencode-v2-gate`~~ | shipped (see Done, PR #47): OpenCode 2.x refused with a clear error | — |
-| 5 | `p3-transcripts` | provider `Messages` contract, OpenCode 1.x adapter and fake, REST, web view | next; largest; the adapter slice needs a live OpenCode **1.x** shape check |
+| 5 | `p3-transcripts` | slices 1–6 shipped (see Done, PRs #49–#55); slice 7, the OpenCode 1.x mapping, is pending | slice 7 needs a live OpenCode **1.x** shape check (user-owned) |
 | 5b | `p5-opencode-v2` (working name) | an OpenCode 2.x adapter on `/api/*` (health, sessions, event stream, permissions, prompt, abort, messages) | needed before Tsukuru runs on OpenCode 2.x; another live check first |
 | 6 | `p3-native-pwa` or `p3-native-shell` | only if a native shell is wanted | depends on the user's shell decision |
 
@@ -525,3 +550,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p3-event-timeline` | #1031 (proposal #1024, verify #1029) |
 | `p3-devices-settings` | #1085 (explore #1078, verify #1084) |
 | `p3-opencode-v2-gate` | #1105 (live check #1093, verify #1104) |
+| `p3-transcripts` | not archived yet, slice 7 pending (tasks #1120, verify #1123) |
