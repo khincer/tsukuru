@@ -1643,6 +1643,40 @@ func TestLeaseLostExits1(t *testing.T) {
 	}
 }
 
+// A beat slower than the interval must still be followed by a full idle interval: a
+// ticker would fire again at once, and back-to-back writes on a slow disk starve every
+// other connection's busy handler (SQLITE_BUSY after busy_timeout).
+func TestKeepLeaseIdlesAfterSlowBeat(t *testing.T) {
+	const every = 20 * time.Millisecond
+	var mu sync.Mutex
+	var starts, ends []time.Time
+	ctx, cancel := context.WithCancel(context.Background())
+	done := keepLease(ctx, func(context.Context) error {
+		mu.Lock()
+		starts = append(starts, time.Now())
+		n := len(starts)
+		mu.Unlock()
+		time.Sleep(3 * every)
+		mu.Lock()
+		ends = append(ends, time.Now())
+		mu.Unlock()
+		if n == 4 {
+			cancel()
+		}
+		return nil
+	}, every, make(chan error, 1), cancel)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("keepLease did not stop")
+	}
+	for i := 1; i < len(starts); i++ {
+		if gap := starts[i].Sub(ends[i-1]); gap < every {
+			t.Errorf("beat %d began %v after beat %d ended, want at least %v", i+1, gap, i, every)
+		}
+	}
+}
+
 func TestHeartbeatWriteFailureStops(t *testing.T) {
 	fastHeartbeat(t)
 	path := dbFile(t)
