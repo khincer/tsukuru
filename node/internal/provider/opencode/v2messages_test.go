@@ -96,8 +96,9 @@ func TestV2MessagesRoleMapping(t *testing.T) {
 		{"skill", `{"id":"m","type":"skill","time":{"created":7}}`, "other", []provider.Part{}},
 		{"compaction", `{"id":"m","type":"compaction","time":{"created":7}}`, "other", []provider.Part{}},
 		{"idle", `{"id":"m","type":"idle","outcome":"succeeded","time":{"created":7}}`, "other", []provider.Part{}},
-		{"agent-selected", `{"id":"m","type":"agent-selected","time":{"created":7}}`, "other", []provider.Part{}},
-		{"model-selected", `{"id":"m","type":"model-selected","time":{"created":7}}`, "other", []provider.Part{}},
+		{"agent-switched", `{"id":"m","type":"agent-switched","time":{"created":7}}`, "other", []provider.Part{}},
+		{"model-switched", `{"id":"m","type":"model-switched","time":{"created":7}}`, "other", []provider.Part{}},
+		{"location-switched", `{"id":"m","type":"location-switched","time":{"created":7}}`, "other", []provider.Part{}},
 		{"unknown", `{"id":"m","type":"brand-new","text":"leak","time":{"created":7}}`, "other", []provider.Part{}},
 	}
 	for _, c := range cases {
