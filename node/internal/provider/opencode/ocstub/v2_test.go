@@ -1,0 +1,118 @@
+package ocstub
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
+)
+
+func TestOcstubV2Auth(t *testing.T) {
+	s := NewV2("pw")
+	defer s.Close()
+	code, body, h := doAt(t, s.srv.URL, "GET", "/global/health", "", "")
+	if code != 200 || !strings.HasPrefix(h.Get("Content-Type"), "text/html") || !strings.Contains(body, "<html") {
+		t.Fatalf("health: %d %q %v", code, body, h)
+	}
+	for _, path := range []string{"/api/info", "/api/session", "/api/session/active", "/api/permission/request"} {
+		if code, _, h := doAt(t, s.srv.URL, "GET", path, "", ""); code != 401 || h.Get("WWW-Authenticate") == "" {
+			t.Errorf("%s without credential: %d %v", path, code, h)
+		}
+		if code, _, _ := doAt(t, s.srv.URL, "GET", path, "", "wrong"); code != 401 {
+			t.Errorf("%s wrong password: %d", path, code)
+		}
+		if code, _, _ := doAt(t, s.srv.URL, "GET", path, "", "pw"); code != 200 {
+			t.Errorf("%s right password: %d", path, code)
+		}
+	}
+	open := NewV2("")
+	defer open.Close()
+	if code, _, _ := doAt(t, open.srv.URL, "GET", "/api/info", "", ""); code != 200 {
+		t.Fatalf("NewV2(\"\") must disable auth, got %d", code)
+	}
+}
+
+// Every body the v2 stub serves must validate against the vendored 2.0.29 schema, so the
+// stub cannot drift from the server the adapter targets.
+func TestOcstubV2SchemaConformance(t *testing.T) {
+	raw, err := os.ReadFile("../testdata/opencode-2.0.29-subset.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := jsonschema.UnmarshalJSON(strings.NewReader(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource("mem://subset.json", doc); err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string, body string) {
+		t.Helper()
+		sch, err := c.Compile("mem://subset.json#/components/schemas/" + name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		v, err := jsonschema.UnmarshalJSON(strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("%s: body %q: %v", name, body, err)
+		}
+		if err := sch.Validate(v); err != nil {
+			t.Errorf("%s: %v\nbody: %s", name, err, body)
+		}
+	}
+
+	s := NewV2("")
+	defer s.Close()
+	s.AddSession("ses_1")
+	s.Ask("ses_1", "per_1")
+
+	get := func(path string) string {
+		t.Helper()
+		code, body, _ := doAt(t, s.srv.URL, "GET", path, "", "")
+		if code != 200 {
+			t.Fatalf("GET %s: %d %s", path, code, body)
+		}
+		return body
+	}
+	post := func(path, body string) (int, string) {
+		t.Helper()
+		code, out, _ := doAt(t, s.srv.URL, "POST", path, body, "")
+		return code, out
+	}
+	check("resp.info", get("/api/info"))
+	check("resp.sessions", get("/api/session"))
+	check("resp.active", get("/api/session/active"))
+	check("resp.permissions", get("/api/permission/request"))
+	check("resp.messages", get("/api/session/ses_1/message?limit=5&order=desc"))
+
+	// Request bodies the adapter will send are valid, and the stub accepts them.
+	reqCreate := `{"permissions":[{"action":"bash","resource":"*","effect":"allow"}]}`
+	check("req.createSession", reqCreate)
+	code, out := post("/api/session", reqCreate)
+	if code != 200 {
+		t.Fatalf("POST /api/session: %d %s", code, out)
+	}
+	check("resp.createSession", out)
+	var created struct{ Data struct{ ID string } }
+	if err := json.Unmarshal([]byte(out), &created); err != nil || created.Data.ID == "" {
+		t.Fatalf("created id: %q %v", out, err)
+	}
+	check("req.prompt", `{"text":"hi","delivery":"queue"}`)
+	code, out = post("/api/session/ses_1/prompt", `{"text":"hi","delivery":"queue"}`)
+	if code != 200 {
+		t.Fatalf("prompt: %d %s", code, out)
+	}
+	check("resp.prompt", out)
+	code, out = post("/api/session/ses_1/interrupt?resume=false", "")
+	if code != 200 {
+		t.Fatalf("interrupt: %d %s", code, out)
+	}
+	check("resp.interrupt", out)
+	check("req.reply", `{"decision":"once"}`)
+	if code, out = post("/api/session/ses_1/permission/per_1/reply", `{"decision":"once"}`); code != 204 || out != "" {
+		t.Fatalf("reply: %d %q", code, out)
+	}
+}
