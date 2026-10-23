@@ -63,6 +63,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "POST", prefix+"/approvals/{permission_id}/reply", h.reply)
 	route(m, "GET", prefix+"/sessions", h.sessions)
 	route(m, "GET", prefix+"/sessions/{session_id}/commands", h.sessionCommands)
+	route(m, "GET", prefix+"/sessions/{session_id}/messages", h.messages)
 	route(m, "GET", prefix+"/projects/{project_id}/commands", h.projectCommands)
 	route(m, "GET", prefix+"/events", h.eventsPage)
 	route(m, "GET", prefix+"/commands/{command_id}", h.command)
@@ -691,6 +692,103 @@ func capDiff(diff string) (string, bool) {
 		n++
 	}
 	return strings.TrimSuffix(b.String(), "\n"), true
+}
+
+const (
+	defaultMessages = 50
+	maxMessages     = 200
+	maxLabel        = 256 // bytes of an id, tool name or tool status
+)
+
+// messages reads a session's newest transcript through the provider and serves it normalized, scrubbed
+// and capped. It is read-through: nothing is appended to the log or kept. The statuses are 200, 400,
+// 401/403 (the chain), 404 (ErrSessionNotFound) and 502 (any other provider error, wrapped in
+// ErrProvider so the cause is logged and never echoed); the store is never touched, so there is no 500.
+func (h *handlers) messages(w http.ResponseWriter, r *http.Request) {
+	limit, err := intParam(r.URL.Query(), "limit", defaultMessages, 1)
+	if err != nil {
+		writeErr(w, 400, "bad_request", err.Error())
+		return
+	}
+	n := int(min(limit, maxMessages))
+	got, err := h.p.Messages(r.Context(), r.PathValue("session_id"), n+1) // one extra says whether more existed
+	if errors.Is(err, provider.ErrSessionNotFound) {
+		writeErr(w, 404, "not_found", "no such session")
+		return
+	}
+	if err != nil {
+		h.fail(w, r, fmt.Errorf("%w: %w", commands.ErrProvider, err))
+		return
+	}
+	truncated := len(got) > n
+	if truncated {
+		got = got[len(got)-n:]
+	}
+	out := make([]provider.Message, len(got))
+	for i, m := range got {
+		out[i] = h.cleanMessage(m)
+		for _, p := range out[i].Parts {
+			truncated = truncated || p.Truncated
+		}
+	}
+	writeJSON(w, 200, struct {
+		Messages  []provider.Message `json:"messages"`
+		Truncated bool               `json:"truncated"`
+	}{out, truncated})
+}
+
+// cleanMessage forces the role and every part type into the known sets (anything else is "other" with
+// no payload, whatever the provider) and scrubs and caps what is left.
+func (h *handlers) cleanMessage(m provider.Message) provider.Message {
+	role := m.Role
+	if role != "user" && role != "assistant" && role != "system" {
+		role = "other"
+	}
+	out := provider.Message{ID: h.label(m.ID), Role: role, Time: m.Time, Parts: make([]provider.Part, len(m.Parts))}
+	for i, p := range m.Parts {
+		out.Parts[i] = h.cleanPart(p)
+	}
+	return out
+}
+
+func (h *handlers) cleanPart(p provider.Part) provider.Part {
+	out := provider.Part{Type: p.Type, Truncated: p.Truncated}
+	switch {
+	case p.Type == "text" || p.Type == "reasoning":
+		var cut bool
+		out.Text, cut = h.cleanText(p.Text, h.svc.ScrubText)
+		out.Truncated = out.Truncated || cut
+	case p.Type == "tool" && p.Tool != nil:
+		t := &provider.ToolCall{Name: h.label(p.Tool.Name), Status: h.label(p.Tool.Status)}
+		var c1, c2 bool
+		t.Input, c1 = h.cleanText(p.Tool.Input, h.svc.ScrubToolInput)
+		t.Output, c2 = h.cleanText(p.Tool.Output, h.svc.ScrubText)
+		out.Tool, out.Truncated = t, out.Truncated || c1 || c2
+	default:
+		out = provider.Part{Type: "other"}
+	}
+	return out
+}
+
+// cleanText scrubs the WHOLE text first and caps after, so a cut can never split a secret into a
+// fragment the patterns no longer match, nor leave a JSON key unseen. It reports any cut.
+func (h *handlers) cleanText(s string, scrub func(string) (string, bool)) (string, bool) {
+	out, cut := scrub(s)
+	out, cut2 := capDiff(out)
+	return out, cut || cut2
+}
+
+// label scrubs an identifier-like field and keeps at most maxLabel bytes, on a rune boundary.
+func (h *handlers) label(s string) string {
+	s, _ = h.svc.ScrubText(s)
+	if len(s) <= maxLabel {
+		return s
+	}
+	i := maxLabel
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
 }
 
 // git runs one read-only git command in dir. The pager is off and the global and system config are
