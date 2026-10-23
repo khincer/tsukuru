@@ -1219,3 +1219,13 @@ it('disclosure: the screen keeps exactly one h2, so the route focus rule cannot 
   expect(document.querySelectorAll('h2')).toHaveLength(1)
   expect(screen.getByRole('heading', { level: 3, name: 'Commands', hidden: true }).tagName).toBe('H3')
 })
+
+it('mounts a closed Transcript section right after Changes, and a closed section reads nothing', () => {
+  const { calls } = boot()
+  show()
+  const changes = screen.getByText('Changes', { selector: 'summary' }).closest('details') as HTMLDetailsElement
+  const transcript = screen.getByText('Transcript', { selector: 'summary' }).closest('details') as HTMLDetailsElement
+  expect(changes.nextElementSibling).toBe(transcript)
+  expect(transcript.open).toBe(false)
+  expect(calls).toHaveLength(0)
+})
