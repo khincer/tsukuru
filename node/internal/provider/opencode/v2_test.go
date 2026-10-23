@@ -20,7 +20,6 @@ func TestV2StubsReturnUnsupported(t *testing.T) {
 		"reply":     func() error { return b.reply(bg, "s1", "p1", provider.Once) },
 		"prompt":    func() error { return b.prompt(bg, "s1", "hi") },
 		"interrupt": func() error { return b.interrupt(bg, "s1") },
-		"messages":  func() error { _, err := b.messages(bg, "s1", 10); return err },
 	}
 	for op, call := range calls {
 		err := call()
@@ -120,7 +119,7 @@ func TestV2Permissions(t *testing.T) {
 		t.Fatalf("none: %+v %v", got, err)
 	}
 	if got := req.Method + " " + req.URL.RequestURI(); got != "GET /api/permission/request" {
-		t.Errorf("request %q (the list is global: no location scoping)", got)
+		t.Errorf("request %q (the request names no location; whether the server scopes the list to one is provisional until the live check, design D6)", got)
 	}
 }
 
@@ -249,5 +248,19 @@ func TestV2ReadsHeaderAuthOnly(t *testing.T) {
 		if !errors.Is(err, errUnauthorized) || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "wrong-secret") {
 			t.Errorf("%s wrong password: %v", op, err)
 		}
+	}
+}
+
+// time.updated is a JSON number: a fractional value must not fail the whole list.
+func TestV2SessionsFractionalUpdated(t *testing.T) {
+	b, _ := v2Canned(t, 200, `{"data":[
+{"id":"ses_1","projectID":"p","title":"A","time":{"created":1,"updated":1700000000123.75},"location":{"directory":"/a"}},
+{"id":"ses_2","projectID":"p","title":"B","time":{"created":1,"updated":1.7e12},"location":{"directory":"/b"}}]}`)
+	got, err := b.sessions(bg)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %+v %v", got, err)
+	}
+	if got[0].Updated != 1700000000123 || got[1].Updated != 1700000000000 {
+		t.Errorf("Updated = %d, %d, want 1700000000123, 1700000000000", got[0].Updated, got[1].Updated)
 	}
 }

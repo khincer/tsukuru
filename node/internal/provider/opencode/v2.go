@@ -37,7 +37,8 @@ func (v2) decode(string) (string, json.RawMessage, string, bool) { return "", ni
 
 func (v2) idle() time.Duration { return idleV2 }
 
-// permissions lists the unresolved requests of the whole server (GET /api/permission/request).
+// permissions lists the unresolved requests (GET /api/permission/request). The request names no
+// location; whether the server scopes the list to one is provisional until the live check (design D6).
 func (v v2) permissions(ctx context.Context) ([]perm, error) {
 	var r struct {
 		Data []perm `json:"data"`
@@ -71,7 +72,7 @@ func (v v2) sessions(ctx context.Context) ([]provider.Session, error) {
 			ProjectID string `json:"projectID"`
 			Title     string `json:"title"`
 			Time      struct {
-				Updated int64 `json:"updated"`
+				Updated float64 `json:"updated"` // a JSON number: tolerate a fraction
 			} `json:"time"`
 			Location struct {
 				Directory string `json:"directory"`
@@ -83,7 +84,7 @@ func (v v2) sessions(ctx context.Context) ([]provider.Session, error) {
 	}
 	out := make([]provider.Session, len(r.Data))
 	for i, s := range r.Data {
-		out[i] = provider.Session{ID: s.ID, ProjectID: s.ProjectID, Directory: s.Location.Directory, Title: s.Title, Updated: s.Time.Updated}
+		out[i] = provider.Session{ID: s.ID, ProjectID: s.ProjectID, Directory: s.Location.Directory, Title: s.Title, Updated: int64(s.Time.Updated)}
 	}
 	return out, nil
 }
@@ -141,10 +142,6 @@ func (v2) reply(context.Context, string, string, provider.Reply) error { return 
 func (v2) prompt(context.Context, string, string) error { return v2Stub("prompt") }
 
 func (v2) interrupt(context.Context, string) error { return v2Stub("interrupt") }
-
-func (v2) messages(context.Context, string, int) ([]provider.Message, error) {
-	return nil, v2Stub("messages")
-}
 
 // createSession creates a session whose permission rules force the given actions.
 func (v v2) createSession(ctx context.Context, rules []Rule) (string, error) {
