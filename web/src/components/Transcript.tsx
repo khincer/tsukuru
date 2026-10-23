@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, type MessagesResponse } from '../api/client'
 import type { components } from '../api/schema'
+import { errorText } from './ui'
 
 type Session = components['schemas']['Session']
 type Message = MessagesResponse['messages'][number]
@@ -35,31 +36,59 @@ function PartView({ part }: { part: Part }) {
 
 export function Transcript({ session }: { session: Session }) {
   const [open, setOpen] = useState(false)
-  const [data, setData] = useState<MessagesResponse | null>(null)
-  // No answer yet while open is the only "loading": storing it too would be a second way to say it.
-  const loading = open && data === null
+  const [nonce, setNonce] = useState(0) // Refresh: a new read of the same session
+  // The answer and the read it came from: the effect compares that read with the one being asked for.
+  const [held, setHeld] = useState<{ nonce: number; data: MessagesResponse } | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const data = held?.data ?? null
+  const heldNonce = held?.nonce
+  // Nothing held and nothing failed means a read is in flight; storing that too would be a second way
+  // to say it, and the two would eventually disagree.
+  const loading = open && data === null && error === null
 
-  // The first open reads; closing and opening again keeps what is held.
+  // A different session is a different transcript: the old one must never sit under the new name, so a
+  // session change drops what is on screen. A refresh does not — see below.
   useEffect(() => {
-    if (!open || data !== null) return
+    setHeld(null)
+    setError(null)
+  }, [session.id])
+
+  // One effect owns every read: the panel opened, the route moved to another session, or the operator
+  // pressed Refresh. Closing and opening again keeps what is held; `stale` drops an answer that
+  // arrives after any of those, so one session's words can never be painted under another one's name.
+  useEffect(() => {
+    if (!open || heldNonce === nonce) return
     let stale = false
+    // A failure leaves the held transcript alone on purpose: the last read plus the reason it is out of
+    // date says more than a blank panel.
     api
       .messages(session.id)
       .then((next) => {
-        if (!stale) setData(next)
+        if (!stale) {
+          setHeld({ nonce, data: next })
+          setError(null)
+        }
       })
-      .catch(() => {
-        // the failure state is drawn by a later change; the rejection must not escape unhandled
+      .catch((reason: unknown) => {
+        if (!stale) setError(errorText(reason))
       })
     return () => {
       stale = true
     }
-  }, [open, data, session.id])
+  }, [open, session.id, nonce, heldNonce])
 
   return (
     <details className="transcript" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>Transcript</summary>
       <div className="transcript-body">
+        <div className="transcript-actions">
+          <button type="button" className="quiet" onClick={() => setNonce((n) => n + 1)}>
+            Refresh
+          </button>
+        </div>
+        <p className="meta">Secrets in tool input and output may not be fully redacted.</p>
+        {data?.truncated ? <p className="meta">Older messages or long parts were cut — this is not the whole transcript.</p> : null}
+        {error ? <p className="problem" role="alert">{error}</p> : null}
         {loading ? <p className="meta">Reading the transcript…</p> : null}
         {data ? (
           <ul className="transcript-messages">
