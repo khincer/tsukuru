@@ -556,7 +556,8 @@ body {
   text-transform: uppercase;
 }
 
-.changes-actions {
+.changes-actions,
+.transcript-actions {
   margin: 12px 0;
 }
 
