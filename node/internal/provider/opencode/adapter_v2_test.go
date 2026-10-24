@@ -46,6 +46,7 @@ func connectV2(t *testing.T, stub *ocstub.V2, tune func(*Adapter)) <-chan provid
 		t.Fatal(err)
 	}
 	a.be = v2{a.c}
+	a.runs = true
 	tune(a)
 	ctx, cancel := context.WithCancel(bg)
 	t.Cleanup(cancel)
