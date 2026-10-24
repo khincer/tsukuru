@@ -7,8 +7,10 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"tsukuru/node/internal/events"
+	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
 )
 
@@ -223,4 +225,58 @@ func TestRecoveryDurableStillQueriesAndKeepsAcknowledged(t *testing.T) {
 		t.Fatal("a durable provider must still be asked for the truth")
 	}
 	wantTrail(t, st, id, Requested, Accepted, Dispatched, Acknowledged)
+}
+
+// One undecodable open row must not strand the commands after it: they still end FAILED and
+// the run returns an error (the loop collects errors and joins them, it does not stop).
+func TestRecoveryNonDurableContinuesPastABadRow(t *testing.T) {
+	f := fake.New()
+	nonDurable(f)
+	// Built by hand: newService's audit would (rightly) flag the deliberately bad row.
+	st, err := events.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	svc := New(st, f, func() time.Time { return time.Unix(0, 0) })
+	a := crashThrough(t, svc, f, "p1", Requested, Accepted, Dispatched)
+	// Valid JSON (the open-commands query reads its state) that does not decode as a payload.
+	if _, err := st.Append(ctx, nil, events.Event{TS: "1970-01-01T00:00:00Z", Type: transitioned,
+		SessionID: "s1", CorrelationID: "cmd-bad", Payload: []byte(`{"command_id":7,"state":"DISPATCHED"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	b := crashThrough(t, svc, f, "p2", Requested, Accepted, Dispatched, Acknowledged)
+	if err := svc.RunRecovery(ctx); err == nil {
+		t.Fatal("RunRecovery = nil, want the decode error of the bad row")
+	}
+	for _, id := range []string{a, b} {
+		if state, _ := st.LatestState(ctx, id); state != string(Failed) {
+			t.Fatalf("command %s is %s, want FAILED despite the bad row", id, state)
+		}
+	}
+}
+
+// The FAILED row carries the project of the command's own previous row.
+func TestRecoveryNonDurableKeepsTheProject(t *testing.T) {
+	f := fake.New()
+	nonDurable(f)
+	svc, st := newService(t, f)
+	f.Ask("s1", "p1")
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1",
+		PermissionID: "p1", ProjectID: "proj-1"}); err != nil {
+		t.Fatal(err)
+	}
+	c := &cmd{payload: payload{CommandID: "cmd-p1", Kind: kind, PermissionID: "p1", Reply: provider.Once},
+		session: "s1", project: "proj-1"}
+	stepChain(t, svc, c, "", []State{Requested, Accepted, Dispatched})
+	if err := svc.RunRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e, ok, err := st.Latest(ctx, "cmd-p1")
+	if err != nil || !ok {
+		t.Fatalf("Latest ok=%v err=%v", ok, err)
+	}
+	if latestPayload(t, st, "cmd-p1").State != Failed || e.ProjectID != "proj-1" {
+		t.Fatalf("newest row state/project = %+v / %q, want FAILED / proj-1", latestPayload(t, st, "cmd-p1"), e.ProjectID)
+	}
 }
