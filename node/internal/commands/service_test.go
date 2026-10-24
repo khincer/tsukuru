@@ -375,6 +375,32 @@ func TestIngestScrubsSecretsInPermissionAsked(t *testing.T) {
 	}
 }
 
+// A v2 asked event carries the whole request (action, resources, save, source); that raw
+// provider data is scrubbed like any other asked payload before the log stores it.
+func TestSecretsScrubsRaw(t *testing.T) {
+	svc, st := newService(t, fake.New())
+	svc.Secrets = []string{"opencodeserverpassword"}
+	raw := []byte(`{"action":"shell","id":"per_1","resources":["curl -H opencodeserverpassword --token=abc123 https://x"],"save":"never","sessionID":"s1","source":"tool","synthetic":true}`)
+	if err := svc.Ingest(ctx, provider.Event{Type: provider.PermissionAsked, SessionID: "s1", PermissionID: "per_1", Raw: raw}); err != nil {
+		t.Fatal(err)
+	}
+	rows := rowsOf(t, st, "provider.permission.asked")
+	if len(rows) != 1 {
+		t.Fatalf("got %d asked rows, want 1", len(rows))
+	}
+	stored := string(rows[0].Payload)
+	for _, forbidden := range []string{"opencodeserverpassword", "abc123"} {
+		if strings.Contains(stored, forbidden) {
+			t.Errorf("stored payload still contains %q: %s", forbidden, stored)
+		}
+	}
+	for _, wanted := range []string{"shell", "[scrubbed]", "curl"} {
+		if !strings.Contains(stored, wanted) {
+			t.Errorf("stored payload missing %q: %s", wanted, stored)
+		}
+	}
+}
+
 // TestAddSecretConcurrentWithIngest is the -race proof for the scrub list: a pair
 // re-mint appends to Secrets while Ingest reads it, and AddSecret must never take
 // Service.mu, so a pair line cannot wait behind a provider call. After the join, one

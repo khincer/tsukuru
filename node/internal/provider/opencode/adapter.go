@@ -599,13 +599,15 @@ func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }, 
 		out = append(out, provider.Event{Type: typ, SessionID: sid, PermissionID: pid, Raw: b})
 	}
 	now := map[string]string{}
+	full := map[string]json.RawMessage{} // the request as the server sent it, when it kept it
 	for _, p := range perms {
 		now[p.ID] = p.SessionID
+		full[p.ID] = p.Raw
 	}
 	for _, id := range sortedKeys(now) {
 		if _, known := t.pending[id]; !known {
 			t.pending[id] = now[id]
-			synth(provider.PermissionAsked, now[id], id, map[string]any{"id": id, "sessionID": now[id]})
+			synth(provider.PermissionAsked, now[id], id, askedRaw(id, now[id], full[id]))
 		}
 	}
 	for _, id := range sortedKeys(t.pending) {
@@ -641,6 +643,17 @@ func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }, 
 		}
 	}
 	return out
+}
+
+// askedRaw is the body of a synthetic asked event: the full request the server kept, so the
+// human sees what is being asked, or only the ids when it kept none (v1). A request that is not
+// a JSON object falls back to the ids.
+func askedRaw(id, sid string, full json.RawMessage) map[string]any {
+	var m map[string]any
+	if len(full) > 0 && json.Unmarshal(full, &m) == nil && m != nil {
+		return m
+	}
+	return map[string]any{"id": id, "sessionID": sid}
 }
 
 func sortedKeys[V any](m map[string]V) []string {

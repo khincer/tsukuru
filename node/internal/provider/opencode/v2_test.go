@@ -97,6 +97,15 @@ func TestV2StatusAllActiveBusy(t *testing.T) {
 	}
 }
 
+// noRaw drops each request body, leaving id and session for a comparison.
+func noRaw(ps []perm) []perm {
+	out := make([]perm, len(ps))
+	for i, p := range ps {
+		out[i] = perm{ID: p.ID, SessionID: p.SessionID}
+	}
+	return out
+}
+
 // Raw (the full request) arrives with the event slice; the list carries id and session. A nil
 // sids asks every active session, one per-session request each, in sorted order.
 func TestV2PermissionsTwoActiveSessions(t *testing.T) {
@@ -108,7 +117,7 @@ func TestV2PermissionsTwoActiveSessions(t *testing.T) {
 	b := v2{newClient(stub.URL(), "")}
 	want := []perm{{ID: "per_0", SessionID: "s2"}, {ID: "per_1", SessionID: "s2"}, {ID: "per_2", SessionID: "s1"}}
 	got, err := b.permissions(bg, nil)
-	if err != nil || !reflect.DeepEqual(got, want) {
+	if err != nil || !reflect.DeepEqual(noRaw(got), want) {
 		t.Fatalf("nil sids: got %+v %v, want %+v", got, err, want)
 	}
 	reqs := stub.Requests()
@@ -129,7 +138,7 @@ func TestV2PermissionsListedSidsSortedDeduped(t *testing.T) {
 	stub.Ask("s3", "per_3")
 	b := v2{newClient(stub.URL(), "")}
 	got, err := b.permissions(bg, []string{"s2", "s1", "s2"})
-	if want := []perm{{ID: "per_1", SessionID: "s1"}, {ID: "per_2", SessionID: "s2"}}; err != nil || !reflect.DeepEqual(got, want) {
+	if want := []perm{{ID: "per_1", SessionID: "s1"}, {ID: "per_2", SessionID: "s2"}}; err != nil || !reflect.DeepEqual(noRaw(got), want) {
 		t.Fatalf("got %+v %v, want %+v", got, err, want)
 	}
 	if want := []string{"GET /api/session/s1/permission", "GET /api/session/s2/permission"}; !reflect.DeepEqual(stub.Requests(), want) {
@@ -145,7 +154,7 @@ func TestV2PermissionsListedSidsSortedDeduped(t *testing.T) {
 func TestV2PermissionsDedupedByID(t *testing.T) {
 	b, _ := v2Canned(t, 200, `{"data":[{"id":"per_1","sessionID":"s1"}]}`)
 	got, err := b.permissions(bg, []string{"s1", "s2"})
-	if want := []perm{{ID: "per_1", SessionID: "s1"}}; err != nil || !reflect.DeepEqual(got, want) {
+	if want := []perm{{ID: "per_1", SessionID: "s1"}}; err != nil || !reflect.DeepEqual(noRaw(got), want) {
 		t.Fatalf("got %+v %v, want %+v", got, err, want)
 	}
 }
@@ -158,7 +167,7 @@ func TestV2PermissionsSessionGoneNone(t *testing.T) {
 	stub.Ask("s2", "per_2")
 	stub.Forget("s1")
 	got, err := v2{newClient(stub.URL(), "")}.permissions(bg, []string{"s1", "s2", "never"})
-	if want := []perm{{ID: "per_2", SessionID: "s2"}}; err != nil || !reflect.DeepEqual(got, want) {
+	if want := []perm{{ID: "per_2", SessionID: "s2"}}; err != nil || !reflect.DeepEqual(noRaw(got), want) {
 		t.Fatalf("got %+v %v, want only s2's", got, err)
 	}
 }

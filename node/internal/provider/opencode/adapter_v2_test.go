@@ -21,6 +21,12 @@ func started(sid string) string {
 	return ocstub.Frame("session.execution.started", map[string]string{"sessionID": sid})
 }
 
+// succeeded is a session.execution.succeeded frame for sid: a resync trigger that decodes to
+// no event.
+func succeeded(sid string) string {
+	return ocstub.Frame("session.execution.succeeded", map[string]string{"sessionID": sid})
+}
+
 // connectedV2 starts a v2 stub and an adapter on it. Connect's version gate refuses 2.x
 // until the probe lands, so the test enters through start with the v2 backend selected.
 func connectedV2(t *testing.T, tune func(*Adapter)) (*ocstub.V2, <-chan provider.Event) {
@@ -85,7 +91,6 @@ func TestV2TriggerSetDecode(t *testing.T) {
 	}{
 		{"permission.asked", true},
 		{"permission.replied", true},
-		{"session.execution.started", true},
 		{"session.execution.succeeded", true},
 		{"session.execution.interrupted", true},
 		{"session.execution.failed", true},
@@ -131,7 +136,7 @@ func TestV2ContinuousDeltasResyncWithinCoalesceMax(t *testing.T) {
 	})
 	stub.Ask("s1", "p1") // appears only through a resync
 	delta := ocstub.Frame("session.text.delta", map[string]string{"sessionID": "s1"})
-	stub.Emit(started("s1") + delta + delta + delta + delta +
+	stub.Emit(succeeded("s1") + delta + delta + delta + delta +
 		ocstub.Frame("permission.asked", map[string]string{"id": "p2", "sessionID": "s1"}))
 	// 100ms per clock read: the bound (250ms) is reached on the third frame, long before the
 	// buffered burst runs dry, so the resync's p1 comes before the live p2.

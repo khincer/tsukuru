@@ -213,7 +213,7 @@ func TestTrackerResync(t *testing.T) {
 	}
 	t.Run("fresh tracker synthesizes permissions first, sorted", func(t *testing.T) {
 		tr := newTracker()
-		got := tr.resync([]perm{{"per_2", "s1"}, {"per_1", "s1"}}, st(map[string]string{"s2": "busy", "s1": "retry"}), nil)
+		got := tr.resync([]perm{{ID: "per_2", SessionID: "s1"}, {ID: "per_1", SessionID: "s1"}}, st(map[string]string{"s2": "busy", "s1": "retry"}), nil)
 		want := []string{"permission.asked|s1|per_1", "permission.asked|s1|per_2", "session.status|s1|", "session.status|s2|"}
 		if !reflect.DeepEqual(render(got), want) {
 			t.Fatalf("got %q want %q", render(got), want)
@@ -247,7 +247,7 @@ func TestTrackerResync(t *testing.T) {
 	t.Run("unchanged state emits nothing", func(t *testing.T) {
 		tr := newTracker()
 		run(tr, asked("per_1", "s1"), stat("s1", "busy"))
-		if evs := tr.resync([]perm{{"per_1", "s1"}}, st(map[string]string{"s1": "busy"}), nil); len(evs) != 0 {
+		if evs := tr.resync([]perm{{ID: "per_1", SessionID: "s1"}}, st(map[string]string{"s1": "busy"}), nil); len(evs) != 0 {
 			t.Fatalf("got %v", render(evs))
 		}
 	})
@@ -279,7 +279,7 @@ func TestTrackerResync(t *testing.T) {
 	})
 	t.Run("frames after a resync are deduped against it", func(t *testing.T) {
 		tr := newTracker()
-		tr.resync([]perm{{"per_1", "s1"}}, st(map[string]string{"s1": "busy"}), nil)
+		tr.resync([]perm{{ID: "per_1", SessionID: "s1"}}, st(map[string]string{"s1": "busy"}), nil)
 		if got := run(tr, asked("per_1", "s1"), stat("s1", "busy")); len(got) != 0 {
 			t.Fatalf("got %q", got)
 		}
