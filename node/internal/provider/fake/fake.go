@@ -46,11 +46,13 @@ type Fake struct {
 	errs     map[string]json.RawMessage // session id -> error of its newest run, from session.error events
 	prompts  int
 	msgs     map[string][]provider.Message // session id -> transcript, oldest first
+	caps     provider.Capabilities         // set by New; SetCapabilities overrides it
 }
 
 func New() *Fake {
 	f := &Fake{ch: make(chan provider.Event, 64), pending: map[string]string{}, replied: map[string]bool{},
-		status: map[string]string{}, errs: map[string]json.RawMessage{}, msgs: map[string][]provider.Message{}}
+		status: map[string]string{}, errs: map[string]json.RawMessage{}, msgs: map[string][]provider.Message{},
+		caps: provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true}}
 	f.OnReply = func(c Call) ([]provider.Event, error) {
 		return []provider.Event{
 			{Type: provider.PermissionReplied, SessionID: c.SessionID, PermissionID: c.PermissionID},
@@ -64,6 +66,21 @@ func New() *Fake {
 		}, nil
 	}
 	return f
+}
+
+// Capabilities reports the fake's capabilities: durable permissions, transcripts and
+// queued prompts, and neither StartSession nor AlwaysReply, unless a test overrode them.
+func (f *Fake) Capabilities() provider.Capabilities {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.caps
+}
+
+// SetCapabilities overrides the capabilities, so tests can drive both recovery rules.
+func (f *Fake) SetCapabilities(c provider.Capabilities) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.caps = c
 }
 
 func status(sid, t string) provider.Event {

@@ -70,6 +70,17 @@ type Adapter struct {
 	mu      sync.Mutex
 	started bool
 	be      backend // v1 until Connect selects; always read through backend()
+	queued  bool    // Capabilities.QueuedPrompts; set by Connect after the version probe
+}
+
+// Capabilities reports what this adapter supports, without any I/O. Permissions are
+// durable (OpenCode keeps them across a Node restart) and transcripts are real; neither
+// session creation nor an "always" reply is offered. QueuedPrompts is final once Connect
+// has returned: true on a 2.x server, false on 1.x (unverified, kept conservative).
+func (a *Adapter) Capabilities() provider.Capabilities {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: a.queued}
 }
 
 // New validates the URL: no userinfo, http(s) only, and plain http only to loopback.
@@ -152,6 +163,7 @@ func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 	a.mu.Lock()
 	a.be = be
 	_, a.runs = be.(v2)
+	a.queued = a.runs
 	a.mu.Unlock()
 	return a.start(ctx)
 }
