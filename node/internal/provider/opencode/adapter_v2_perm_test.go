@@ -214,7 +214,7 @@ func TestV2AttachOneSessionList(t *testing.T) {
 
 func TestV2BurstNoSessionList(t *testing.T) {
 	stub, _ := connectedV2(t, func(*Adapter) {})
-	stub.Emit(started("a") + started("b"))
+	stub.Emit(succeeded("a") + succeeded("b"))
 	waitFor(t, "the burst resync", func() bool { return hits(stub, resyncReq) >= 2 })
 	settle()
 	if got := hits(stub, sessionListReq); got != 1 {
@@ -227,7 +227,7 @@ func TestV2BurstNoSessionList(t *testing.T) {
 func TestV2BurstResyncStampsProject(t *testing.T) {
 	stub, ch := connectedV2(t, func(*Adapter) {})
 	stub.Ask("s1", "p1")
-	stub.Emit(started("s1"))
+	stub.Emit(succeeded("s1"))
 	ev := recv(t, ch)
 	if ev.Type != provider.PermissionAsked || ev.PermissionID != "p1" || ev.ProjectID != "prj_stub" {
 		t.Fatalf("event %+v, want the asked p1 stamped prj_stub", ev)

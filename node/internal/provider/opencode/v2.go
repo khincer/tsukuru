@@ -42,7 +42,12 @@ func (v v2) subscribe(ctx context.Context) (io.ReadCloser, error) {
 
 // decode unwraps the {id,created,type,data} envelope: props is data and the session id is
 // data.sessionID. Only permission.* and session.execution.* ask for a resync; deltas, steps
-// and the unrelated project and mcp noise do not.
+// and the unrelated project and mcp noise do not. Three names are typed for the tracker:
+// permission.asked and permission.replied pass through (their data is the request and the
+// reply), and session.execution.started becomes a busy status. Idle and error are never read
+// from a frame, the other session.execution.* names included: REST decides how a run ended, so
+// those frames only trigger a resync. A frame that borrows a v1 status or error name is
+// dropped, so the tracker cannot read it as one.
 func (v2) decode(frame string) (typ string, props json.RawMessage, sid string, resync bool) {
 	var f struct {
 		Type string          `json:"type"`
@@ -56,8 +61,19 @@ func (v2) decode(frame string) (typ string, props json.RawMessage, sid string, r
 	}
 	json.Unmarshal(f.Data, &d) // best effort: a frame without a session id has none
 	resync = strings.HasPrefix(f.Type, "permission.") || strings.HasPrefix(f.Type, "session.execution.")
-	return f.Type, f.Data, d.SessionID, resync
+	typ, props = f.Type, f.Data
+	switch f.Type {
+	case executionStarted:
+		typ = provider.SessionStatus
+		props, _ = json.Marshal(map[string]any{"sessionID": d.SessionID, "status": map[string]string{"type": "busy"}})
+	case provider.SessionStatus, provider.SessionError, "session.idle":
+		typ = ""
+	}
+	return typ, props, d.SessionID, resync
 }
+
+// executionStarted is the v2 name of a run beginning: the one busy signal.
+const executionStarted = "session.execution.started"
 
 func (v2) idle() time.Duration { return idleV2 }
 
@@ -79,7 +95,7 @@ func (v v2) permissions(ctx context.Context, sids []string) ([]perm, error) {
 	out := []perm{}
 	for _, sid := range sids {
 		var r struct {
-			Data []perm `json:"data"`
+			Data []json.RawMessage `json:"data"`
 		}
 		err := v.c.call(ctx, "GET", "/api/session/"+url.PathEscape(sid)+"/permission", nil, &r)
 		if sessionGone(err) {
@@ -95,7 +111,11 @@ func (v v2) permissions(ctx context.Context, sids []string) ([]perm, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range r.Data {
+		for _, raw := range r.Data {
+			p := perm{Raw: raw}
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, fmt.Errorf("opencode: v2 permission list: %w", err)
+			}
 			if !seen[p.ID] {
 				seen[p.ID] = true
 				out = append(out, p)

@@ -42,4 +42,6 @@ type runOutcome struct {
 type perm struct {
 	ID        string `json:"id"`
 	SessionID string `json:"sessionID"`
+	// Raw is the request exactly as the server sent it (v2 only); it is never serialized.
+	Raw json.RawMessage `json:"-"`
 }
