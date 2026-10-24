@@ -1743,11 +1743,11 @@ func TestLeaseLostDuringStartupExits1(t *testing.T) {
 }
 
 // nodeInfo reads GET /node from a running Node.
-func nodeInfo(t *testing.T, n *node) map[string]string {
+func nodeInfo(t *testing.T, n *node) map[string]any {
 	t.Helper()
 	base, tok, _ := strings.Cut(n.url(), "/#token=")
 	code, body := call(t, "GET", base+"/api/v1/node", tok, "")
-	var m map[string]string
+	var m map[string]any
 	if code != 200 || json.Unmarshal([]byte(body), &m) != nil {
 		t.Fatalf("GET /node: %d %q", code, body)
 	}
@@ -1755,7 +1755,7 @@ func nodeInfo(t *testing.T, n *node) map[string]string {
 }
 
 func TestVersionDefaultsDev(t *testing.T) {
-	if m := nodeInfo(t, start(t, nil)); m["version"] != "dev" || m["node_id"] == "" || len(m) != 3 {
+	if m := nodeInfo(t, start(t, nil)); m["version"] != "dev" || m["node_id"] == "" || len(m) != 4 {
 		t.Errorf("node info = %v", m)
 	}
 }
@@ -1765,7 +1765,7 @@ func TestVersionInjected(t *testing.T) {
 	t.Cleanup(func() { version = old })
 	version = "1.2.3"
 	if m := nodeInfo(t, start(t, nil)); m["version"] != "1.2.3" {
-		t.Errorf("version = %q, want 1.2.3", m["version"])
+		t.Errorf("version = %v, want 1.2.3", m["version"])
 	}
 }
 
@@ -1853,5 +1853,76 @@ func TestRunPublicURL(t *testing.T) {
 				t.Errorf("exchange with the public Host and Origin: %d, want 201", res.StatusCode)
 			}
 		})
+	}
+}
+
+// TestRunUnknownProviderExit2BeforeStore: a typo in TSUKURU_PROVIDER used to run OpenCode
+// silently. It is now a configuration refusal: exit 2 naming the allowed values, before the
+// store opens, with no token or pairing line.
+func TestRunUnknownProviderExit2BeforeStore(t *testing.T) {
+	for _, name := range []string{"claud", "Fake", "OPENCODE", "claude", "nope", " fake"} {
+		t.Run(name, func(t *testing.T) {
+			db := dbFile(t)
+			addr := freeAddr(t)
+			n := start(t, map[string]string{"TSUKURU_PROVIDER": name, "TSUKURU_DB_PATH": db, "TSUKURU_ADDR": addr})
+			if code := n.exit(); code != 2 {
+				t.Fatalf("exit %d, want 2; stderr:\n%s", code, n.out)
+			}
+			out := n.out.String()
+			for _, want := range []string{"TSUKURU_PROVIDER", "opencode", "fake"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("the refusal does not mention %q:\n%s", want, out)
+				}
+			}
+			for _, bad := range []string{"tsukuru: open", "tsukuru: pair", "#code=", "token=", fixedToken} {
+				if strings.Contains(out, bad) {
+					t.Errorf("output contains %q:\n%s", bad, out)
+				}
+			}
+			if _, err := os.Stat(filepath.Dir(db)); err == nil {
+				t.Error("the DB dir exists: the store opened before the provider was refused")
+			}
+			if !refused(addr) {
+				t.Error("something listens on the chosen port")
+			}
+		})
+	}
+}
+
+// TestRunKnownProvidersAccepted: unset, "opencode" and "fake" still get through step 1.
+func TestRunKnownProvidersAccepted(t *testing.T) {
+	for _, name := range []string{"", "opencode", "fake"} {
+		t.Run("["+name+"]", func(t *testing.T) {
+			var built bool
+			swapProvider(t, func() (provider.Provider, error) { built = true; return fake.New(), nil })
+			n := start(t, map[string]string{"TSUKURU_PROVIDER": name})
+			n.open() // reached the listener
+			if !built {
+				t.Error("the provider was never built")
+			}
+			n.cancel()
+			if code := n.exit(); code != 0 {
+				t.Errorf("exit %d, want 0; stderr:\n%s", code, n.out)
+			}
+		})
+	}
+}
+
+// TestRunClaudeRefusedUntilWired: claude is an unknown name until the wiring slice (S5)
+// replaces this test.
+func TestRunClaudeRefusedUntilWired(t *testing.T) {
+	n := start(t, map[string]string{"TSUKURU_PROVIDER": "claude"})
+	if code := n.exit(); code != 2 {
+		t.Fatalf("exit %d, want 2; stderr:\n%s", code, n.out)
+	}
+}
+
+// TestRunNodeReportsTheProviderName: /node carries the name of the provider that ran.
+func TestRunNodeReportsTheProviderName(t *testing.T) {
+	m := nodeInfo(t, start(t, nil))
+	p, _ := m["provider"].(map[string]any)
+	caps, _ := p["capabilities"].(map[string]any)
+	if p["name"] != "fake" || len(caps) != 5 || caps["permissions_durable"] != true {
+		t.Errorf("provider = %v", m["provider"])
 	}
 }
