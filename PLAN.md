@@ -1,6 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-23 against `origin/main` (`ade1e34`).
+Last reviewed: 2026-10-24 against `origin/main` (`daf737d`, plus PR #71).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +9,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `ade1e34`, PRs #1–#55 merged |
+| `origin/main` | `daf737d`, PRs #1–#70 merged; #71 (`p5-opencode-v2` S6b) completes the change |
 | CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
 | Go tests (`go test -count=1 ./...`, 10 packages) | pass |
-| Web tests (Vitest, 440 tests) | pass |
+| Web tests (Vitest, 446 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -404,6 +404,34 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 - Records: proposal #1094, decision #1098, spec #1106, design #1107, design gate #1121, tasks
   #1120, apply #1122, verify #1123.
 
+### Phase 5, slice 5b — `p5-opencode-v2` (shipped, PRs #58–#71)
+
+- The OpenCode adapter now speaks OpenCode 2.x as well: `v1` and `v2` backends behind one
+  interface, chosen by a startup probe. 1.x (`>= 1.18.33, < 2.0.0`) behaves as before apart from
+  the refusal and 401 texts; 2.x (`>= 2.0.29, < 3.0.0`) uses `/api/*` (session list and status,
+  `{data, cursor}` message paging, the per-session permission list, queued prompts, interrupt,
+  and a typed event stream).
+- Probe: `/global/health` first. A 1.x health reply in range selects v1; a 401 is a credential
+  error that names `TSUKURU_OPENCODE_PASSWORD` and `OPENCODE_SERVER_PASSWORD` ("same value"); a
+  reply that is not accepted 1.x health (2.x serves its web UI there) falls through to
+  `/api/info`, and 2.x is accepted only in range. Every other refusal names both ranges.
+  The password stays in the Authorization header only.
+- v2 liveness and completion: a 45 s idle watchdog, a coalesced resync, a 5-minute safety
+  reconnect while any session is busy (permission waits count as busy), and a completed-run
+  detector with a bounded idle re-read, because 2.x emits no idle or error event.
+- Web (#69): the approval card now shows 2.x `resources` and judges risk on them.
+- Live smoke before enabling (2026-10-24): the per-session permission list works for a session
+  outside the server's start directory; a prompt to a busy session answers 200 and is absorbed
+  into the running execution.
+- Slices: S1 #58, S2a #59, S2b #60, S3 #61, S4a #62, SP #63 (paging), SL #64 (permission list),
+  S4b #65, S4c1 #66, S4c2 #67, S5 #68 (reply, prompt, interrupt), SW #69 (web), S6a #70 (probe
+  and dispatch behind an unexported flag), S6b #71 (the flag removed, gate-text and startup
+  tests, README).
+- Still parked: `p3-transcripts` slice 7 (the 1.x mapping). The v2 backend already reads
+  messages; the change still needs a spec-amendment pass, verify and archive.
+- Records: tasks #1148, design #1146, decisions #1144, live check #1152, smoke #1162, progress
+  #1149 and #1150.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -487,7 +515,7 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 | 4 | ~~`p3-devices-settings`~~ | shipped (see Done, PRs #44–#45); the effective-config endpoint is deferred | — |
 | 4b | ~~`p3-opencode-v2-gate`~~ | shipped (see Done, PR #47): OpenCode 2.x refused with a clear error | — |
 | 5 | `p3-transcripts` | slices 1–6 shipped (see Done, PRs #49–#55); slice 7, the OpenCode 1.x mapping, is pending | slice 7 needs a live OpenCode **1.x** shape check (user-owned) |
-| 5b | `p5-opencode-v2` (working name) | an OpenCode 2.x adapter on `/api/*` (health, sessions, event stream, permissions, prompt, abort, messages) | needed before Tsukuru runs on OpenCode 2.x; another live check first |
+| 5b | ~~`p5-opencode-v2`~~ | shipped (see Done, PRs #58–#71): OpenCode 2.x adapter on `/api/*` alongside 1.x; verify and archive pending | — |
 | 6 | `p3-native-pwa` or `p3-native-shell` | only if a native shell is wanted | depends on the user's shell decision |
 
 Decisions still with the user: native shell yes or no and which (PWA, Tauri, Electron);
@@ -551,3 +579,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p3-devices-settings` | #1085 (explore #1078, verify #1084) |
 | `p3-opencode-v2-gate` | #1105 (live check #1093, verify #1104) |
 | `p3-transcripts` | not archived yet, slice 7 pending (tasks #1120, verify #1123) |
+| `p5-opencode-v2` | not archived yet, verify pending (tasks #1148, design #1146, progress #1149) |

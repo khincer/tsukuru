@@ -52,13 +52,12 @@ func infoVersion(v string) http.HandlerFunc {
 	return jsonBody(`{"version":"` + v + `","pid":1,"urls":[],"paths":{"tmp":"/tmp"}}`)
 }
 
-func probeAdapter(t *testing.T, url, pw string, allowV2 bool) *Adapter {
+func probeAdapter(t *testing.T, url, pw string) *Adapter {
 	t.Helper()
 	a, err := New(NewConfig(url, pw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.allowV2 = allowV2
 	return a
 }
 
@@ -96,7 +95,7 @@ func wantCredential(t *testing.T, err error, pw string) {
 
 func TestProbeHealth401CredentialNoInfoCall(t *testing.T) {
 	p := newProbeSrv(t, status(401, "secret-body"), infoVersion("2.0.29"))
-	_, err := probeAdapter(t, p.URL, "s3cret-pw", true).probe(bg)
+	_, err := probeAdapter(t, p.URL, "s3cret-pw").probe(bg)
 	wantCredential(t, err, "s3cret-pw")
 	if strings.Contains(err.Error(), "secret-body") {
 		t.Errorf("error echoes the response body: %v", err)
@@ -108,13 +107,13 @@ func TestProbeHealth401CredentialNoInfoCall(t *testing.T) {
 
 func TestProbeInfo401SameCredHint(t *testing.T) {
 	p := newProbeSrv(t, htmlBody, status(401, "secret-body"))
-	_, err := probeAdapter(t, p.URL, "s3cret-pw", true).probe(bg)
+	_, err := probeAdapter(t, p.URL, "s3cret-pw").probe(bg)
 	wantCredential(t, err, "s3cret-pw")
 }
 
 func TestProbeV1Unchanged(t *testing.T) {
 	p := newProbeSrv(t, jsonBody(`{"healthy":true,"version":"1.18.33"}`), infoVersion("2.0.29"))
-	be, err := probeAdapter(t, p.URL, "", true).probe(bg)
+	be, err := probeAdapter(t, p.URL, "").probe(bg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +127,7 @@ func TestProbeV1Unchanged(t *testing.T) {
 
 func TestProbeUnhealthyRefused(t *testing.T) {
 	p := newProbeSrv(t, jsonBody(`{"healthy":false,"version":"1.18.33"}`), infoVersion("2.0.29"))
-	_, err := probeAdapter(t, p.URL, "", true).probe(bg)
+	_, err := probeAdapter(t, p.URL, "").probe(bg)
 	if err == nil || !strings.Contains(err.Error(), "unhealthy") {
 		t.Fatalf("err = %v, want unhealthy", err)
 	}
@@ -138,7 +137,7 @@ func TestProbeV2Accepted(t *testing.T) {
 	for _, v := range []string{"2.0.29", "2.9.0", "2.99.99"} {
 		t.Run(v, func(t *testing.T) {
 			p := newProbeSrv(t, htmlBody, infoVersion(v))
-			be, err := probeAdapter(t, p.URL, "", true).probe(bg)
+			be, err := probeAdapter(t, p.URL, "").probe(bg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -154,7 +153,7 @@ func TestProbeV2Accepted(t *testing.T) {
 func TestProbeHealthJSONWithV2VersionNeedsInfo(t *testing.T) {
 	t.Run("info confirms", func(t *testing.T) {
 		p := newProbeSrv(t, jsonBody(`{"healthy":true,"version":"2.1.0"}`), infoVersion("2.0.29"))
-		be, err := probeAdapter(t, p.URL, "", true).probe(bg)
+		be, err := probeAdapter(t, p.URL, "").probe(bg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -167,7 +166,7 @@ func TestProbeHealthJSONWithV2VersionNeedsInfo(t *testing.T) {
 	})
 	t.Run("no info", func(t *testing.T) {
 		p := newProbeSrv(t, jsonBody(`{"healthy":true,"version":"2.1.0"}`), status(500, ""))
-		_, err := probeAdapter(t, p.URL, "", true).probe(bg)
+		_, err := probeAdapter(t, p.URL, "").probe(bg)
 		wantBothRanges(t, err)
 	})
 }
@@ -176,13 +175,13 @@ func TestProbeOutOfRangeRefused(t *testing.T) {
 	for _, v := range []string{"2.0.28", "3.0.0", "1.99.0", "dev", "", "2.0.29-beta"} {
 		t.Run(v, func(t *testing.T) {
 			p := newProbeSrv(t, htmlBody, infoVersion(v))
-			_, err := probeAdapter(t, p.URL, "", true).probe(bg)
+			_, err := probeAdapter(t, p.URL, "").probe(bg)
 			wantBothRanges(t, err)
 		})
 	}
 	t.Run("health json", func(t *testing.T) {
 		p := newProbeSrv(t, jsonBody(`{"healthy":true,"version":"1.18.32"}`), status(500, ""))
-		_, err := probeAdapter(t, p.URL, "", true).probe(bg)
+		_, err := probeAdapter(t, p.URL, "").probe(bg)
 		wantBothRanges(t, err)
 		if !strings.Contains(err.Error(), "1.18.32") {
 			t.Errorf("error %q lacks the version", err)
@@ -199,7 +198,7 @@ func TestProbeNotOpenCode(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newProbeSrv(t, htmlBody, info)
-			_, err := probeAdapter(t, p.URL, "", true).probe(bg)
+			_, err := probeAdapter(t, p.URL, "").probe(bg)
 			wantBothRanges(t, err)
 			for _, leak := range []string{"secret-body", "secret-html"} {
 				if strings.Contains(err.Error(), leak) {
@@ -212,7 +211,7 @@ func TestProbeNotOpenCode(t *testing.T) {
 
 func TestProbeHealth500FallsToInfo(t *testing.T) {
 	p := newProbeSrv(t, status(500, "x"), infoVersion("2.0.29"))
-	be, err := probeAdapter(t, p.URL, "", true).probe(bg)
+	be, err := probeAdapter(t, p.URL, "").probe(bg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +227,7 @@ func TestProbeTransportErrorPassthrough(t *testing.T) {
 	p := newProbeSrv(t, htmlBody, infoVersion("2.0.29"))
 	addr := p.URL
 	p.Close()
-	_, err := probeAdapter(t, addr, "", true).probe(bg)
+	_, err := probeAdapter(t, addr, "").probe(bg)
 	var ue *url.Error
 	if !errors.As(err, &ue) {
 		t.Fatalf("err = %v, want a *url.Error passed through", err)
@@ -243,7 +242,7 @@ func TestProbeHealthTransportErrorNeverTriesInfo(t *testing.T) {
 	srv = newProbeSrv(t, func(w http.ResponseWriter, r *http.Request) {
 		srv.CloseClientConnections()
 	}, infoVersion("2.0.29"))
-	be, err := probeAdapter(t, srv.URL, "", true).probe(bg)
+	be, err := probeAdapter(t, srv.URL, "").probe(bg)
 	if err == nil || be != nil || strings.Contains(err.Error(), "supported versions") {
 		t.Fatalf("be=%v err=%v, want the health transport error unchanged", be, err)
 	}
@@ -257,49 +256,10 @@ func TestProbeInfoTransportErrorPassthrough(t *testing.T) {
 	srv = newProbeSrv(t, htmlBody, func(w http.ResponseWriter, r *http.Request) {
 		srv.CloseClientConnections() // the connection dies mid-probe
 	})
-	_, err := probeAdapter(t, srv.URL, "", true).probe(bg)
+	_, err := probeAdapter(t, srv.URL, "").probe(bg)
 	if err == nil || strings.Contains(err.Error(), "supported versions") {
 		t.Fatalf("err = %v, want the transport error unchanged", err)
 	}
-}
-
-func TestProbeAllowV2OffUnchanged(t *testing.T) {
-	t.Run("2.x info server", func(t *testing.T) {
-		p := newProbeSrv(t, htmlBody, infoVersion("2.0.29"))
-		_, err := probeAdapter(t, p.URL, "", false).probe(bg)
-		want := "opencode: GET /global/health did not return OpenCode 1.x health JSON (got text/html), so the server is OpenCode 2.x or not OpenCode; " + unsupported
-		if err == nil || err.Error() != want {
-			t.Fatalf("err = %v\nwant %s", err, want)
-		}
-		if n := p.infoHits.Load(); n != 0 {
-			t.Errorf("/api/info called %d times with v2 off", n)
-		}
-	})
-	t.Run("2.x health json", func(t *testing.T) {
-		p := newProbeSrv(t, jsonBody(`{"healthy":true,"version":"2.0.29"}`), infoVersion("2.0.29"))
-		_, err := probeAdapter(t, p.URL, "", false).probe(bg)
-		want := `opencode: server version "2.0.29" is not supported; ` + unsupported
-		if err == nil || err.Error() != want {
-			t.Fatalf("err = %v\nwant %s", err, want)
-		}
-	})
-	t.Run("401 is the plain status error", func(t *testing.T) {
-		p := newProbeSrv(t, status(401, ""), infoVersion("2.0.29"))
-		_, err := probeAdapter(t, p.URL, "", false).probe(bg)
-		if err == nil || err.Error() != "opencode: GET /global/health: status 401" {
-			t.Fatalf("err = %v", err)
-		}
-		if p.infoHits.Load() != 0 {
-			t.Error("/api/info called with v2 off")
-		}
-	})
-	t.Run("1.x accepted", func(t *testing.T) {
-		p := newProbeSrv(t, jsonBody(`{"healthy":true,"version":"1.18.33"}`), status(500, ""))
-		be, err := probeAdapter(t, p.URL, "", false).probe(bg)
-		if _, ok := be.(v1); err != nil || !ok {
-			t.Fatalf("be=%T err=%v, want v1", be, err)
-		}
-	})
 }
 
 // v2Front serves the given /api/info version and forwards everything else to a v2 stub.
@@ -316,12 +276,12 @@ func v2Front(t *testing.T, stub *ocstub.V2, version string) string {
 	return srv.URL
 }
 
-func TestConnectDispatchesV2WhenAllowed(t *testing.T) {
+func TestConnectDispatchesV2(t *testing.T) {
 	for _, v := range []string{"2.0.29", "2.9.0"} {
 		t.Run(v, func(t *testing.T) {
 			stub := ocstub.NewV2("")
 			t.Cleanup(stub.Close)
-			a := probeAdapter(t, v2Front(t, stub, v), "", true)
+			a := probeAdapter(t, v2Front(t, stub, v), "")
 			ctx, cancel := context.WithCancel(bg)
 			defer cancel()
 			ch, err := a.Connect(ctx)
@@ -344,7 +304,7 @@ func TestConnectDispatchesV2WhenAllowed(t *testing.T) {
 func TestConnectV1KeepsRunsOff(t *testing.T) {
 	stub := ocstub.New("")
 	defer stub.Close()
-	a := probeAdapter(t, stub.URL(), "", true)
+	a := probeAdapter(t, stub.URL(), "")
 	ctx, cancel := context.WithCancel(bg)
 	defer cancel()
 	if _, err := a.Connect(ctx); err != nil {
@@ -352,18 +312,5 @@ func TestConnectV1KeepsRunsOff(t *testing.T) {
 	}
 	if _, ok := a.backend().(v1); !ok || a.runs {
 		t.Errorf("backend = %T runs = %v, want v1 and runs off", a.backend(), a.runs)
-	}
-}
-
-func TestConnectV2RefusedWhenOff(t *testing.T) {
-	stub := ocstub.NewV2("")
-	defer stub.Close()
-	a := probeAdapter(t, stub.URL(), "", false)
-	ch, err := a.Connect(bg)
-	if err == nil || ch != nil || !strings.Contains(err.Error(), "2.x is not supported") {
-		t.Fatalf("Connect = %v, %v", ch, err)
-	}
-	if _, ok := a.backend().(v1); !ok || a.runs {
-		t.Errorf("a refused Connect changed the backend: %T runs=%v", a.backend(), a.runs)
 	}
 }

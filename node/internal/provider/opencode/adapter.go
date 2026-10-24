@@ -25,11 +25,8 @@ import (
 // MinVersion is the oldest OpenCode whose /event and permission API this adapter targets.
 const MinVersion = "1.18.33"
 
-// MaxVersion is the first unsupported OpenCode: 2.x drops the v1 API (exclusive bound).
+// MaxVersion is the first OpenCode the 1.x backend does not target (exclusive bound).
 const MaxVersion = "2.0.0"
-
-// unsupported is the suffix of every version-gate refusal.
-const unsupported = "OpenCode 2.x is not supported; supported versions are >= " + MinVersion + ", < " + MaxVersion
 
 const chanCap = 256
 
@@ -66,7 +63,6 @@ type Adapter struct {
 	idle        time.Duration // read by pump only, after Connect has defaulted it
 	backoff     func(int) time.Duration
 	now         func() time.Time                           // nil means time.Now; tests inject a clock
-	allowV2     bool                                       // false: OpenCode 2.x is refused as before; tests only until it is enabled
 	runs        bool                                       // v2: track finished runs and reconnect while busy; set where v2 is selected
 	sleep       func(context.Context, time.Duration) error // nil waits on a timer; tests record the re-read waits
 	safetyTimer func(f func()) stopper                     // nil means time.AfterFunc(safetyV2, f); tests inject a fake
@@ -167,7 +163,7 @@ const (
 	MaxVersionV2 = "3.0.0"
 )
 
-// supportedBoth is the suffix of every refusal once 2.x is allowed: both ranges.
+// supportedBoth is the suffix of every version-gate refusal: both ranges.
 const supportedBoth = "supported versions are OpenCode 1.x >= " + MinVersion + ", < " + MaxVersion +
 	" and OpenCode 2.x >= " + MinVersionV2 + ", < " + MaxVersionV2
 
@@ -183,21 +179,9 @@ func (e *credentialError) Error() string { return "opencode: 401 unauthorized: "
 func (e *credentialError) Unwrap() error { return e.err }
 
 // probe is the health and version gate; it returns the backend for the server it found.
-// With allowV2 off it is exactly the 1.x gate. With it on, a 401 is a credential error,
-// and a reply that is not accepted 1.x health falls through to /api/info for the 2.x range.
+// A 401 is a credential error, and a reply that is not accepted 1.x health falls through to /api/info for the 2.x range.
 func (a *Adapter) probe(ctx context.Context) (backend, error) {
 	h, err := a.c.Health(ctx)
-	if !a.allowV2 {
-		switch {
-		case err != nil:
-			return nil, err
-		case !h.Healthy:
-			return nil, errors.New("opencode: server reports unhealthy")
-		case !versionOK(h.Version):
-			return nil, fmt.Errorf("opencode: server version %q is not supported; %s", h.Version, unsupported)
-		}
-		return v1{a.c}, nil
-	}
 	var se *statusError
 	switch {
 	case err == nil && !h.Healthy:
