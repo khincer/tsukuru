@@ -311,10 +311,13 @@ ORDER BY seq`)
 	return scanRows(rows)
 }
 
-const qOpenCommands = `SELECT ` + cols + ` FROM events e
-WHERE type='command.transitioned' AND session_id=?
+const qOpenCommandsAny = `SELECT ` + cols + ` FROM events e
+WHERE type='command.transitioned'
 AND seq=(SELECT max(seq) FROM events WHERE type='command.transitioned' AND correlation_id=e.correlation_id)
-AND json_extract(payload,'$.state') NOT IN ('SUCCEEDED','REJECTED','CANCELLED','FAILED')
+AND json_extract(payload,'$.state') NOT IN ('SUCCEEDED','REJECTED','CANCELLED','FAILED')`
+
+const qOpenCommands = qOpenCommandsAny + `
+AND session_id=?
 ORDER BY seq`
 
 // OpenCommands returns the newest transition of every command of sessionID whose own
@@ -322,6 +325,18 @@ ORDER BY seq`
 // no per-command Latest. Must be called outside a transaction.
 func (s *Store) OpenCommands(ctx context.Context, sessionID string) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx, qOpenCommands, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows)
+}
+
+// OpenAllCommands is OpenCommands over every session: the newest transition of every command
+// whose own newest state is non-terminal, ordered by that row's seq; never a nil slice.
+// Must be called outside a transaction.
+func (s *Store) OpenAllCommands(ctx context.Context) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, qOpenCommandsAny+`
+ORDER BY seq`)
 	if err != nil {
 		return nil, err
 	}

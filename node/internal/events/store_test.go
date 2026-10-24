@@ -1577,3 +1577,31 @@ func TestProjectKnown(t *testing.T) {
 		}
 	}
 }
+
+// TestOpenAllCommandsOrderedBySeqNeverNil: every session's non-terminal commands, as their
+// newest row, ordered by that row's seq; an empty log is an empty non-nil slice.
+func TestOpenAllCommandsOrderedBySeqNeverNil(t *testing.T) {
+	s := open(t, ":memory:")
+	if got, err := s.OpenAllCommands(ctx); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty log: got %v %v, want empty non-nil", got, err)
+	}
+	transition(t, s, "cA", "pA", "s1", "REQUESTED")  // seq 1
+	transition(t, s, "cB", "pB", "s2", "REQUESTED")  // seq 2
+	transition(t, s, "cC", "pC", "s1", "REQUESTED")  // seq 3
+	transition(t, s, "cC", "pC", "s1", "FAILED")     // seq 4: settled
+	transition(t, s, "cA", "pA", "s1", "ACCEPTED")   // seq 5: cA newest
+	transition(t, s, "cD", "pD", "s3", "REQUESTED")  // seq 6
+	transition(t, s, "cD", "pD", "s3", "DISPATCHED") // seq 7
+	transition(t, s, "cE", "pE", "s2", "REQUESTED")  // seq 8
+	transition(t, s, "cE", "pE", "s2", "CANCELLED")  // seq 9: settled
+	got, err := s.OpenAllCommands(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"cB", "cA", "cD"}; !reflect.DeepEqual(ids(got), want) {
+		t.Fatalf("open = %v, want %v", ids(got), want)
+	}
+	if want := []int64{2, 5, 7}; !reflect.DeepEqual(seqs(got), want) {
+		t.Fatalf("seqs = %v, want %v (ascending)", seqs(got), want)
+	}
+}
