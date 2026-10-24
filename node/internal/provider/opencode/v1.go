@@ -25,7 +25,7 @@ func (v1) decode(frame string) (typ string, props json.RawMessage, sid string, r
 
 func (v1) idle() time.Duration { return idleDefault }
 
-func (v v1) permissions(ctx context.Context) ([]perm, error) { return v.Permissions(ctx) }
+func (v v1) permissions(ctx context.Context, _ []string) ([]perm, error) { return v.Permissions(ctx) }
 
 func (v v1) status(ctx context.Context) (map[string]struct{ Type string }, error) {
 	return v.SessionStatus(ctx)

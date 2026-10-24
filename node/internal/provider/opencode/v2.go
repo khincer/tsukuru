@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -60,16 +61,49 @@ func (v2) decode(frame string) (typ string, props json.RawMessage, sid string, r
 
 func (v2) idle() time.Duration { return idleV2 }
 
-// permissions lists the unresolved requests (GET /api/permission/request). The request names no
-// location; whether the server scopes the list to one is provisional until the live check (design D6).
-func (v v2) permissions(ctx context.Context) ([]perm, error) {
-	var r struct {
-		Data []perm `json:"data"`
+// permissions lists the unresolved requests each session owns (GET /api/session/{id}/permission,
+// sids sorted and deduplicated; nil means every active session). The global list is
+// location-scoped on the live server, so it is not used. A session the server no longer has owns
+// none, unless it is still listed active: that is an inconsistent server, and answering "none"
+// would read as resolved, so the read fails. Any other error fails too.
+func (v v2) permissions(ctx context.Context, sids []string) ([]perm, error) {
+	if sids == nil {
+		st, err := v.status(ctx)
+		if err != nil {
+			return nil, err
+		}
+		sids = sortedKeys(st)
 	}
-	if err := v.c.call(ctx, "GET", "/api/permission/request", nil, &r); err != nil {
-		return nil, err
+	sids = slices.Compact(slices.Sorted(slices.Values(sids)))
+	seen := map[string]bool{}
+	out := []perm{}
+	for _, sid := range sids {
+		var r struct {
+			Data []perm `json:"data"`
+		}
+		err := v.c.call(ctx, "GET", "/api/session/"+url.PathEscape(sid)+"/permission", nil, &r)
+		if sessionGone(err) {
+			active, serr := v.status(ctx)
+			if serr != nil {
+				return nil, serr
+			}
+			if _, ok := active[sid]; ok {
+				return nil, err
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range r.Data {
+			if !seen[p.ID] {
+				seen[p.ID] = true
+				out = append(out, p)
+			}
+		}
 	}
-	return r.Data, nil
+	slices.SortFunc(out, func(a, b perm) int { return strings.Compare(a.ID, b.ID) })
+	return out, nil
 }
 
 // status maps every active session to busy: the server lists a session only while it runs.
