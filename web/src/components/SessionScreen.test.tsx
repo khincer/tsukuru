@@ -733,6 +733,41 @@ it('the history lands from seq 0 and the banner and the feed follow it live', as
     '/api/v1/approvals?state=pending',
   ])
 })
+
+it('a synthetic replied removes the card in place: the stream folds it with no reset', async () => {
+  // The Node expires an approval the provider no longer holds with a provider.permission.replied
+  // row (raw synthetic/expired). It is an ordinary event at lastSeq + 1: the snapshot is refetched
+  // and the card goes, and nothing re-opens the socket or drops the rows already shown.
+  const { calls, sockets } = boot(snap(0, [S1]), pending(0), pending(1, 'per_1'), pending(2))
+  history.replaceState(null, '', '/#/sessions/s1')
+  render(<App />)
+  await screen.findByText('i18n work')
+
+  await fold(lastSocket(sockets), ...wire(asked(1, 's1', { action: 'Bash', resources: ['ls'] })))
+  await waitFor(() => expect(document.querySelectorAll('.approval')).toHaveLength(1))
+
+  await fold(
+    lastSocket(sockets),
+    ...wire(
+      frame(2, 'provider.permission.replied', 's1', {
+        session_id: 's1',
+        permission_id: 'per_1',
+        raw: { synthetic: true, reason: 'expired' },
+      }),
+    ),
+  )
+
+  await waitFor(() => expect(document.querySelectorAll('.approval')).toHaveLength(0))
+  expect(seqs()).toEqual(['1', '2']) // the asked row is still in the feed: nothing was cleared
+  expect(sockets).toHaveLength(1) // the same stream, no reconnect
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/v1/sessions',
+    '/api/v1/approvals?state=pending',
+    '/api/v1/approvals?state=pending',
+    '/api/v1/approvals?state=pending',
+  ])
+})
+
 // --- the changes panel ------------------------------------------------------------------------
 // A work tree is three git processes and at most 50 KB of text, so the panel loads when it is opened
 // rather than on every render of the screen: the operator asked for a diff, not for three shells.
