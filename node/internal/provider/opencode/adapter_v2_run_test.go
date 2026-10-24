@@ -384,6 +384,23 @@ func TestV2SafetyStoppedWhenBusyEmpty(t *testing.T) {
 	}
 }
 
+// A session that goes busy again after the timer was stopped gets a new deadline on the same
+// stream: a stopped timer is dropped, not kept.
+func TestV2SafetyReArmedAfterStop(t *testing.T) {
+	var timers fakeTimers
+	stub := ocstub.NewV2("")
+	stub.Ask("s1", "p1")
+	connectV2(t, stub, withTimers(&timers))
+	waitFor(t, "armed", func() bool { return timers.count() == 1 })
+	stub.Interrupt("s1")
+	waitFor(t, "the timer to be stopped", func() bool { return timers.at(0).stops.Load() == 1 })
+	stub.Emit(started("s1")) // busy again, from a live frame
+	waitFor(t, "a second timer", func() bool { return timers.count() == 2 })
+	if got := hits(stub, subscribeReq); got != 1 {
+		t.Fatalf("subscriptions = %d, want the re-arm on the same stream", got)
+	}
+}
+
 func TestV2SafetyNeverArmedWithoutBusy(t *testing.T) {
 	var timers fakeTimers
 	stub, _ := connectedV2(t, withTimers(&timers))
