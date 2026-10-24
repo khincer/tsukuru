@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -117,15 +118,15 @@ func TestOcstubV2SchemaConformance(t *testing.T) {
 		t.Fatalf("prompt: %d %s", code, out)
 	}
 	check("resp.prompt", out)
+	check("req.reply", `{"decision":"once"}`)
+	if code, out = post("/api/session/ses_1/permission/per_1/reply", `{"decision":"once"}`); code != 204 || out != "" {
+		t.Fatalf("reply: %d %q", code, out)
+	}
 	code, out = post("/api/session/ses_1/interrupt?resume=false", "")
 	if code != 200 {
 		t.Fatalf("interrupt: %d %s", code, out)
 	}
 	check("resp.interrupt", out)
-	check("req.reply", `{"decision":"once"}`)
-	if code, out = post("/api/session/ses_1/permission/per_1/reply", `{"decision":"once"}`); code != 204 || out != "" {
-		t.Fatalf("reply: %d %q", code, out)
-	}
 
 	// The typed 404 bodies the adapter classifies by _tag carry every required field.
 	if code, out, _ = doAt(t, s.srv.URL, "GET", "/api/session/nope/message", "", ""); code != 404 {
@@ -355,5 +356,51 @@ func TestV2StubFinish(t *testing.T) {
 	}
 	if idOf(after) == idOf(again) {
 		t.Errorf("both Finish calls wrote idle id %s, want a new id per run", idOf(after))
+	}
+}
+
+// The action routes answer as the live server does: a prompt to an unknown session is 404
+// SessionNotFoundError, a conflicting one 409, an interrupt of a running session is
+// {interrupted:true} and removes its pending permissions, an idle one is {interrupted:false}, an
+// unknown one 404; a reply must name the owning session. Bodies records what the server was sent.
+func TestV2StubActionRoutes(t *testing.T) {
+	s := NewV2("")
+	defer s.Close()
+	s.Ask("ses_1", "per_1")
+	s.AddSession("ses_idle")
+	post := func(path, body string) (int, string) {
+		t.Helper()
+		code, out, _ := doAt(t, s.srv.URL, "POST", path, body, "")
+		return code, out
+	}
+	if code, out := post("/api/session/ses_none/prompt", `{"text":"x"}`); code != 404 || !strings.Contains(out, `"SessionNotFoundError"`) {
+		t.Errorf("prompt unknown: %d %s", code, out)
+	}
+	s.Conflict("ses_idle")
+	if code, out := post("/api/session/ses_idle/prompt", `{"text":"x"}`); code != 409 || !strings.Contains(out, `"ConflictError"`) {
+		t.Errorf("prompt conflict: %d %s", code, out)
+	}
+	if code, out := post("/api/session/ses_idle/interrupt?resume=false", ""); code != 200 || out != `{"interrupted":false}` {
+		t.Errorf("interrupt idle: %d %s", code, out)
+	}
+	if code, out := post("/api/session/ses_none/interrupt?resume=false", ""); code != 404 || !strings.Contains(out, `"SessionNotFoundError"`) {
+		t.Errorf("interrupt unknown: %d %s", code, out)
+	}
+	if code, out := post("/api/session/ses_2/permission/per_1/reply", `{"decision":"once"}`); code != 404 || !strings.Contains(out, `"PermissionNotFoundError"`) {
+		t.Errorf("reply under another session: %d %s", code, out)
+	}
+	if code, out := post("/api/session/ses_1/interrupt?resume=false", ""); code != 200 || out != `{"interrupted":true}` {
+		t.Errorf("interrupt running: %d %s", code, out)
+	}
+	if code, out := post("/api/session/ses_1/permission/per_1/reply", `{"decision":"once"}`); code != 404 || !strings.Contains(out, `"PermissionNotFoundError"`) {
+		t.Errorf("reply after the interrupt removed it: %d %s", code, out)
+	}
+	want := []string{
+		`POST /api/session/ses_none/prompt {"text":"x"}`,
+		`POST /api/session/ses_idle/prompt {"text":"x"}`,
+		`POST /api/session/ses_idle/interrupt?resume=false `,
+	}
+	if got := s.Bodies(); len(got) < len(want) || !reflect.DeepEqual(got[:len(want)], want) {
+		t.Errorf("Bodies = %q, want it to start with %q", got, want)
 	}
 }
