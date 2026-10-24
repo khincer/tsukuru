@@ -2,9 +2,12 @@ package commands
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -272,5 +275,45 @@ func TestReconcileNonDurableExpiresEveryPending(t *testing.T) {
 	if len(rows) != 2 || rows[0].ProjectID != "A" || rows[1].ProjectID != "B" ||
 		rows[0].SessionID != "s1" || rows[1].SessionID != "s2" {
 		t.Fatalf("replied rows %+v, want s1/A then s2/B", rows)
+	}
+}
+
+// One approval whose expiry cannot be written must not strand the others: the rest are still
+// expired and the failure is returned. The failure comes from a trigger a second connection
+// puts on the log file, so the test needs no production seam.
+func TestReconcileContinuesPastAFailedExpiry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.db")
+	st, err := events.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	svc := New(st, fake.New(), func() time.Time { return time.Unix(0, 0) })
+	for _, pid := range []string{"p1", "p2", "p3"} { // p1 is asked first, so it is expired first
+		askIn(t, svc, "s1", pid, "")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER no_p1 BEFORE INSERT ON events
+WHEN NEW.type='provider.permission.replied' AND json_extract(NEW.payload,'$.permission_id')='p1'
+BEGIN SELECT RAISE(ABORT,'expiry refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	err = svc.ReconcileApprovals(ctx)
+	if err == nil || !strings.Contains(err.Error(), "expiry refused") {
+		t.Fatalf("ReconcileApprovals = %v, want the failed expiry returned", err)
+	}
+	var expired []string
+	for _, e := range rowsOf(t, st, "provider.permission.replied") {
+		expired = append(expired, repliedPayload(t, e).PermissionID)
+	}
+	if !reflect.DeepEqual(expired, []string{"p2", "p3"}) {
+		t.Fatalf("expired %v, want [p2 p3]: one failed expiry stranded the rest", expired)
+	}
+	if got := pendingIDs(t, st); !reflect.DeepEqual(got, []string{"p1"}) {
+		t.Fatalf("pending = %v, want only the failed p1", got)
 	}
 }
