@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -27,12 +28,13 @@ type V2 struct {
 	active  map[string]bool   // sessions GET /api/session/active lists
 	failAct int               // status GET /api/session/active answers with, 0 = none
 	reqs    []string          // "METHOD path" of every request, in arrival order
+	history map[string]int    // seeded message count per session; absent = the two-message default
 	subs    map[chan string]struct{}
 }
 
 // NewV2 starts a v2 stub. An empty password disables auth.
 func NewV2(password string) *V2 {
-	s := &V2{done: make(chan struct{}), pending: map[string]string{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
+	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/info", s.info)
 	api.HandleFunc("GET /api/session", s.listSessions)
@@ -163,28 +165,85 @@ func (s *V2) listPermissions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"location": map[string]string{"directory": "/stub"}, "data": out})
 }
 
-// messages answers the session's history, a user message then a succeeded idle message;
-// order=desc reverses it and limit keeps the first n of that order. Unknown sessions are 404.
+// SeedMessages gives the session n user messages, msg_1 (oldest) to msg_n (newest).
+func (s *V2) SeedMessages(sid string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.know(sid)
+	s.history[sid] = n
+}
+
+// Message paging as the live server does it: at most maxPage per request, defaultPage when
+// no limit is given, and a cursor (cursor.next) that continues toward older messages.
+const (
+	maxPage     = 200
+	defaultPage = 50
+)
+
+func invalid(w http.ResponseWriter, kind, msg string) {
+	writeJSON(w, 400, map[string]string{"_tag": "InvalidRequestError", "kind": kind, "message": msg})
+}
+
+// messages answers the session's history, a user message then a succeeded idle message
+// unless SeedMessages set one. A first page needs order=desc to list newest first; a cursor
+// page continues that order and must not be combined with order. Unknown sessions are 404.
 func (s *V2) messages(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	s.mu.Lock()
 	known := slices.Contains(s.ids, sid)
+	seeded, hasSeed := s.history[sid]
 	s.mu.Unlock()
 	if !known {
 		writeJSON(w, 404, map[string]string{"_tag": "SessionNotFoundError", "sessionID": sid, "message": "session not found"})
 		return
 	}
-	msgs := []map[string]any{
-		{"id": "msg_1", "type": "user", "text": "hi", "time": map[string]int{"created": 1}},
-		{"id": "msg_2", "type": "idle", "outcome": "succeeded", "time": map[string]int{"created": 2}},
+	var msgs []map[string]any // oldest first
+	if hasSeed {
+		for i := 1; i <= seeded; i++ {
+			msgs = append(msgs, map[string]any{"id": "msg_" + strconv.Itoa(i), "type": "user", "text": "t", "time": map[string]int{"created": i}})
+		}
+	} else {
+		msgs = []map[string]any{
+			{"id": "msg_1", "type": "user", "text": "hi", "time": map[string]int{"created": 1}},
+			{"id": "msg_2", "type": "idle", "outcome": "succeeded", "time": map[string]int{"created": 2}},
+		}
 	}
-	if r.URL.Query().Get("order") == "desc" {
+	q := r.URL.Query()
+	limit := defaultPage
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > maxPage {
+			invalid(w, "limit", "limit must be between 1 and "+strconv.Itoa(maxPage))
+			return
+		}
+		limit = n
+	}
+	cursor, desc := q.Get("cursor"), q.Get("order") == "desc"
+	offset := 0 // messages already served in newest-first order
+	if cursor != "" {
+		if q.Get("order") != "" {
+			invalid(w, "cursor", "cursor cannot be combined with order")
+			return
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(cursor, "cur_"))
+		if err != nil || !strings.HasPrefix(cursor, "cur_") || n < 0 {
+			invalid(w, "cursor", "invalid cursor")
+			return
+		}
+		offset, desc = n, true
+	}
+	if desc {
 		slices.Reverse(msgs)
 	}
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n >= 0 && n < len(msgs) {
-		msgs = msgs[:n]
+	if offset > len(msgs) {
+		offset = len(msgs)
 	}
-	writeJSON(w, 200, map[string]any{"data": msgs, "cursor": map[string]any{}})
+	end := min(offset+limit, len(msgs))
+	cur := map[string]any{}
+	if desc && end < len(msgs) {
+		cur["next"] = "cur_" + strconv.Itoa(end)
+	}
+	writeJSON(w, 200, map[string]any{"data": msgs[offset:end], "cursor": cur})
 }
 
 // reply resolves a pending permission (204); an unknown one is 404 PermissionNotFoundError.

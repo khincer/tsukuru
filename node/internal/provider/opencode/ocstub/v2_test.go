@@ -188,3 +188,50 @@ func TestOcstubV2Events(t *testing.T) {
 		t.Fatalf("Requests %v", got)
 	}
 }
+
+// The stub enforces the live server's message paging: a 200 cap (400 InvalidRequestError
+// above it), a default page of 50, cursor.next continuing toward older messages, and a
+// cursor that must not be combined with order.
+func TestV2StubMessagesCursorPaging(t *testing.T) {
+	s := NewV2("")
+	defer s.Close()
+	s.SeedMessages("ses_1", 450)
+	type page struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		Cursor struct {
+			Next string `json:"next"`
+		} `json:"cursor"`
+	}
+	get := func(q string) (int, page, string) {
+		t.Helper()
+		code, body, _ := doAt(t, s.srv.URL, "GET", "/api/session/ses_1/message?"+q, "", "")
+		var p page
+		json.Unmarshal([]byte(body), &p)
+		return code, p, body
+	}
+
+	code, _, body := get("limit=201&order=desc")
+	if code != 400 || !strings.Contains(body, `"_tag":"InvalidRequestError"`) || !strings.Contains(body, `"kind"`) || !strings.Contains(body, `"message"`) {
+		t.Errorf("limit 201: %d %s, want 400 InvalidRequestError with kind and message", code, body)
+	}
+	if code, p, _ := get("order=desc"); code != 200 || len(p.Data) != 50 {
+		t.Errorf("default page = %d items (%d), want 50", len(p.Data), code)
+	}
+	code, p1, _ := get("limit=200&order=desc")
+	if code != 200 || len(p1.Data) != 200 || p1.Data[0].ID != "msg_450" || p1.Data[199].ID != "msg_251" || p1.Cursor.Next == "" {
+		t.Fatalf("first page: %d len=%d next=%q", code, len(p1.Data), p1.Cursor.Next)
+	}
+	code, p2, _ := get("limit=200&cursor=" + p1.Cursor.Next)
+	if code != 200 || len(p2.Data) != 200 || p2.Data[0].ID != "msg_250" || p2.Data[199].ID != "msg_51" || p2.Cursor.Next == "" {
+		t.Fatalf("second page: %d len=%d next=%q", code, len(p2.Data), p2.Cursor.Next)
+	}
+	code, p3, _ := get("limit=200&cursor=" + p2.Cursor.Next)
+	if code != 200 || len(p3.Data) != 50 || p3.Data[49].ID != "msg_1" || p3.Cursor.Next != "" {
+		t.Errorf("last page: %d len=%d next=%q, want 50 items and no next", code, len(p3.Data), p3.Cursor.Next)
+	}
+	if code, _, body := get("limit=10&order=desc&cursor=" + p1.Cursor.Next); code != 400 || !strings.Contains(body, "InvalidRequestError") {
+		t.Errorf("cursor with order: %d %s, want 400 InvalidRequestError", code, body)
+	}
+}

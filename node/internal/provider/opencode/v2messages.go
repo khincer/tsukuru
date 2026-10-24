@@ -41,26 +41,54 @@ type v2Content struct {
 	} `json:"state"`
 }
 
+// messagePage is the most messages the server returns per request; a larger limit is a 400.
+const messagePage = 200
+
 // messages returns the newest limit messages of a session, oldest first. The server lists
-// newest first, so the page is reversed. A session the server does not have maps to
-// provider.ErrSessionNotFound; any other failure stays a plain error.
+// newest first and caps a page at messagePage, so a larger limit follows cursor.next. The
+// loop is bounded whatever the server sends: it stops once it has enough, on an empty page,
+// on an empty or repeated cursor, and after ceil(limit/messagePage) requests. A session the
+// server does not have maps to provider.ErrSessionNotFound; any other failure stays a plain error.
 func (v v2) messages(ctx context.Context, sid string, limit int) ([]provider.Message, error) {
 	if limit <= 0 {
 		return []provider.Message{}, nil
 	}
-	var r struct {
-		Data []v2Message `json:"data"`
-	}
-	path := fmt.Sprintf("/api/session/%s/message?limit=%d&order=desc", url.PathEscape(sid), limit)
-	if err := v.c.call(ctx, "GET", path, nil, &r); err != nil {
-		if sessionGone(err) {
-			return nil, fmt.Errorf("%w: %w", err, provider.ErrSessionNotFound)
+	base := "/api/session/" + url.PathEscape(sid) + "/message"
+	var newest []v2Message // newest first
+	seen := map[string]bool{}
+	cursor := ""
+	for req := 0; req < (limit+messagePage-1)/messagePage; req++ {
+		size := min(limit-len(newest), messagePage)
+		path := fmt.Sprintf("%s?limit=%d&order=desc", base, size)
+		if cursor != "" { // a cursor must not be combined with order
+			path = fmt.Sprintf("%s?limit=%d&cursor=%s", base, size, url.QueryEscape(cursor))
 		}
-		return nil, err
+		var r struct {
+			Data   []v2Message `json:"data"`
+			Cursor struct {
+				Next string `json:"next"`
+			} `json:"cursor"`
+		}
+		if err := v.c.call(ctx, "GET", path, nil, &r); err != nil {
+			if sessionGone(err) {
+				return nil, fmt.Errorf("%w: %w", err, provider.ErrSessionNotFound)
+			}
+			return nil, err
+		}
+		newest = append(newest, r.Data...)
+		next := r.Cursor.Next
+		if len(r.Data) == 0 || len(newest) >= limit || next == "" || seen[next] {
+			break
+		}
+		seen[next] = true
+		cursor = next
 	}
-	out := make([]provider.Message, len(r.Data))
-	for i, m := range r.Data {
-		out[len(r.Data)-1-i] = m.toMessage()
+	if len(newest) > limit {
+		newest = newest[:limit]
+	}
+	out := make([]provider.Message, len(newest))
+	for i, m := range newest {
+		out[len(newest)-1-i] = m.toMessage()
 	}
 	return out, nil
 }

@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -197,5 +200,175 @@ func TestV2MessagesSessionNotFound(t *testing.T) {
 	srv, _ := v2Canned(t, 500, `{"message":"PLANTED"}`)
 	if _, err = srv.messages(bg, "ses_1", 10); err == nil || errors.Is(err, provider.ErrSessionNotFound) || strings.Contains(err.Error(), "PLANTED") {
 		t.Errorf("500 = %v, want a plain error without the body", err)
+	}
+}
+
+// pagedServer answers each message request with page(n) (n counts from 0): the data items
+// and the cursor.next to send ("" = none). It records every request URI.
+func pagedServer(t *testing.T, page func(n int) (items []string, next string)) (v2, *[]string) {
+	t.Helper()
+	var mu sync.Mutex
+	var uris []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		n := len(uris)
+		uris = append(uris, r.URL.RequestURI())
+		mu.Unlock()
+		items, next := page(n)
+		cur := `{}`
+		if next != "" {
+			cur = fmt.Sprintf(`{"next":%q}`, next)
+		}
+		fmt.Fprintf(w, `{"data":[%s],"cursor":%s}`, strings.Join(items, ","), cur)
+	}))
+	t.Cleanup(srv.Close)
+	return v2{newClient(srv.URL, "")}, &uris
+}
+
+// fullPage is count user messages numbered downward from top (newest first, as the server sends them).
+func fullPage(top, count int) []string {
+	out := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		out = append(out, userMsg(top-i))
+	}
+	return out
+}
+
+func msgIDs(ms []provider.Message) []string {
+	ids := make([]string, len(ms))
+	for i, m := range ms {
+		ids[i] = m.ID
+	}
+	return ids
+}
+
+// Past the 200-message cap the newest limit messages come from cursor pages, joined oldest first.
+func TestV2MessagesPagingLimit201(t *testing.T) {
+	stub := ocstub.NewV2("")
+	t.Cleanup(stub.Close)
+	stub.SeedMessages("ses_1", 450)
+	target, _ := url.Parse(stub.URL())
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	var mu sync.Mutex
+	var uris []string
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		uris = append(uris, r.URL.RequestURI())
+		mu.Unlock()
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(front.Close)
+	got, err := v2{newClient(front.URL, "")}.messages(bg, "ses_1", 201)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 201 || got[0].ID != "msg_250" || got[200].ID != "msg_450" || got[1].ID != "msg_251" {
+		t.Fatalf("got %d messages %v..%v, want msg_250..msg_450 oldest first", len(got), got[0].ID, got[len(got)-1].ID)
+	}
+	want := []string{"/api/session/ses_1/message?limit=200&order=desc", "/api/session/ses_1/message?limit=1&cursor=cur_200"}
+	if !reflect.DeepEqual(uris, want) {
+		t.Errorf("requests = %v, want %v (second: cursor, no order)", uris, want)
+	}
+}
+
+func TestV2MessagesPagingNoCursorOneRequest(t *testing.T) {
+	b, uris := pagedServer(t, func(int) ([]string, string) { return fullPage(3, 3), "" })
+	got, err := b.messages(bg, "ses_1", 450)
+	if err != nil || len(got) != 3 || len(*uris) != 1 {
+		t.Errorf("got %d messages, %d requests, err %v; want 3 messages from one request", len(got), len(*uris), err)
+	}
+}
+
+func TestV2MessagesPagingEmptyPageWithCursorStops(t *testing.T) {
+	b, uris := pagedServer(t, func(n int) ([]string, string) {
+		if n == 0 {
+			return fullPage(300, 200), "c1"
+		}
+		return []string{}, fmt.Sprintf("c%d", n+1) // an empty page that still hands out a fresh cursor
+	})
+	got, err := b.messages(bg, "ses_1", 450)
+	if err != nil || len(got) != 200 || len(*uris) != 2 {
+		t.Errorf("got %d messages, %d requests, err %v; want 200 messages and a stop on the empty page", len(got), len(*uris), err)
+	}
+}
+
+func TestV2MessagesPagingRepeatedCursorStops(t *testing.T) {
+	b, uris := pagedServer(t, func(n int) ([]string, string) { return fullPage(1000-n*200, 200), "same" })
+	got, err := b.messages(bg, "ses_1", 600)
+	if err != nil || len(*uris) != 2 || len(got) != 400 {
+		t.Errorf("got %d messages, %d requests, err %v; want a stop when the cursor repeats (2 requests, 400 messages)", len(got), len(*uris), err)
+	}
+}
+
+func TestV2MessagesPagingEmptyCursorStops(t *testing.T) {
+	b, uris := pagedServer(t, func(int) ([]string, string) { return fullPage(200, 200), "" })
+	got, err := b.messages(bg, "ses_1", 450)
+	if err != nil || len(*uris) != 1 || len(got) != 200 {
+		t.Errorf("got %d messages, %d requests, err %v; want a stop without cursor.next", len(got), len(*uris), err)
+	}
+}
+
+// A server that always hands out a fresh cursor and full pages is bounded by ceil(limit/200).
+func TestV2MessagesPagingHardCapCeilLimit200(t *testing.T) {
+	for _, c := range []struct{ limit, requests int }{{201, 2}, {200, 1}, {450, 3}, {1000, 5}} {
+		b, uris := pagedServer(t, func(n int) ([]string, string) {
+			return fullPage(100000-n*200, 200), fmt.Sprintf("fresh%d", n)
+		})
+		if _, err := b.messages(bg, "ses_1", c.limit); err != nil {
+			t.Fatal(err)
+		}
+		if len(*uris) != c.requests {
+			t.Errorf("limit %d: %d requests, want %d", c.limit, len(*uris), c.requests)
+		}
+	}
+}
+
+func TestV2MessagesPagingNoRequestOver200(t *testing.T) {
+	b, uris := pagedServer(t, func(n int) ([]string, string) { return fullPage(100000-n*200, 200), fmt.Sprintf("fresh%d", n) })
+	got, err := b.messages(bg, "ses_1", 450)
+	if err != nil || len(got) != 450 {
+		t.Fatalf("got %d messages, err %v", len(got), err)
+	}
+	var limits []string
+	for _, u := range *uris {
+		parsed, _ := url.Parse(u)
+		limits = append(limits, parsed.Query().Get("limit"))
+	}
+	if want := []string{"200", "200", "50"}; !reflect.DeepEqual(limits, want) {
+		t.Errorf("limits = %v, want %v: none above the 200 cap, the last asks only the remainder", limits, want)
+	}
+}
+
+// A session that disappears between pages is still ErrSessionNotFound.
+func TestV2MessagesPagingSecondPageNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") != "" {
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"_tag":"SessionNotFoundError","message":"gone"}`)
+			return
+		}
+		fmt.Fprintf(w, `{"data":[%s],"cursor":{"next":"c1"}}`, strings.Join(fullPage(300, 200), ","))
+	}))
+	t.Cleanup(srv.Close)
+	if _, err := (v2{newClient(srv.URL, "")}).messages(bg, "ses_1", 300); !errors.Is(err, provider.ErrSessionNotFound) {
+		t.Errorf("err = %v, want ErrSessionNotFound", err)
+	}
+}
+
+// Short pages with fresh cursors cannot stretch the loop beyond ceil(limit/200) requests.
+func TestV2MessagesPagingHardCapShortPages(t *testing.T) {
+	b, uris := pagedServer(t, func(n int) ([]string, string) { return fullPage(1000-n, 1), fmt.Sprintf("fresh%d", n) })
+	got, err := b.messages(bg, "ses_1", 450)
+	if err != nil || len(*uris) != 3 || len(got) != 3 {
+		t.Errorf("got %d messages, %d requests, err %v; want 3 requests of 1 message", len(got), len(*uris), err)
+	}
+}
+
+// Enough messages end the loop even when the server still offers a cursor.
+func TestV2MessagesPagingEnoughStops(t *testing.T) {
+	b, uris := pagedServer(t, func(n int) ([]string, string) { return fullPage(1000, 450), fmt.Sprintf("fresh%d", n) })
+	got, err := b.messages(bg, "ses_1", 450)
+	if err != nil || len(*uris) != 1 || len(got) != 450 {
+		t.Errorf("got %d messages, %d requests, err %v; want 450 messages from one request", len(got), len(*uris), err)
 	}
 }
