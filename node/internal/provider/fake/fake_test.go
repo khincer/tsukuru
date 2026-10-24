@@ -501,3 +501,24 @@ func TestFakeMessagesReturnsCopy(t *testing.T) {
 		t.Errorf("the fake changed through a returned slice: %+v", again[0])
 	}
 }
+
+func TestFakeCapabilitiesDefaults(t *testing.T) {
+	want := provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true}
+	if got := New().Capabilities(); got != want {
+		t.Fatalf("Capabilities() = %+v, want %+v", got, want)
+	}
+}
+
+func TestFakeCapabilitiesOverride(t *testing.T) {
+	f := New()
+	c := f.Capabilities()
+	c.PermissionsDurable = false
+	f.SetCapabilities(c)
+	want := provider.Capabilities{Transcripts: true, QueuedPrompts: true}
+	if got := f.Capabilities(); got != want {
+		t.Fatalf("Capabilities() = %+v, want %+v", got, want)
+	}
+	if got := New().Capabilities(); !got.PermissionsDurable {
+		t.Fatalf("a new fake lost its default after another was overridden: %+v", got)
+	}
+}

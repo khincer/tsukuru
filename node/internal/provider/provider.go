@@ -7,7 +7,16 @@ import (
 	"errors"
 )
 
-// Event types mirror OpenCode 1.18.33 SSE event names.
+// Event types are the normalized provider event names (they happen to match the
+// OpenCode SSE names the first adapter was written against).
+//
+// The Raw of every permission.asked event, and of a synthetic asked built from a
+// resync, is a JSON object that carries `action` (string: the tool or operation name,
+// null only when the provider cannot name it) and `resources` (array of strings, or a
+// lone string taken as one resource: the command line, file path or URL the call
+// touches; absent or empty when unknown). A provider may keep its native fields
+// alongside. The web risk judge reads only `action` and `resources`, so it needs no
+// per-provider code.
 const (
 	PermissionAsked   = "permission.asked"
 	PermissionReplied = "permission.replied"
@@ -75,7 +84,29 @@ type Session struct {
 	Updated   int64  `json:"updated"`
 }
 
+// Capabilities says what a provider can do. It is serializable (GET /node reports it)
+// and needs no I/O to read. StartSession, AlwaysReply, PermissionsDurable and
+// Transcripts are constant from construction: a wrong PermissionsDurable would select
+// the destructive recovery rule. QueuedPrompts is final once Connect has returned (a
+// version probe may set it); before that it holds the adapter's construction default.
+type Capabilities struct {
+	// StartSession: a new session can be created.
+	StartSession bool `json:"start_session"`
+	// AlwaysReply: a reply other than once|reject is accepted.
+	AlwaysReply bool `json:"always_reply"`
+	// PermissionsDurable: pending permissions survive a Node restart and are listed by
+	// UnresolvedPermissions afterwards.
+	PermissionsDurable bool `json:"permissions_durable"`
+	// Transcripts: Messages returns real history.
+	Transcripts bool `json:"transcripts"`
+	// QueuedPrompts: a prompt sent to a busy session is queued rather than refused.
+	QueuedPrompts bool `json:"queued_prompts"`
+}
+
 type Provider interface {
+	// Capabilities reports what the provider supports. It performs no I/O.
+	Capabilities() Capabilities
+
 	// Connect is called once. It returns only when the provider is ready to
 	// deliver events, and the returned channel is closed when ctx is done.
 	// Reconnection after a transport loss is the provider's concern, not the caller's.
