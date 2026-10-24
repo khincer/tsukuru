@@ -156,6 +156,46 @@ it('a read is routine, so a card is not all alarm', () => {
   expect(describeApproval(approval({ raw: { tool: 'read', command: 'cat README.md' } })).risk).toBe('routine')
 })
 
+const v2 = (resources: unknown, action: unknown = 'shell') =>
+  approval({ raw: { action, id: 'per_1', resources, save: [], sessionID: 'ses_1', source: {} } })
+
+it('an OpenCode 2.x shell request is judged on its resources, not on the word shell', () => {
+  const f = describeApproval(v2(['rm -rf /tmp/x']))
+  expect(f.action).toBe('shell')
+  expect(f.targets).toEqual(['rm -rf /tmp/x'])
+  expect(f.risk).toBe('high')
+  expect(f.markers).toEqual(['rm -rf'])
+})
+
+it('a harmless v2 resource keeps the existing heuristics verdict', () => {
+  const f = describeApproval(v2(['ls']))
+  expect(f.targets).toEqual(['ls'])
+  expect(f.risk).toBe('routine')
+})
+
+it('with several v2 resources the most dangerous one decides', () => {
+  const f = describeApproval(v2(['ls', 'git commit -m x', 'sudo reboot']))
+  expect(f.risk).toBe('high')
+  expect(f.markers).toEqual(['sudo'])
+  expect(f.targets).toEqual(['ls', 'git commit -m x', 'sudo reboot'])
+})
+
+it('v2 resources with no dangerous word are elevated when one edits', () => {
+  expect(describeApproval(v2(['ls', 'git commit -m x'])).risk).toBe('elevated')
+})
+
+it('empty or malformed v2 resources add nothing and stay as before', () => {
+  expect(describeApproval(v2([])).risk).toBe('routine')
+  expect(describeApproval(v2([], null)).risk).toBe('unknown')
+  // A lone string is still shown and judged: hiding it would hide the command.
+  expect(describeApproval(v2('rm -rf /')).risk).toBe('high')
+  expect(describeApproval(v2([1, null, '  ', 'ls'])).targets).toEqual(['ls'])
+})
+
+it('resources alone, with no action word, still get judged', () => {
+  expect(describeApproval(v2(['sudo ls'], null)).risk).toBe('high')
+})
+
 it('a provider that described nothing is unknown, never invented', () => {
   // The fake provider sends permission.asked with no raw at all, so this is a real shape, not an edge.
   expect(describeApproval(approval())).toEqual({
