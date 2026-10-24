@@ -336,7 +336,24 @@ func TestV2StubFinish(t *testing.T) {
 		t.Errorf("active after Finish: %s", active)
 	}
 	s.Finish("ses_1", "succeeded", "")
-	if again := newest(); again == after || strings.Contains(again, `"error"`) || !strings.Contains(again, `"outcome":"succeeded"`) {
+	again := newest()
+	if strings.Contains(again, `"error"`) || !strings.Contains(again, `"outcome":"succeeded"`) {
 		t.Errorf("second Finish: %s", again)
+	}
+	// Every run writes its own idle message: the detector tells runs apart by this id.
+	idOf := func(body string) string {
+		t.Helper()
+		var page struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(body), &page); err != nil || len(page.Data) != 1 || page.Data[0].ID == "" {
+			t.Fatalf("newest message page %s: %v", body, err)
+		}
+		return page.Data[0].ID
+	}
+	if idOf(after) == idOf(again) {
+		t.Errorf("both Finish calls wrote idle id %s, want a new id per run", idOf(after))
 	}
 }
