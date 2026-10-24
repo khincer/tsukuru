@@ -315,6 +315,9 @@ func (s *Service) nodeEvent(ctx context.Context, typ, project, session, op strin
 func (s *Service) RunRecovery(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.prov.Capabilities().PermissionsDurable {
+		return s.recoverNonDurable(ctx)
+	}
 	stranded, err := s.store.DispatchedCommands(ctx)
 	if err != nil || len(stranded) == 0 {
 		return err
@@ -353,6 +356,55 @@ func (s *Service) RunRecovery(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// recoverNonDurable is the recovery of a provider whose pending permissions do not survive
+// a Node restart (Capabilities().PermissionsDurable is false). After the restart no agent
+// process exists, so no reply can reach one and nothing can finish the request: a command
+// left DISPATCHED, ACKNOWLEDGED or EXECUTING would otherwise stay open forever, or be falsely
+// SUCCEEDED by the next prompt's busy/idle. Each is failed on its own transaction, citing its
+// newest row. It makes no provider query of any kind, so an unreachable provider cannot block
+// it. REQUESTED and ACCEPTED have no edge to FAILED and are left alone. mu is held.
+func (s *Service) recoverNonDurable(ctx context.Context) error {
+	open, err := s.store.OpenAllCommands(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, ev := range open {
+		if err := s.failInterrupted(ctx, ev); err != nil {
+			errs = append(errs, err) // one bad command must not strand the rest
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// failInterrupted commits one open command as FAILED recovery_interrupted, citing ev.Seq.
+func (s *Service) failInterrupted(ctx context.Context, ev events.Event) error {
+	var p payload
+	if err := json.Unmarshal(ev.Payload, &p); err != nil {
+		return err
+	}
+	if !Can(p.State, Failed) {
+		return nil
+	}
+	c := &cmd{payload: p, session: ev.SessionID, project: ev.ProjectID}
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.step(ctx, tx, c, Failed, ev.Seq, fail("recovery_interrupted",
+		"the agent process ended when the Node stopped; the request is gone")); err != nil {
+		return err
+	}
+	if err := s.store.Commit(tx); err != nil {
+		return err
+	}
+	if s.afterRecoveryCommit != nil {
+		s.afterRecoveryCommit()
+	}
+	return nil
 }
 
 // recover commits one stranded command on its own. Everything it needs is in ev (the
