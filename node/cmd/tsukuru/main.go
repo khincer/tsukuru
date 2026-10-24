@@ -325,6 +325,14 @@ func run(ctx context.Context, stderr io.Writer, stdin io.Reader) int {
 	// wiring ProviderTimeout gets, which nothing here overrides either.
 	if err := svc.RunRecovery(root); err != nil {
 		log.Error("recovery", "err", err)
+		// A recovery that failed left a command exactly as it was, and the approval it is
+		// waiting on must stay with it: expiring that card now would strand the command.
+		// The next start runs both again.
+		log.Warn("reconcile skipped", "reason", "recovery failed")
+	} else if err := svc.ReconcileApprovals(root); err != nil {
+		// Expire the approvals the provider no longer holds before any client can see
+		// them. A failing query writes nothing: the cards stay and the next start retries.
+		log.Error("reconcile", "err", err)
 	}
 	if code, ok := lost(); ok {
 		return code

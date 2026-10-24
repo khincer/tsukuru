@@ -78,6 +78,11 @@ type Service struct {
 	// boundary. It is nil in production, so its cost is one nil check per recovered
 	// command.
 	afterRecoveryCommit func()
+
+	// afterReconcileAppend runs right after one synthetic replied row commits and before the
+	// next approval is expired, so a test can stop ReconcileApprovals at that exact boundary.
+	// It is nil in production.
+	afterReconcileAppend func()
 }
 
 func New(s *events.Store, p provider.Provider, clock func() time.Time) *Service {
@@ -356,6 +361,73 @@ func (s *Service) RunRecovery(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// expiredReplyRaw is the Raw of the synthetic provider.permission.replied that ReconcileApprovals
+// appends: it marks a reply no human or agent made.
+var expiredReplyRaw = json.RawMessage(`{"synthetic":true,"reason":"expired"}`)
+
+// ReconcileApprovals expires the approvals the provider no longer holds. Run it once after
+// RunRecovery and before the Node answers any request. For every permission the log still
+// lists as pending (Store.Pending) and the provider does not list as unresolved, it appends one
+// synthetic provider.permission.replied row, each on its own transaction, so a crash part-way
+// leaves the rest for the next start.
+//
+// It never moves, creates or completes a command: it does not go through advance, because a
+// stale ACKNOWLEDGED row must not be completed by an event nobody observed. If the provider
+// query fails or times out nothing is written and the error is returned (a failing query is
+// never read as "everything resolved"); the caller logs it and the next start retries. mu is
+// held, so no event is ingested between the query and the appends.
+func (s *Service) ReconcileApprovals(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tctx, cancel := context.WithTimeout(ctx, cmp.Or(s.RecoveryTimeout, 10*time.Second))
+	defer cancel()
+	unresolved, err := s.prov.UnresolvedPermissions(tctx)
+	if err != nil {
+		return err
+	}
+	_, pending, err := s.store.Pending(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, a := range pending {
+		if slices.Contains(unresolved, a.PermissionID) {
+			continue
+		}
+		if err := s.expire(ctx, a); err != nil {
+			errs = append(errs, err) // one bad approval must not strand the rest
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// expire appends the synthetic replied row of one approval. The asked row is read first,
+// outside any transaction, because Approval carries no project id and the store holds one
+// connection.
+func (s *Service) expire(ctx context.Context, a events.Approval) error {
+	asked, ok, err := s.store.FindByPermission(ctx, "provider.permission.asked", a.PermissionID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("permission %s has no asked row", a.PermissionID)
+	}
+	// Provider rows carry no correlation or causation id (see Ingest); the permission id links
+	// this row to its asked row.
+	if _, err := s.append(ctx, nil, "provider."+provider.PermissionReplied, asked.ProjectID, a.SessionID, "", 0,
+		struct {
+			SessionID    string          `json:"session_id"`
+			PermissionID string          `json:"permission_id"`
+			Raw          json.RawMessage `json:"raw"`
+		}{a.SessionID, a.PermissionID, expiredReplyRaw}); err != nil {
+		return err
+	}
+	if s.afterReconcileAppend != nil {
+		s.afterReconcileAppend()
+	}
+	return nil
 }
 
 // recoverNonDurable is the recovery of a provider whose pending permissions do not survive
