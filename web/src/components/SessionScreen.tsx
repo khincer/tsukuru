@@ -128,7 +128,10 @@ export interface ApprovalFacts {
 // a reader that did not recognise it.
 const ACTION_KEYS = ['command', 'action', 'pattern', 'cmd', 'tool', 'title', 'name']
 const REASON_KEYS = ['reason', 'why', 'message', 'description', 'explanation']
-const TARGET_KEYS = ['cwd', 'directory', 'dir', 'path', 'paths', 'file', 'files']
+// `resources` is the OpenCode 2.x permission shape: `action` is only the tool class ("shell") and the
+// command lines or paths it applies to are in `resources`. They are shown with the targets and judged
+// for risk together with the action, so the most dangerous resource decides.
+const TARGET_KEYS = ['cwd', 'directory', 'dir', 'path', 'paths', 'file', 'files', 'resources']
 
 // Risk is a word, and it names the word that raised it: a card whose reasoning the operator cannot
 // check is just an alarm. Deliberately coarse — the human answering IS the real control, so this
@@ -172,11 +175,20 @@ export function describeApproval(approval: Approval): ApprovalFacts {
     }
   }
 
-  const line = action?.toLowerCase() ?? ''
+  const resources = (Array.isArray(raw.resources) ? raw.resources : [raw.resources]).filter(
+    (item): item is string => typeof item === 'string' && item.trim() !== '',
+  )
+  const line = [action ?? '', ...resources].join('\n').toLowerCase()
   const matched = RISKY.filter((word) => line.includes(word))
   const touched = ELEVATED.filter((word) => line.includes(word))
   const risk: Risk =
-    action === null ? 'unknown' : matched.length ? 'high' : touched.length ? 'elevated' : 'routine'
+    action === null && resources.length === 0
+      ? 'unknown'
+      : matched.length
+        ? 'high'
+        : touched.length
+          ? 'elevated'
+          : 'routine'
 
   return { action, reason, targets: [...new Set(targets)], risk, markers: matched.length ? matched : touched }
 }
