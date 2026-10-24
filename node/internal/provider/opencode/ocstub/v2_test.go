@@ -312,3 +312,31 @@ func TestV2StubSessionPermissionsAndInterrupt(t *testing.T) {
 		t.Errorf("ghost list: %d", code)
 	}
 }
+
+// Finish ends a run as the live server does: the session stops being active and its newest
+// message is a new idle message carrying the outcome and, for a failed run, the error.
+func TestV2StubFinish(t *testing.T) {
+	s := NewV2("")
+	defer s.Close()
+	s.Ask("ses_1", "per_1")
+	newest := func() string {
+		t.Helper()
+		_, body, _ := doAt(t, s.srv.URL, "GET", "/api/session/ses_1/message?limit=1&order=desc", "", "")
+		return body
+	}
+	before := newest()
+	s.Finish("ses_1", "failed", "boom")
+	after := newest()
+	if before == after || !strings.Contains(after, `"outcome":"failed"`) || !strings.Contains(after, `"type":"idle"`) ||
+		!strings.Contains(after, `"error":{"message":"boom","type":"ProviderError"}`) {
+		t.Fatalf("newest message after Finish: %s (before %s)", after, before)
+	}
+	_, active, _ := doAt(t, s.srv.URL, "GET", "/api/session/active", "", "")
+	if strings.Contains(active, "ses_1") {
+		t.Errorf("active after Finish: %s", active)
+	}
+	s.Finish("ses_1", "succeeded", "")
+	if again := newest(); again == after || strings.Contains(again, `"error"`) || !strings.Contains(again, `"outcome":"succeeded"`) {
+		t.Errorf("second Finish: %s", again)
+	}
+}

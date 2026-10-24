@@ -213,7 +213,7 @@ func TestTrackerResync(t *testing.T) {
 	}
 	t.Run("fresh tracker synthesizes permissions first, sorted", func(t *testing.T) {
 		tr := newTracker()
-		got := tr.resync([]perm{{ID: "per_2", SessionID: "s1"}, {ID: "per_1", SessionID: "s1"}}, st(map[string]string{"s2": "busy", "s1": "retry"}), nil)
+		got := tr.resync([]perm{{ID: "per_2", SessionID: "s1"}, {ID: "per_1", SessionID: "s1"}}, st(map[string]string{"s2": "busy", "s1": "retry"}), nil, nil, nil)
 		want := []string{"permission.asked|s1|per_1", "permission.asked|s1|per_2", "session.status|s1|", "session.status|s2|"}
 		if !reflect.DeepEqual(render(got), want) {
 			t.Fatalf("got %q want %q", render(got), want)
@@ -227,19 +227,19 @@ func TestTrackerResync(t *testing.T) {
 	t.Run("vanished permission and absent status", func(t *testing.T) {
 		tr := newTracker()
 		run(tr, asked("per_1", "s1"), stat("s1", "busy"))
-		got := render(tr.resync(nil, st(nil), nil))
+		got := render(tr.resync(nil, st(nil), nil, nil, nil))
 		want := []string{"permission.replied|s1|per_1", "session.status|s1|"}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %q want %q", got, want)
 		}
-		if ev := tr.resync(nil, st(nil), nil); len(ev) != 0 {
+		if ev := tr.resync(nil, st(nil), nil, nil, nil); len(ev) != 0 {
 			t.Fatalf("second resync must dedupe, got %v", render(ev))
 		}
 	})
 	t.Run("idle is synthesized with status idle", func(t *testing.T) {
 		tr := newTracker()
 		run(tr, stat("s1", "busy"))
-		evs := tr.resync(nil, st(map[string]string{"s1": "idle"}), nil)
+		evs := tr.resync(nil, st(map[string]string{"s1": "idle"}), nil, nil, nil)
 		if len(evs) != 1 || !strings.Contains(string(evs[0].Raw), `"idle"`) {
 			t.Fatalf("got %v", evs)
 		}
@@ -247,7 +247,7 @@ func TestTrackerResync(t *testing.T) {
 	t.Run("unchanged state emits nothing", func(t *testing.T) {
 		tr := newTracker()
 		run(tr, asked("per_1", "s1"), stat("s1", "busy"))
-		if evs := tr.resync([]perm{{ID: "per_1", SessionID: "s1"}}, st(map[string]string{"s1": "busy"}), nil); len(evs) != 0 {
+		if evs := tr.resync([]perm{{ID: "per_1", SessionID: "s1"}}, st(map[string]string{"s1": "busy"}), nil, nil, nil); len(evs) != 0 {
 			t.Fatalf("got %v", render(evs))
 		}
 	})
@@ -255,7 +255,7 @@ func TestTrackerResync(t *testing.T) {
 		tr := newTracker()
 		run(tr, stat("s1", "busy"))
 		e := json.RawMessage(`{"name":"MessageAbortedError","data":{"message":"Aborted"}}`)
-		got := tr.resync(nil, st(nil), map[string]json.RawMessage{"s1": e})
+		got := tr.resync(nil, st(nil), map[string]json.RawMessage{"s1": e}, nil, nil)
 		if r := render(got); !reflect.DeepEqual(r, []string{"session.error|s1|", "session.status|s1|"}) {
 			t.Fatalf("got %q", r)
 		}
@@ -273,13 +273,13 @@ func TestTrackerResync(t *testing.T) {
 	t.Run("failed entry for a still-busy session emits nothing", func(t *testing.T) {
 		tr := newTracker()
 		run(tr, stat("s1", "busy"))
-		if evs := tr.resync(nil, st(map[string]string{"s1": "busy"}), map[string]json.RawMessage{"s1": json.RawMessage(`{}`)}); len(evs) != 0 {
+		if evs := tr.resync(nil, st(map[string]string{"s1": "busy"}), map[string]json.RawMessage{"s1": json.RawMessage(`{}`)}, nil, nil); len(evs) != 0 {
 			t.Fatalf("got %v", render(evs))
 		}
 	})
 	t.Run("frames after a resync are deduped against it", func(t *testing.T) {
 		tr := newTracker()
-		tr.resync([]perm{{ID: "per_1", SessionID: "s1"}}, st(map[string]string{"s1": "busy"}), nil)
+		tr.resync([]perm{{ID: "per_1", SessionID: "s1"}}, st(map[string]string{"s1": "busy"}), nil, nil, nil)
 		if got := run(tr, asked("per_1", "s1"), stat("s1", "busy")); len(got) != 0 {
 			t.Fatalf("got %q", got)
 		}
@@ -306,14 +306,14 @@ func TestTrackerBusyPruned(t *testing.T) {
 		t.Run("resync synthetic idle clears the entry, server "+name, func(t *testing.T) {
 			tr := newTracker()
 			run(tr, stat("s1", "busy"))
-			evs := tr.resync(nil, status, nil)
+			evs := tr.resync(nil, status, nil, nil, nil)
 			if len(evs) != 1 || evs[0].Type != provider.SessionStatus || !strings.Contains(string(evs[0].Raw), `"idle"`) {
 				t.Fatalf("got %v, want one synthetic idle", render(evs))
 			}
 			if len(tr.busy) != 0 {
 				t.Fatalf("busy = %v after resync idle, want empty", tr.busy)
 			}
-			if again := tr.resync(nil, status, nil); len(again) != 0 {
+			if again := tr.resync(nil, status, nil, nil, nil); len(again) != 0 {
 				t.Fatalf("second resync emitted %v", render(again))
 			}
 			if got := run(tr, stat("s1", "busy")); len(got) != 1 {
@@ -323,16 +323,16 @@ func TestTrackerBusyPruned(t *testing.T) {
 	}
 	t.Run("resync leaves an unseen idle session out of the map", func(t *testing.T) {
 		tr := newTracker()
-		if evs := tr.resync(nil, idle, nil); len(evs) != 0 || len(tr.busy) != 0 {
+		if evs := tr.resync(nil, idle, nil, nil, nil); len(evs) != 0 || len(tr.busy) != 0 {
 			t.Fatalf("got %v, busy %v, want nothing", render(evs), tr.busy)
 		}
 	})
 	t.Run("resync busy then idle", func(t *testing.T) {
 		tr := newTracker()
-		if evs := tr.resync(nil, statuses{"s1": {"busy"}}, nil); len(evs) != 1 || !tr.busy["s1"] || len(tr.busy) != 1 {
+		if evs := tr.resync(nil, statuses{"s1": {"busy"}}, nil, nil, nil); len(evs) != 1 || !tr.busy["s1"] || len(tr.busy) != 1 {
 			t.Fatalf("got %v, busy %v, want one busy and {s1: true}", render(evs), tr.busy)
 		}
-		if evs := tr.resync(nil, idle, nil); len(evs) != 1 || len(tr.busy) != 0 {
+		if evs := tr.resync(nil, idle, nil, nil, nil); len(evs) != 1 || len(tr.busy) != 0 {
 			t.Fatalf("got %v, busy %v, want one idle and empty", render(evs), tr.busy)
 		}
 	})

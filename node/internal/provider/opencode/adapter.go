@@ -65,7 +65,9 @@ type Adapter struct {
 	c       *client
 	idle    time.Duration // read by pump only, after Connect has defaulted it
 	backoff func(int) time.Duration
-	now     func() time.Time // nil means time.Now; tests inject a clock
+	now     func() time.Time                           // nil means time.Now; tests inject a clock
+	runs    bool                                       // v2: track finished runs; set where v2 is selected
+	sleep   func(context.Context, time.Duration) error // nil waits on a timer; tests record the re-read waits
 
 	mu      sync.Mutex
 	started bool
@@ -296,12 +298,15 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 			return ctx.Err() == nil
 		}
 		beat()
-		typ, props, _, resync := be.decode(data)
+		typ, props, sid, resync := be.decode(data)
 		if ev := tr.frame(typ, props); ev != nil {
 			a.stamp(ctx, tr, ev)
 			if !send(ctx, ch, *ev) {
 				return false
 			}
+		}
+		if resync && sid != "" {
+			tr.touched[sid] = true
 		}
 		if resync && !dirty {
 			dirty, since = true, a.clock()
@@ -351,17 +356,39 @@ func (a *Adapter) resync(ctx context.Context, tr *tracker, list bool) ([]provide
 		return nil, err
 	}
 	// Only sessions that left busy since the last frame can have failed meanwhile; a
-	// failed read fails the resync, never guesses a clean idle.
+	// failed read fails the resync, never guesses a clean idle. A run-tracking backend also asks
+	// the sessions its frames named and those holding a permission, to catch a run that began and
+	// ended unseen. An active session (a permission wait included) is never a candidate.
+	want := map[string]bool{}
+	for sid := range tr.busy {
+		want[sid] = true
+	}
+	if a.runs {
+		for sid := range tr.touched {
+			want[sid] = true
+		}
+		for _, sid := range tr.pending {
+			want[sid] = true
+		}
+	}
 	var cands []string
-	for _, sid := range sortedKeys(tr.busy) {
+	for _, sid := range sortedKeys(want) {
 		if s := status[sid].Type; s != "busy" && s != "retry" {
 			cands = append(cands, sid)
 		}
 	}
-	failed, err := a.SessionErrors(ctx, cands)
+	var failed map[string]json.RawMessage
+	var ran map[string]string
+	var gone []string
+	if a.runs {
+		failed, ran, gone, err = a.outcomes(ctx, tr, cands)
+	} else {
+		failed, err = a.SessionErrors(ctx, cands)
+	}
 	if err != nil {
 		return nil, err
 	}
+	clear(tr.touched)
 	// Best effort: attribution never fails a reconnect. A list that works starts a new
 	// epoch (replaces the map); one that fails keeps the old map.
 	if list {
@@ -372,7 +399,7 @@ func (a *Adapter) resync(ctx context.Context, tr *tracker, list bool) ([]provide
 			}
 		}
 	}
-	evs := tr.resync(perms, status, failed)
+	evs := tr.resync(perms, status, failed, ran, gone)
 	for i := range evs {
 		if list {
 			evs[i].ProjectID = tr.projects[evs[i].SessionID] // cache only: the list was just read
@@ -381,6 +408,66 @@ func (a *Adapter) resync(ctx context.Context, tr *tracker, list bool) ([]provide
 		}
 	}
 	return evs, nil
+}
+
+// Waits before the bounded re-reads of a session whose run has not written its idle message yet.
+var rereadWaits = [...]time.Duration{100 * time.Millisecond, 250 * time.Millisecond}
+
+// outcomes reads the newest run of each candidate: failed holds the errors, ran the id of each
+// finished run and gone the sessions the server no longer has. The idle message may land after
+// the session leaves the active list (ordering is unverified), so a session the tracker expects
+// to finish, whose newest message is not a new idle one, is read again after each of rereadWaits;
+// still not there, it ends without an outcome rather than with a guess. Any other read error fails.
+func (a *Adapter) outcomes(ctx context.Context, tr *tracker, cands []string) (failed map[string]json.RawMessage, ran map[string]string, gone []string, err error) {
+	failed, ran = map[string]json.RawMessage{}, map[string]string{}
+	for round := 0; len(cands) > 0; round++ {
+		var again []string
+		for _, sid := range cands {
+			r, err := a.backend().lastRun(ctx, sid)
+			if sessionGone(err) {
+				gone = append(gone, sid)
+				continue
+			}
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			prev, known := tr.ends[sid]
+			if (r.ID == "" && (tr.busy[sid] || known)) || (r.ID == prev && tr.busy[sid]) {
+				again = append(again, sid)
+				continue
+			}
+			if r.ID == "" || r.ID == prev {
+				continue
+			}
+			ran[sid] = r.ID
+			if r.Err != nil {
+				failed[sid] = r.Err
+			}
+		}
+		if round == len(rereadWaits) || len(again) == 0 {
+			break
+		}
+		if err := a.wait(ctx, rereadWaits[round]); err != nil {
+			return nil, nil, nil, err
+		}
+		cands = again
+	}
+	return failed, ran, gone, nil
+}
+
+// wait sleeps for d, or until ctx is done.
+func (a *Adapter) wait(ctx context.Context, d time.Duration) error {
+	if a.sleep != nil {
+		return a.sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // stamp sets ev.ProjectID from the cache. A miss refetches GET /session once (bounded
@@ -522,10 +609,13 @@ type tracker struct {
 	// projects is the session -> project cache of the current attach epoch. It is
 	// read and replaced only by the pump goroutine (attach runs before it starts).
 	projects map[string]string
+
+	ends    map[string]string // session id -> id of the last finished run seen (v2 only)
+	touched map[string]bool   // sessions named by frames that asked for a resync since the last one
 }
 
 func newTracker() *tracker {
-	return &tracker{pending: map[string]string{}, busy: map[string]bool{}, projects: map[string]string{}}
+	return &tracker{pending: map[string]string{}, busy: map[string]bool{}, projects: map[string]string{}, ends: map[string]string{}, touched: map[string]bool{}}
 }
 
 // data decodes one SSE frame and feeds it to frame.
@@ -591,7 +681,7 @@ func (t *tracker) frame(typ string, props json.RawMessage) *provider.Event {
 // the tracker has seen and returns synthetic events: asked, replied, busy, idle, each
 // group sorted. A session that was busy and is absent from status is idle; one in
 // failed gets a synthetic session.error just before its idle, as a live abort would.
-func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }, failed map[string]json.RawMessage) []provider.Event {
+func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }, failed map[string]json.RawMessage, ran map[string]string, gone []string) []provider.Event {
 	var out []provider.Event
 	synth := func(typ, sid, pid string, raw map[string]any) {
 		raw["synthetic"] = true
@@ -624,6 +714,7 @@ func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }, 
 	for sid := range status {
 		sids[sid] = true
 	}
+	ended := map[string]bool{}                 // sessions the busy diff just closed
 	for _, want := range []bool{true, false} { // busy group, then idle group
 		for _, sid := range sortedKeys(sids) {
 			s := status[sid].Type
@@ -636,10 +727,34 @@ func (t *tracker) resync(perms []perm, status map[string]struct{ Type string }, 
 					t.busy[sid] = true
 				} else {
 					delete(t.busy, sid)
+					ended[sid] = true
 				}
 				typ := map[bool]string{true: "busy", false: "idle"}[want]
 				synth(provider.SessionStatus, sid, "", map[string]any{"sessionID": sid, "status": map[string]string{"type": typ}})
 			}
+		}
+	}
+	for _, sid := range gone {
+		delete(t.ends, sid)
+	}
+	// Finished runs (v2): the busy diff already reported a run it saw end, so its id is only
+	// recorded. A session seen for the first time is seeded silently; a known one with a new run id
+	// ran unobserved, so the run is reported as busy, its error if any, idle. A still-busy
+	// session has not finished.
+	for _, sid := range sortedKeys(ran) {
+		id, prev := ran[sid], t.ends[sid]
+		_, known := t.ends[sid]
+		switch {
+		case id == "" || t.busy[sid]:
+		case ended[sid] || !known:
+			t.ends[sid] = id
+		case id != prev:
+			t.ends[sid] = id
+			synth(provider.SessionStatus, sid, "", map[string]any{"sessionID": sid, "status": map[string]string{"type": "busy"}})
+			if e := failed[sid]; e != nil {
+				synth(provider.SessionError, sid, "", map[string]any{"sessionID": sid, "error": e})
+			}
+			synth(provider.SessionStatus, sid, "", map[string]any{"sessionID": sid, "status": map[string]string{"type": "idle"}})
 		}
 	}
 	return out

@@ -30,12 +30,14 @@ type V2 struct {
 	reqs    []string          // "METHOD path" of every request, in arrival order
 	history map[string]int    // seeded message count per session; absent = the two-message default
 	outcome map[string]string // outcome of the default history's idle message; absent = succeeded
+	errs    map[string]string // error of that idle message, "" = none
+	runs    map[string]int    // runs Finish ended per session; the n-th makes a new idle message id
 	subs    map[chan string]struct{}
 }
 
 // NewV2 starts a v2 stub. An empty password disables auth.
 func NewV2(password string) *V2 {
-	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, outcome: map[string]string{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
+	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, outcome: map[string]string{}, errs: map[string]string{}, runs: map[string]int{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/info", s.info)
 	api.HandleFunc("GET /api/session", s.listSessions)
@@ -203,6 +205,18 @@ func (s *V2) Interrupt(sid string) {
 	s.Emit(Frame("session.execution.interrupted", map[string]string{"reason": "user", "sessionID": sid}))
 }
 
+// Finish ends sid's run as the live server does: it stops being active and its newest message is a
+// new idle message (a new id per call) with the outcome and, when errMsg is set, a ProviderError.
+// It emits no frame; the test decides which ones the adapter sees.
+func (s *V2) Finish(sid, outcome, errMsg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.know(sid)
+	delete(s.active, sid)
+	s.outcome[sid], s.errs[sid] = outcome, errMsg
+	s.runs[sid]++
+}
+
 // Forget removes the session: no record, no pending permission, no longer active.
 func (s *V2) Forget(sid string) {
 	s.mu.Lock()
@@ -256,6 +270,7 @@ func (s *V2) messages(w http.ResponseWriter, r *http.Request) {
 	if o := s.outcome[sid]; o != "" {
 		outcome = o
 	}
+	errMsg, runs := s.errs[sid], s.runs[sid]
 	s.mu.Unlock()
 	if !known {
 		writeJSON(w, 404, map[string]string{"_tag": "SessionNotFoundError", "sessionID": sid, "message": "session not found"})
@@ -267,9 +282,16 @@ func (s *V2) messages(w http.ResponseWriter, r *http.Request) {
 			msgs = append(msgs, map[string]any{"id": "msg_" + strconv.Itoa(i), "type": "user", "text": "t", "time": map[string]int{"created": i}})
 		}
 	} else {
+		idle := map[string]any{"id": "msg_2", "type": "idle", "outcome": outcome, "time": map[string]int{"created": 2}}
+		if runs > 0 {
+			idle["id"] = "msg_idle_" + strconv.Itoa(runs)
+		}
+		if errMsg != "" {
+			idle["error"] = map[string]string{"type": "ProviderError", "message": errMsg}
+		}
 		msgs = []map[string]any{
 			{"id": "msg_1", "type": "user", "text": "hi", "time": map[string]int{"created": 1}},
-			{"id": "msg_2", "type": "idle", "outcome": outcome, "time": map[string]int{"created": 2}},
+			idle,
 		}
 	}
 	q := r.URL.Query()
