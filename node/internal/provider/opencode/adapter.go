@@ -66,6 +66,7 @@ type Adapter struct {
 	idle        time.Duration // read by pump only, after Connect has defaulted it
 	backoff     func(int) time.Duration
 	now         func() time.Time                           // nil means time.Now; tests inject a clock
+	allowV2     bool                                       // false: OpenCode 2.x is refused as before; tests only until it is enabled
 	runs        bool                                       // v2: track finished runs and reconnect while busy; set where v2 is selected
 	sleep       func(context.Context, time.Duration) error // nil waits on a timer; tests record the re-read waits
 	safetyTimer func(f func()) stopper                     // nil means time.AfterFunc(safetyV2, f); tests inject a fake
@@ -113,7 +114,10 @@ func (a *Adapter) backend() backend {
 }
 
 // versionOK reports whether v is a strict x.y.z version with MinVersion <= v < MaxVersion.
-func versionOK(v string) bool {
+func versionOK(v string) bool { return versionIn(v, MinVersion, MaxVersion) }
+
+// versionIn reports whether v is a strict x.y.z version with lo <= v < hi.
+func versionIn(v, lo, hi string) bool {
 	parse := func(s string) (n [3]int, ok bool) {
 		parts := strings.Split(s, ".")
 		if len(parts) != 3 {
@@ -128,8 +132,8 @@ func versionOK(v string) bool {
 		return n, true
 	}
 	got, ok := parse(v)
-	min, _ := parse(MinVersion)
-	max, _ := parse(MaxVersion)
+	min, _ := parse(lo)
+	max, _ := parse(hi)
 	return ok && slices.Compare(got[:], min[:]) >= 0 && slices.Compare(got[:], max[:]) < 0
 }
 
@@ -145,16 +149,84 @@ func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 	if again {
 		return nil, errors.New("opencode: Connect already called")
 	}
+	be, err := a.probe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	a.be = be
+	_, a.runs = be.(v2)
+	a.mu.Unlock()
+	return a.start(ctx)
+}
+
+// MinVersionV2 and MaxVersionV2 bound the OpenCode 2.x servers the v2 backend targets
+// (MaxVersionV2 is exclusive).
+const (
+	MinVersionV2 = "2.0.29"
+	MaxVersionV2 = "3.0.0"
+)
+
+// supportedBoth is the suffix of every refusal once 2.x is allowed: both ranges.
+const supportedBoth = "supported versions are OpenCode 1.x >= " + MinVersion + ", < " + MaxVersion +
+	" and OpenCode 2.x >= " + MinVersionV2 + ", < " + MaxVersionV2
+
+// credHint is the version-neutral text of a 401 from the server. It never carries the
+// password, a header or a body.
+const credHint = "OpenCode rejected the credential (missing or wrong); set TSUKURU_OPENCODE_PASSWORD " +
+	"to the OpenCode server password, and start OpenCode with OPENCODE_SERVER_PASSWORD set to the same value"
+
+// credentialError is a 401 turned into guidance; it still matches errUnauthorized.
+type credentialError struct{ err error }
+
+func (e *credentialError) Error() string { return "opencode: 401 unauthorized: " + credHint }
+func (e *credentialError) Unwrap() error { return e.err }
+
+// probe is the health and version gate; it returns the backend for the server it found.
+// With allowV2 off it is exactly the 1.x gate. With it on, a 401 is a credential error,
+// and a reply that is not accepted 1.x health falls through to /api/info for the 2.x range.
+func (a *Adapter) probe(ctx context.Context) (backend, error) {
 	h, err := a.c.Health(ctx)
+	if !a.allowV2 {
+		switch {
+		case err != nil:
+			return nil, err
+		case !h.Healthy:
+			return nil, errors.New("opencode: server reports unhealthy")
+		case !versionOK(h.Version):
+			return nil, fmt.Errorf("opencode: server version %q is not supported; %s", h.Version, unsupported)
+		}
+		return v1{a.c}, nil
+	}
+	var se *statusError
 	switch {
+	case err == nil:
+		switch {
+		case !h.Healthy:
+			return nil, errors.New("opencode: server reports unhealthy")
+		case versionOK(h.Version):
+			return v1{a.c}, nil
+		case versionIn(h.Version, MinVersionV2, MaxVersionV2):
+			return v2{a.c}, nil
+		}
+		return nil, fmt.Errorf("opencode: server version %q is not supported; %s", h.Version, supportedBoth)
+	case errors.Is(err, errUnauthorized):
+		return nil, &credentialError{err}
+	case !errors.Is(err, errNotV1Health) && !errors.As(err, &se):
+		return nil, err // transport failure: unchanged
+	}
+	v, err := a.c.info(ctx)
+	switch {
+	case errors.Is(err, errUnauthorized):
+		return nil, &credentialError{err}
+	case errors.Is(err, errNotOpenCode) || errors.As(err, &se):
+		return nil, fmt.Errorf("opencode: the server did not identify as OpenCode 1.x or 2.x; %s", supportedBoth)
 	case err != nil:
 		return nil, err
-	case !h.Healthy:
-		return nil, errors.New("opencode: server reports unhealthy")
-	case !versionOK(h.Version):
-		return nil, fmt.Errorf("opencode: server version %q is not supported; %s", h.Version, unsupported)
+	case !versionIn(v, MinVersionV2, MaxVersionV2):
+		return nil, fmt.Errorf("opencode: server version %q is not supported; %s", v, supportedBoth)
 	}
-	return a.start(ctx)
+	return v2{a.c}, nil
 }
 
 // start attaches to the selected backend and runs the pump; Connect's gate has passed.

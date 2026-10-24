@@ -166,10 +166,38 @@ func (c *client) Health(ctx context.Context) (h health, err error) {
 		if perr != nil {
 			mt = "no content type"
 		}
-		return health{}, fmt.Errorf("opencode: GET /global/health did not return OpenCode 1.x health JSON (got %s), so the server is OpenCode 2.x or not OpenCode; %s", mt, unsupported)
+		return health{}, &notV1HealthError{fmt.Sprintf("opencode: GET /global/health did not return OpenCode 1.x health JSON (got %s), so the server is OpenCode 2.x or not OpenCode; %s", mt, unsupported)}
 	}
 	return h, nil
 }
+
+// errNotV1Health marks a 2xx /global/health reply that is not 1.x health JSON.
+var errNotV1Health = errors.New("not 1.x health JSON")
+
+type notV1HealthError struct{ msg string }
+
+func (e *notV1HealthError) Error() string        { return e.msg }
+func (e *notV1HealthError) Is(target error) bool { return target == errNotV1Health }
+
+// info decodes GET /api/info, the 2.x server description. A body that is not JSON with a
+// version is not OpenCode 2.x; the error names no body.
+func (c *client) info(ctx context.Context) (string, error) {
+	resp, err := c.send(ctx, c.rest, "GET", "/api/info", nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var i struct {
+		Version string `json:"version"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&i) != nil || i.Version == "" {
+		return "", errNotOpenCode
+	}
+	return i.Version, nil
+}
+
+// errNotOpenCode marks an /api/info reply that does not describe an OpenCode 2.x server.
+var errNotOpenCode = errors.New("opencode: GET /api/info did not return OpenCode 2.x server info")
 
 func (c *client) ReplyPermission(ctx context.Context, sid, pid string, r provider.Reply) error {
 	return c.call(ctx, "POST", "/permission/"+url.PathEscape(pid)+"/reply", map[string]string{"reply": string(r)}, nil)
