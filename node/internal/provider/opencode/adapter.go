@@ -62,12 +62,13 @@ func (c Config) safeURL() string {
 
 // Adapter is the OpenCode provider. Errors never include the password.
 type Adapter struct {
-	c       *client
-	idle    time.Duration // read by pump only, after Connect has defaulted it
-	backoff func(int) time.Duration
-	now     func() time.Time                           // nil means time.Now; tests inject a clock
-	runs    bool                                       // v2: track finished runs; set where v2 is selected
-	sleep   func(context.Context, time.Duration) error // nil waits on a timer; tests record the re-read waits
+	c           *client
+	idle        time.Duration // read by pump only, after Connect has defaulted it
+	backoff     func(int) time.Duration
+	now         func() time.Time                           // nil means time.Now; tests inject a clock
+	runs        bool                                       // v2: track finished runs and reconnect while busy; set where v2 is selected
+	sleep       func(context.Context, time.Duration) error // nil waits on a timer; tests record the re-read waits
+	safetyTimer func(f func()) stopper                     // nil means time.AfterFunc(safetyV2, f); tests inject a fake
 
 	mu      sync.Mutex
 	started bool
@@ -271,6 +272,14 @@ func send(ctx context.Context, ch chan<- provider.Event, ev provider.Event) bool
 // it to drain, so continuous traffic cannot starve the resync.
 const coalesceMax = 250 * time.Millisecond
 
+// armSafety starts the safety deadline; f ends the stream.
+func (a *Adapter) armSafety(f func()) stopper {
+	if a.safetyTimer != nil {
+		return a.safetyTimer(f)
+	}
+	return time.AfterFunc(safetyV2, f)
+}
+
 func (a *Adapter) clock() time.Time {
 	if a.now != nil {
 		return a.now()
@@ -290,6 +299,27 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 	defer watchdog.Stop()
 	beat := func() { watchdog.Reset(a.idle) }
 	s.beat.Store(&beat)
+	// While a run-tracking backend has a busy session the stream gets a fixed deadline, not
+	// moved by frames: a state change that sends no frame this adapter reads (a session deleted
+	// mid-run, an unknown failure name) would otherwise leave the session busy for ever. At the
+	// deadline the stream is dropped and the reconnect resyncs. Checked at the start, after every
+	// frame and after every resync, stopped when nothing is busy and when serve ends.
+	var safety stopper
+	defer func() {
+		if safety != nil {
+			safety.Stop()
+		}
+	}()
+	guard := func() {
+		switch busy := a.runs && len(tr.busy) > 0; {
+		case busy && safety == nil:
+			safety = a.armSafety(s.cancel)
+		case !busy && safety != nil:
+			safety.Stop()
+			safety = nil
+		}
+	}
+	guard()
 	var dirty bool
 	var since time.Time
 	for {
@@ -308,6 +338,7 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 		if resync && sid != "" {
 			tr.touched[sid] = true
 		}
+		guard()
 		if resync && !dirty {
 			dirty, since = true, a.clock()
 		}
@@ -328,6 +359,7 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 		dirty = false
 		s.beat.Store(&beat)
 		beat()
+		guard()
 	}
 }
 
@@ -779,3 +811,9 @@ func sortedKeys[V any](m map[string]V) []string {
 	slices.Sort(keys)
 	return keys
 }
+
+// stopper is the part of a timer the serve loop needs.
+type stopper interface{ Stop() bool }
+
+// safetyV2 bounds how long a v2 stream may carry a busy session without a reconnect.
+const safetyV2 = 5 * time.Minute
