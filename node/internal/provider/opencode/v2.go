@@ -7,14 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 	"time"
 
 	"tsukuru/node/internal/provider"
 )
 
-// idleV2 is the provisional silence limit of a v2 stream: the heartbeat interval is not
-// known yet, so it is deliberately longer than v1's and is set from the live check.
-const idleV2 = 120 * time.Second
+// idleV2 is the silence limit of a v2 stream: three heartbeat comments (every 15s on a live server).
+const idleV2 = 45 * time.Second
 
 // sessionPage is how many sessions the list asks for: the newest.
 const sessionPage = 50
@@ -30,10 +30,33 @@ func v2Stub(op string) error {
 	return fmt.Errorf("opencode: v2 %s: %w", op, errors.ErrUnsupported)
 }
 
-func (v2) subscribe(context.Context) (io.ReadCloser, error) { return nil, v2Stub("subscribe") }
+// subscribe opens GET /api/event; the caller closes the body.
+func (v v2) subscribe(ctx context.Context) (io.ReadCloser, error) {
+	resp, err := v.c.send(ctx, v.c.stream, "GET", "/api/event", nil)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
 
-// decode ignores every frame until the event slices land.
-func (v2) decode(string) (string, json.RawMessage, string, bool) { return "", nil, "", false }
+// decode unwraps the {id,created,type,data} envelope: props is data and the session id is
+// data.sessionID. Only permission.* and session.execution.* ask for a resync; deltas, steps
+// and the unrelated project and mcp noise do not.
+func (v2) decode(frame string) (typ string, props json.RawMessage, sid string, resync bool) {
+	var f struct {
+		Type string          `json:"type"`
+		Data json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal([]byte(frame), &f) != nil {
+		return "", nil, "", false
+	}
+	var d struct {
+		SessionID string `json:"sessionID"`
+	}
+	json.Unmarshal(f.Data, &d) // best effort: a frame without a session id has none
+	resync = strings.HasPrefix(f.Type, "permission.") || strings.HasPrefix(f.Type, "session.execution.")
+	return f.Type, f.Data, d.SessionID, resync
+}
 
 func (v2) idle() time.Duration { return idleV2 }
 

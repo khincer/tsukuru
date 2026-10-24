@@ -25,11 +25,14 @@ type V2 struct {
 	ids     []string          // session ids GET /api/session lists, in first-seen order
 	pending map[string]string // permission id -> session id
 	active  map[string]bool   // sessions GET /api/session/active lists
+	failAct int               // status GET /api/session/active answers with, 0 = none
+	reqs    []string          // "METHOD path" of every request, in arrival order
+	subs    map[chan string]struct{}
 }
 
 // NewV2 starts a v2 stub. An empty password disables auth.
 func NewV2(password string) *V2 {
-	s := &V2{done: make(chan struct{}), pending: map[string]string{}, active: map[string]bool{}}
+	s := &V2{done: make(chan struct{}), pending: map[string]string{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/info", s.info)
 	api.HandleFunc("GET /api/session", s.listSessions)
@@ -44,7 +47,12 @@ func NewV2(password string) *V2 {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /global/health", s.health)
 	mux.Handle("/api/", basicAuth(password, api))
-	s.srv = httptest.NewServer(mux)
+	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.reqs = append(s.reqs, r.Method+" "+r.URL.Path)
+		s.mu.Unlock()
+		mux.ServeHTTP(w, r)
+	}))
 	return s
 }
 
@@ -131,6 +139,12 @@ func (s *V2) createSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *V2) listActive(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	if s.failAct != 0 {
+		code := s.failAct
+		s.mu.Unlock()
+		w.WriteHeader(code)
+		return
+	}
 	out := map[string]map[string]string{}
 	for sid := range s.active {
 		out[sid] = map[string]string{"type": "running"}
@@ -198,19 +212,58 @@ func (s *V2) interrupt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"interrupted": true})
 }
 
-// event holds an SSE stream open after the connect frame; frames are added with the event slices.
+// FailActive makes GET /api/session/active answer with status (empty body); 0 restores it.
+func (s *V2) FailActive(status int) { s.mu.Lock(); s.failAct = status; s.mu.Unlock() }
+
+// Requests lists "METHOD path" of every request so far, in arrival order.
+func (s *V2) Requests() []string { s.mu.Lock(); defer s.mu.Unlock(); return slices.Clone(s.reqs) }
+
+// Frame renders one SSE data frame carrying the live event envelope.
+func Frame(typ string, data any) string {
+	b, _ := json.Marshal(map[string]any{"id": "evt_" + typ, "created": 0, "type": typ, "data": data})
+	return "data: " + string(b) + "\n\n"
+}
+
+// Emit writes chunk verbatim, in one write, to every open event stream.
+func (s *V2) Emit(chunk string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ch := range s.subs {
+		select {
+		case ch <- chunk:
+		default: // a stream that stopped reading is not waited for
+		}
+	}
+}
+
+// Comment writes the SSE heartbeat comment to every open event stream.
+func (s *V2) Comment() { s.Emit(":\n\n") }
+
+// event serves one SSE stream: server.connected, then whatever Emit and Comment write.
 func (s *V2) event(w http.ResponseWriter, r *http.Request) {
 	fl, ok := w.(http.Flusher)
 	if !ok {
 		w.WriteHeader(500)
 		return
 	}
+	ch := make(chan string, 64)
+	s.mu.Lock()
+	s.subs[ch] = struct{}{}
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); delete(s.subs, ch); s.mu.Unlock() }()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(200)
-	fmt.Fprint(w, "data: {\"type\":\"server.connected\",\"properties\":{}}\n\n")
+	fmt.Fprint(w, "data: {\"id\":\"evt_0\",\"created\":0,\"type\":\"server.connected\",\"data\":{}}\n\n")
 	fl.Flush()
-	select {
-	case <-r.Context().Done():
-	case <-s.done:
+	for {
+		select {
+		case c := <-ch:
+			fmt.Fprint(w, c)
+			fl.Flush()
+		case <-r.Context().Done():
+			return
+		case <-s.done:
+			return
+		}
 	}
 }

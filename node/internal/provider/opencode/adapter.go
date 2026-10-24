@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tsukuru/node/internal/provider"
@@ -64,6 +65,7 @@ type Adapter struct {
 	c       *client
 	idle    time.Duration // read by pump only, after Connect has defaulted it
 	backoff func(int) time.Duration
+	now     func() time.Time // nil means time.Now; tests inject a clock
 
 	mu      sync.Mutex
 	started bool
@@ -149,7 +151,11 @@ func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 	case !versionOK(h.Version):
 		return nil, fmt.Errorf("opencode: server version %q is not supported; %s", h.Version, unsupported)
 	}
+	return a.start(ctx)
+}
 
+// start attaches to the selected backend and runs the pump; Connect's gate has passed.
+func (a *Adapter) start(ctx context.Context) (<-chan provider.Event, error) {
 	if a.idle <= 0 {
 		a.idle = a.backend().idle()
 	}
@@ -171,6 +177,7 @@ type stream struct {
 	br     *bufio.Reader
 	body   io.ReadCloser
 	cancel context.CancelFunc
+	beat   atomic.Pointer[func()] // called when bytes arrive, comments included; nil while unset
 }
 
 func (s *stream) close() { s.cancel(); s.body.Close() }
@@ -185,7 +192,8 @@ func (a *Adapter) open(ctx context.Context) (*stream, error) {
 		cancel()
 		return nil, err
 	}
-	s := &stream{bufio.NewReader(body), body, cancel}
+	s := &stream{body: body, cancel: cancel}
+	s.br = bufio.NewReader(&liveReader{ReadCloser: body, beat: &s.beat})
 	for {
 		data, err := readFrame(s.br)
 		if err != nil {
@@ -257,26 +265,64 @@ func send(ctx context.Context, ch chan<- provider.Event, ev provider.Event) bool
 	}
 }
 
-// serve forwards frames until the stream ends or goes silent for IdleTimeout.
+// coalesceMax bounds how long a frame that asked for a resync waits for the burst around
+// it to drain, so continuous traffic cannot starve the resync.
+const coalesceMax = 250 * time.Millisecond
+
+func (a *Adapter) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+// serve forwards frames until the stream ends or goes silent for IdleTimeout; any bytes,
+// heartbeat comments included, count as activity. A frame the backend flags makes the burst
+// dirty and one resync runs once no complete data frame is left in the buffer (so the next
+// read cannot block behind comments) or coalesceMax has passed. A failed resync reconnects.
 // It returns false when ctx is done.
 func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Event, s *stream) bool {
 	defer s.close()
 	be := a.backend()
 	watchdog := time.AfterFunc(a.idle, s.cancel)
 	defer watchdog.Stop()
+	beat := func() { watchdog.Reset(a.idle) }
+	s.beat.Store(&beat)
+	var dirty bool
+	var since time.Time
 	for {
 		data, err := readFrame(s.br)
 		if err != nil {
 			return ctx.Err() == nil
 		}
-		watchdog.Reset(a.idle)
-		typ, props, _, _ := be.decode(data)
+		beat()
+		typ, props, _, resync := be.decode(data)
 		if ev := tr.frame(typ, props); ev != nil {
 			a.stamp(ctx, tr, ev)
 			if !send(ctx, ch, *ev) {
 				return false
 			}
 		}
+		if resync && !dirty {
+			dirty, since = true, a.clock()
+		}
+		if !dirty || (dataFrameBuffered(s.br) && a.clock().Sub(since) < coalesceMax) {
+			continue
+		}
+		s.beat.Store(nil)
+		watchdog.Stop()
+		evs, err := a.resync(ctx, tr)
+		if err != nil {
+			return ctx.Err() == nil
+		}
+		for _, ev := range evs {
+			if !send(ctx, ch, ev) {
+				return false
+			}
+		}
+		dirty = false
+		s.beat.Store(&beat)
+		beat()
 	}
 }
 

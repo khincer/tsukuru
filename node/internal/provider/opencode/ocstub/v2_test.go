@@ -1,8 +1,11 @@
 package ocstub
 
 import (
+	"bufio"
 	"encoding/json"
+	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -132,4 +135,56 @@ func TestOcstubV2SchemaConformance(t *testing.T) {
 		t.Fatalf("unknown permission: %d %s", code, out)
 	}
 	check("PermissionNotFoundErrorEncoded", out)
+}
+
+// The event route speaks the live envelope: server.connected first, then whatever Emit and
+// Comment write, verbatim and in one write each. Requests records what the server was asked.
+func TestOcstubV2Events(t *testing.T) {
+	s := NewV2("")
+	defer s.Close()
+	s.FailActive(500)
+	if code, _, _ := doAt(t, s.srv.URL, "GET", "/api/session/active", "", ""); code != 500 {
+		t.Fatalf("FailActive(500): %d", code)
+	}
+	s.FailActive(0)
+	resp, err := http.Get(s.srv.URL + "/api/event")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	br := bufio.NewReader(resp.Body)
+	line := func() string {
+		t.Helper()
+		l, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	if got, want := line(), "data: {\"id\":\"evt_0\",\"created\":0,\"type\":\"server.connected\",\"data\":{}}\n"; got != want {
+		t.Fatalf("first line %q, want %q", got, want)
+	}
+	line() // blank
+	s.Emit(Frame("session.execution.started", map[string]string{"sessionID": "ses_1"}) + ":\n\n")
+	var env struct {
+		ID      string
+		Created int
+		Type    string
+		Data    struct{ SessionID string }
+	}
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(line(), "data: ")), &env); err != nil || env.Type != "session.execution.started" || env.Data.SessionID != "ses_1" || env.ID == "" {
+		t.Fatalf("envelope %+v: %v", env, err)
+	}
+	line() // blank
+	if got := line(); got != ":\n" {
+		t.Fatalf("comment line %q", got)
+	}
+	line()
+	s.Comment()
+	if got := line(); got != ":\n" {
+		t.Fatalf("Comment line %q", got)
+	}
+	if got := s.Requests(); !slices.Contains(got, "GET /api/event") || !slices.Contains(got, "GET /api/session/active") {
+		t.Fatalf("Requests %v", got)
+	}
 }
