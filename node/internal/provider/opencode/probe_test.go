@@ -149,15 +149,27 @@ func TestProbeV2Accepted(t *testing.T) {
 	}
 }
 
-func TestProbeHealthJSONInV2RangeSelectsV2(t *testing.T) {
-	p := newProbeSrv(t, jsonBody(`{"healthy":true,"version":"2.1.0"}`), status(500, ""))
-	be, err := probeAdapter(t, p.URL, "", true).probe(bg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := be.(v2); !ok {
-		t.Fatalf("backend = %T, want v2", be)
-	}
+// A 1.x-shaped health reply with a 2.x version is not a known 2.x reply (real 2.x serves its
+// web UI there), so only /api/info can confirm 2.x: without it the server is refused.
+func TestProbeHealthJSONWithV2VersionNeedsInfo(t *testing.T) {
+	t.Run("info confirms", func(t *testing.T) {
+		p := newProbeSrv(t, jsonBody(`{"healthy":true,"version":"2.1.0"}`), infoVersion("2.0.29"))
+		be, err := probeAdapter(t, p.URL, "", true).probe(bg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := be.(v2); !ok {
+			t.Fatalf("backend = %T, want v2", be)
+		}
+		if n := p.infoHits.Load(); n != 1 {
+			t.Errorf("/api/info called %d times, want 1", n)
+		}
+	})
+	t.Run("no info", func(t *testing.T) {
+		p := newProbeSrv(t, jsonBody(`{"healthy":true,"version":"2.1.0"}`), status(500, ""))
+		_, err := probeAdapter(t, p.URL, "", true).probe(bg)
+		wantBothRanges(t, err)
+	})
 }
 
 func TestProbeOutOfRangeRefused(t *testing.T) {

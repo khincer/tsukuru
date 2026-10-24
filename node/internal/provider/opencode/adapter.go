@@ -200,16 +200,14 @@ func (a *Adapter) probe(ctx context.Context) (backend, error) {
 	}
 	var se *statusError
 	switch {
-	case err == nil:
-		switch {
-		case !h.Healthy:
-			return nil, errors.New("opencode: server reports unhealthy")
-		case versionOK(h.Version):
-			return v1{a.c}, nil
-		case versionIn(h.Version, MinVersionV2, MaxVersionV2):
-			return v2{a.c}, nil
-		}
+	case err == nil && !h.Healthy:
+		return nil, errors.New("opencode: server reports unhealthy")
+	case err == nil && versionOK(h.Version):
+		return v1{a.c}, nil
+	case err == nil && versionIn(h.Version, "0.0.0", MaxVersion):
 		return nil, fmt.Errorf("opencode: server version %q is not supported; %s", h.Version, supportedBoth)
+	case err == nil:
+		// A 2.x or unparsable version in 1.x-shaped health: only /api/info can confirm 2.x.
 	case errors.Is(err, errUnauthorized):
 		return nil, &credentialError{err}
 	case !errors.Is(err, errNotV1Health) && !errors.As(err, &se):
