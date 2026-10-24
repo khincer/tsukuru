@@ -29,18 +29,20 @@ type V2 struct {
 	failAct int               // status GET /api/session/active answers with, 0 = none
 	reqs    []string          // "METHOD path" of every request, in arrival order
 	history map[string]int    // seeded message count per session; absent = the two-message default
+	outcome map[string]string // outcome of the default history's idle message; absent = succeeded
 	subs    map[chan string]struct{}
 }
 
 // NewV2 starts a v2 stub. An empty password disables auth.
 func NewV2(password string) *V2 {
-	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
+	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, outcome: map[string]string{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/info", s.info)
 	api.HandleFunc("GET /api/session", s.listSessions)
 	api.HandleFunc("POST /api/session", s.createSession)
 	api.HandleFunc("GET /api/session/active", s.listActive)
 	api.HandleFunc("GET /api/permission/request", s.listPermissions)
+	api.HandleFunc("GET /api/session/{id}/permission", s.sessionPermissions)
 	api.HandleFunc("GET /api/session/{id}/message", s.messages)
 	api.HandleFunc("POST /api/session/{id}/permission/{pid}/reply", s.reply)
 	api.HandleFunc("POST /api/session/{id}/prompt", s.prompt)
@@ -165,6 +167,59 @@ func (s *V2) listPermissions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"location": map[string]string{"directory": "/stub"}, "data": out})
 }
 
+// sessionPermissions lists the permissions the session owns (Permission.Request), oldest id
+// first; an unknown session is 404 SessionNotFoundError.
+func (s *V2) sessionPermissions(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	s.mu.Lock()
+	known := slices.Contains(s.ids, sid)
+	out := []map[string]any{}
+	for _, pid := range slices.Sorted(maps.Keys(s.pending)) {
+		if s.pending[pid] == sid {
+			out = append(out, map[string]any{"id": pid, "sessionID": sid, "action": "bash", "resources": []string{"echo hi"}})
+		}
+	}
+	s.mu.Unlock()
+	if !known {
+		writeJSON(w, 404, map[string]string{"_tag": "SessionNotFoundError", "sessionID": sid, "message": "session not found"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"data": out})
+}
+
+// Interrupt models an interrupt of a running session as the live server does it: its pending
+// permissions are removed without a permission.replied, it stops being active, its newest
+// message becomes an interrupted idle message, and session.execution.interrupted is emitted.
+func (s *V2) Interrupt(sid string) {
+	s.mu.Lock()
+	for pid, owner := range s.pending {
+		if owner == sid {
+			delete(s.pending, pid)
+		}
+	}
+	delete(s.active, sid)
+	s.outcome[sid] = "interrupted"
+	s.mu.Unlock()
+	s.Emit(Frame("session.execution.interrupted", map[string]string{"reason": "user", "sessionID": sid}))
+}
+
+// Forget removes the session: no record, no pending permission, no longer active.
+func (s *V2) Forget(sid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ids = slices.DeleteFunc(s.ids, func(id string) bool { return id == sid })
+	delete(s.active, sid)
+	for pid, owner := range s.pending {
+		if owner == sid {
+			delete(s.pending, pid)
+		}
+	}
+}
+
+// Activate lists sid as active without a session record, the state a per-session read of it
+// answers 404 SessionNotFoundError to while GET /api/session/active still names it.
+func (s *V2) Activate(sid string) { s.mu.Lock(); defer s.mu.Unlock(); s.active[sid] = true }
+
 // SeedMessages gives the session n user messages, msg_1 (oldest) to msg_n (newest).
 func (s *V2) SeedMessages(sid string, n int) {
 	s.mu.Lock()
@@ -197,6 +252,10 @@ func (s *V2) messages(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	known := slices.Contains(s.ids, sid)
 	seeded, hasSeed := s.history[sid]
+	outcome := "succeeded"
+	if o := s.outcome[sid]; o != "" {
+		outcome = o
+	}
 	s.mu.Unlock()
 	if !known {
 		writeJSON(w, 404, map[string]string{"_tag": "SessionNotFoundError", "sessionID": sid, "message": "session not found"})
@@ -210,7 +269,7 @@ func (s *V2) messages(w http.ResponseWriter, r *http.Request) {
 	} else {
 		msgs = []map[string]any{
 			{"id": "msg_1", "type": "user", "text": "hi", "time": map[string]int{"created": 1}},
-			{"id": "msg_2", "type": "idle", "outcome": "succeeded", "time": map[string]int{"created": 2}},
+			{"id": "msg_2", "type": "idle", "outcome": outcome, "time": map[string]int{"created": 2}},
 		}
 	}
 	q := r.URL.Query()

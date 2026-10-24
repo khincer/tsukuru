@@ -17,7 +17,10 @@ type backend interface {
 	// sid is the session the frame names (best effort) and resync asks for a REST resync.
 	decode(frame string) (typ string, props json.RawMessage, sid string, resync bool)
 	idle() time.Duration // silence on the stream for this long forces a reconnect
-	permissions(ctx context.Context) ([]perm, error)
+	// permissions lists the unresolved requests of the given sessions. v1 ignores sids (its
+	// list is global). v2 asks each session; a nil sids means every active session, an empty
+	// non-nil one means none.
+	permissions(ctx context.Context, sids []string) ([]perm, error)
 	status(ctx context.Context) (map[string]struct{ Type string }, error)
 	sessions(ctx context.Context) ([]provider.Session, error)
 	lastRun(ctx context.Context, sid string) (runOutcome, error)

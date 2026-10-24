@@ -26,6 +26,12 @@ func started(sid string) string {
 func connectedV2(t *testing.T, tune func(*Adapter)) (*ocstub.V2, <-chan provider.Event) {
 	t.Helper()
 	stub := ocstub.NewV2("")
+	return stub, connectV2(t, stub, tune)
+}
+
+// connectV2 attaches an adapter to stub, which the test may have seeded first.
+func connectV2(t *testing.T, stub *ocstub.V2, tune func(*Adapter)) <-chan provider.Event {
+	t.Helper()
 	t.Cleanup(stub.Close)
 	cfg := NewConfig(stub.URL(), "")
 	fast(&cfg)
@@ -41,7 +47,7 @@ func connectedV2(t *testing.T, tune func(*Adapter)) (*ocstub.V2, <-chan provider
 	if err != nil {
 		t.Fatal(err)
 	}
-	return stub, ch
+	return ch
 }
 
 func hits(stub *ocstub.V2, req string) int {
@@ -55,8 +61,9 @@ func hits(stub *ocstub.V2, req string) int {
 }
 
 const (
-	resyncReq    = "GET /api/session/active" // one per resync: the status read
-	subscribeReq = "GET /api/event"
+	resyncReq      = "GET /api/session/active" // one per resync: the status read
+	sessionListReq = "GET /api/session"
+	subscribeReq   = "GET /api/event"
 )
 
 // settle gives a wrongly extra resync time to show up; it can only hide a failure, never

@@ -97,25 +97,101 @@ func TestV2StatusAllActiveBusy(t *testing.T) {
 	}
 }
 
-// Raw (the full request) arrives with the event slice; the list carries id and session.
-func TestV2Permissions(t *testing.T) {
+// Raw (the full request) arrives with the event slice; the list carries id and session. A nil
+// sids asks every active session, one per-session request each, in sorted order.
+func TestV2PermissionsTwoActiveSessions(t *testing.T) {
 	stub := ocstub.NewV2("")
 	defer stub.Close()
 	stub.Ask("s1", "per_2")
 	stub.Ask("s2", "per_1")
-	got, err := v2{newClient(stub.URL(), "")}.permissions(bg)
-	if err != nil {
-		t.Fatal(err)
+	stub.Ask("s2", "per_0")
+	b := v2{newClient(stub.URL(), "")}
+	want := []perm{{ID: "per_0", SessionID: "s2"}, {ID: "per_1", SessionID: "s2"}, {ID: "per_2", SessionID: "s1"}}
+	got, err := b.permissions(bg, nil)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("nil sids: got %+v %v, want %+v", got, err, want)
 	}
-	if want := []perm{{ID: "per_1", SessionID: "s2"}, {ID: "per_2", SessionID: "s1"}}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %+v, want %+v", got, want)
+	reqs := stub.Requests()
+	if want := []string{"GET /api/session/active", "GET /api/session/s1/permission", "GET /api/session/s2/permission"}; !reflect.DeepEqual(reqs, want) {
+		t.Fatalf("requests %v, want %v", reqs, want)
 	}
-	none, req := v2Canned(t, 200, `{"location":{"directory":"/x"},"data":[]}`)
-	if got, err := none.permissions(bg); err != nil || len(got) != 0 {
-		t.Fatalf("none: %+v %v", got, err)
+	if hits(stub, "GET /api/permission/request") != 0 {
+		t.Error("the location-scoped list must not be used")
 	}
-	if got := req.Method + " " + req.URL.RequestURI(); got != "GET /api/permission/request" {
-		t.Errorf("request %q (the request names no location; whether the server scopes the list to one is provisional until the live check, design D6)", got)
+}
+
+// Listed sids are asked once each, sorted; an empty (non-nil) list asks nothing.
+func TestV2PermissionsListedSidsSortedDeduped(t *testing.T) {
+	stub := ocstub.NewV2("")
+	defer stub.Close()
+	stub.Ask("s1", "per_1")
+	stub.Ask("s2", "per_2")
+	stub.Ask("s3", "per_3")
+	b := v2{newClient(stub.URL(), "")}
+	got, err := b.permissions(bg, []string{"s2", "s1", "s2"})
+	if want := []perm{{ID: "per_1", SessionID: "s1"}, {ID: "per_2", SessionID: "s2"}}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v %v, want %+v", got, err, want)
+	}
+	if want := []string{"GET /api/session/s1/permission", "GET /api/session/s2/permission"}; !reflect.DeepEqual(stub.Requests(), want) {
+		t.Fatalf("requests %v, want %v", stub.Requests(), want)
+	}
+	n := len(stub.Requests())
+	if got, err := b.permissions(bg, []string{}); err != nil || len(got) != 0 || len(stub.Requests()) != n {
+		t.Fatalf("empty sids: %+v %v, %d new requests", got, err, len(stub.Requests())-n)
+	}
+}
+
+// A request listed under two sessions is returned once.
+func TestV2PermissionsDedupedByID(t *testing.T) {
+	b, _ := v2Canned(t, 200, `{"data":[{"id":"per_1","sessionID":"s1"}]}`)
+	got, err := b.permissions(bg, []string{"s1", "s2"})
+	if want := []perm{{ID: "per_1", SessionID: "s1"}}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v %v, want %+v", got, err, want)
+	}
+}
+
+// A session the server no longer has (and does not list as active) owns no permissions.
+func TestV2PermissionsSessionGoneNone(t *testing.T) {
+	stub := ocstub.NewV2("")
+	defer stub.Close()
+	stub.Ask("s1", "per_1")
+	stub.Ask("s2", "per_2")
+	stub.Forget("s1")
+	got, err := v2{newClient(stub.URL(), "")}.permissions(bg, []string{"s1", "s2", "never"})
+	if want := []perm{{ID: "per_2", SessionID: "s2"}}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v %v, want only s2's", got, err)
+	}
+}
+
+// An active session that answers 404 SessionNotFoundError is an inconsistent server, not a
+// gone session: the read fails (design gate 1), so nothing downstream can read it as resolved.
+func TestV2PermissionsActiveSid404Fails(t *testing.T) {
+	stub := ocstub.NewV2("")
+	defer stub.Close()
+	stub.Ask("s2", "per_2")
+	stub.Activate("ghost")
+	got, err := v2{newClient(stub.URL(), "")}.permissions(bg, []string{"ghost", "s2"})
+	if err == nil || !sessionGone(err) || got != nil {
+		t.Fatalf("got %+v %v, want the 404 as an error", got, err)
+	}
+}
+
+// Anything but a gone session fails the read: a 404 LocationNotFoundError (a missing
+// directory, not a missing session), a server error, a bad body.
+func TestV2PermissionsLocationNotFoundFails(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{
+		"location": {404, `{"_tag":"LocationNotFoundError","location":{"directory":"/x"},"message":"m"}`},
+		"server":   {500, `{"_tag":"Boom"}`},
+		"bad body": {200, `not json`},
+	} {
+		b, _ := v2Canned(t, tc.status, tc.body)
+		got, err := b.permissions(bg, []string{"s1"})
+		if err == nil || got != nil || (name == "location" && sessionGone(err)) {
+			t.Errorf("%s: got %+v %v, want an error that is not a gone session", name, got, err)
+		}
 	}
 }
 
@@ -214,7 +290,7 @@ func TestV2ReadsHeaderAuthOnly(t *testing.T) {
 	reads := func(b v2) map[string]error {
 		_, e1 := b.sessions(bg)
 		_, e2 := b.status(bg)
-		_, e3 := b.permissions(bg)
+		_, e3 := b.permissions(bg, []string{"s1"})
 		_, e4 := b.lastRun(bg, "s1")
 		_, e5 := b.createSession(bg, nil)
 		return map[string]error{"sessions": e1, "status": e2, "permissions": e3, "lastRun": e4, "createSession": e5}

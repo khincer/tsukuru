@@ -96,6 +96,7 @@ func TestOcstubV2SchemaConformance(t *testing.T) {
 	check("resp.sessions", get("/api/session"))
 	check("resp.active", get("/api/session/active"))
 	check("resp.permissions", get("/api/permission/request"))
+	check("resp.sessionPermissions", get("/api/session/ses_1/permission"))
 	check("resp.messages", get("/api/session/ses_1/message?limit=5&order=desc"))
 
 	// Request bodies the adapter will send are valid, and the stub accepts them.
@@ -233,5 +234,81 @@ func TestV2StubMessagesCursorPaging(t *testing.T) {
 	}
 	if code, _, body := get("limit=10&order=desc&cursor=" + p1.Cursor.Next); code != 400 || !strings.Contains(body, `"_tag":"InvalidCursorError"`) {
 		t.Errorf("cursor with order: %d %s, want 400 InvalidCursorError", code, body)
+	}
+}
+
+// The per-session permission list answers only the session's own pending requests, and an
+// unknown session is 404 SessionNotFoundError. Interrupt models the live auto-removal: the
+// session's pending permissions go, it stops being active, its newest message becomes an
+// interrupted idle message, and session.execution.interrupted (no permission.replied) is emitted.
+func TestV2StubSessionPermissionsAndInterrupt(t *testing.T) {
+	s := NewV2("")
+	defer s.Close()
+	s.Ask("ses_1", "per_1")
+	s.Ask("ses_2", "per_2")
+	s.Ask("ses_1", "per_0")
+	list := func(sid string) (int, string) {
+		t.Helper()
+		code, body, _ := doAt(t, s.srv.URL, "GET", "/api/session/"+sid+"/permission", "", "")
+		return code, body
+	}
+	var got struct {
+		Data []struct{ ID, SessionID string }
+	}
+	code, body := list("ses_1")
+	if err := json.Unmarshal([]byte(body), &got); err != nil || code != 200 || len(got.Data) != 2 || got.Data[0].ID != "per_0" || got.Data[1].ID != "per_1" || got.Data[0].SessionID != "ses_1" {
+		t.Fatalf("ses_1 list: %d %s (%v)", code, body, err)
+	}
+	if code, body = list("ses_none"); code != 404 || !strings.Contains(body, `"SessionNotFoundError"`) || !strings.Contains(body, `"ses_none"`) {
+		t.Fatalf("unknown session: %d %s", code, body)
+	}
+
+	resp, err := http.Get(s.srv.URL + "/api/event")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	br := bufio.NewReader(resp.Body)
+	for i := 0; i < 2; i++ { // server.connected and its blank line
+		if _, err := br.ReadString('\n'); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Interrupt("ses_1")
+	line, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(line, `"session.execution.interrupted"`) || !strings.Contains(line, `"sessionID":"ses_1"`) || strings.Contains(line, "permission.replied") {
+		t.Fatalf("frame %q: %v", line, err)
+	}
+	if _, body = list("ses_1"); !strings.Contains(body, `"data":[]`) {
+		t.Errorf("ses_1 still has permissions: %s", body)
+	}
+	if _, body = list("ses_2"); !strings.Contains(body, "per_2") {
+		t.Errorf("ses_2 lost its permission: %s", body)
+	}
+	_, active, _ := doAt(t, s.srv.URL, "GET", "/api/session/active", "", "")
+	if strings.Contains(active, "ses_1") || !strings.Contains(active, "ses_2") {
+		t.Errorf("active after Interrupt: %s", active)
+	}
+	_, msgs, _ := doAt(t, s.srv.URL, "GET", "/api/session/ses_1/message?limit=1&order=desc", "", "")
+	if !strings.Contains(msgs, `"outcome":"interrupted"`) || !strings.Contains(msgs, `"type":"idle"`) {
+		t.Errorf("newest message: %s", msgs)
+	}
+	_, other, _ := doAt(t, s.srv.URL, "GET", "/api/session/ses_2/message?limit=1&order=desc", "", "")
+	if !strings.Contains(other, `"outcome":"succeeded"`) {
+		t.Errorf("other session's message changed: %s", other)
+	}
+
+	// Forget removes a session entirely; Activate lists a session as active without a record.
+	s.Forget("ses_2")
+	if code, _ = list("ses_2"); code != 404 {
+		t.Errorf("forgotten session list: %d", code)
+	}
+	s.Activate("ghost")
+	_, active, _ = doAt(t, s.srv.URL, "GET", "/api/session/active", "", "")
+	if !strings.Contains(active, "ghost") || strings.Contains(active, "ses_2") {
+		t.Errorf("active after Forget/Activate: %s", active)
+	}
+	if code, _ = list("ghost"); code != 404 {
+		t.Errorf("ghost list: %d", code)
 	}
 }

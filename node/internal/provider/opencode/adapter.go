@@ -214,7 +214,7 @@ func (a *Adapter) attach(ctx context.Context, tr *tracker) (*stream, []provider.
 	if err != nil {
 		return nil, nil, err
 	}
-	evs, err := a.resync(ctx, tr)
+	evs, err := a.resync(ctx, tr, true)
 	if err != nil {
 		s.close()
 		return nil, nil, err
@@ -311,7 +311,7 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 		}
 		s.beat.Store(nil)
 		watchdog.Stop()
-		evs, err := a.resync(ctx, tr)
+		evs, err := a.resync(ctx, tr, false)
 		if err != nil {
 			return ctx.Err() == nil
 		}
@@ -326,15 +326,27 @@ func (a *Adapter) serve(ctx context.Context, tr *tracker, ch chan<- provider.Eve
 	}
 }
 
-// resync reads the server's permissions, session statuses and the newest-message
-// errors of sessions that stopped being busy, and diffs them against tr. The tracker
-// is untouched when any read fails.
-func (a *Adapter) resync(ctx context.Context, tr *tracker) ([]provider.Event, error) {
-	perms, err := a.backend().permissions(ctx)
+// resync reads the server's session statuses, the permissions of every active or
+// permission-holding session and the newest-message errors of sessions that stopped being
+// busy, and diffs them against tr. The tracker is untouched when any read fails. list
+// refreshes the session -> project cache (attach); a burst resync leaves it to stamp.
+func (a *Adapter) resync(ctx context.Context, tr *tracker, list bool) ([]provider.Event, error) {
+	status, err := a.backend().status(ctx)
 	if err != nil {
 		return nil, err
 	}
-	status, err := a.backend().status(ctx)
+	// Non-nil even when empty: v2 reads a nil list as "every active session". A tracked
+	// pending permission's session is asked too, so one that left the list reads as replied
+	// only when its own session says so.
+	sids := make([]string, 0, len(status)+len(tr.pending))
+	for sid := range status {
+		sids = append(sids, sid)
+	}
+	for _, sid := range tr.pending {
+		sids = append(sids, sid)
+	}
+	slices.Sort(sids)
+	perms, err := a.backend().permissions(ctx, slices.Compact(sids))
 	if err != nil {
 		return nil, err
 	}
@@ -352,15 +364,21 @@ func (a *Adapter) resync(ctx context.Context, tr *tracker) ([]provider.Event, er
 	}
 	// Best effort: attribution never fails a reconnect. A list that works starts a new
 	// epoch (replaces the map); one that fails keeps the old map.
-	if ss, err := a.backend().sessions(ctx); err == nil {
-		tr.projects = make(map[string]string, len(ss))
-		for _, s := range ss {
-			tr.projects[s.ID] = s.ProjectID
+	if list {
+		if ss, err := a.backend().sessions(ctx); err == nil {
+			tr.projects = make(map[string]string, len(ss))
+			for _, s := range ss {
+				tr.projects[s.ID] = s.ProjectID
+			}
 		}
 	}
 	evs := tr.resync(perms, status, failed)
 	for i := range evs {
-		evs[i].ProjectID = tr.projects[evs[i].SessionID] // cache only: the list was just read
+		if list {
+			evs[i].ProjectID = tr.projects[evs[i].SessionID] // cache only: the list was just read
+		} else {
+			a.stamp(ctx, tr, &evs[i]) // one list per unknown session at most, never per burst
+		}
 	}
 	return evs, nil
 }
@@ -412,7 +430,7 @@ func (a *Adapter) Abort(ctx context.Context, sid string) error {
 	if err := a.backend().interrupt(ctx, sid); err != nil {
 		return err
 	}
-	perms, err := a.backend().permissions(ctx)
+	perms, err := a.backend().permissions(ctx, []string{sid})
 	if err != nil {
 		return err
 	}
@@ -436,7 +454,7 @@ func (a *Adapter) Sessions(ctx context.Context) ([]provider.Session, error) {
 // A read that fails returns the error: an empty list would read as "everything is
 // resolved", which is the one answer recovery must never guess.
 func (a *Adapter) UnresolvedPermissions(ctx context.Context) ([]string, error) {
-	perms, err := a.backend().permissions(ctx)
+	perms, err := a.backend().permissions(ctx, nil) // nil: every session that can hold one
 	if err != nil {
 		return nil, err
 	}
