@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,6 +331,136 @@ func TestV2CompletedRunBetweenResyncsReported(t *testing.T) {
 	}
 }
 
+// fakeTimer stands in for the safety timer: fire runs the callback by hand and stops counts.
+type fakeTimer struct {
+	f     func()
+	stops atomic.Int32
+}
+
+func (t *fakeTimer) Stop() bool { t.stops.Add(1); return true }
+
+type fakeTimers struct {
+	mu   sync.Mutex
+	made []*fakeTimer
+}
+
+func (r *fakeTimers) hook(f func()) stopper {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := &fakeTimer{f: f}
+	r.made = append(r.made, t)
+	return t
+}
+
+func (r *fakeTimers) count() int { r.mu.Lock(); defer r.mu.Unlock(); return len(r.made) }
+
+func (r *fakeTimers) at(i int) *fakeTimer { r.mu.Lock(); defer r.mu.Unlock(); return r.made[i] }
+
+func withTimers(r *fakeTimers) func(*Adapter) { return func(a *Adapter) { a.safetyTimer = r.hook } }
+
+func TestV2SafetyReconnectWhileBusy(t *testing.T) {
+	var timers fakeTimers
+	stub := ocstub.NewV2("")
+	stub.Ask("s1", "p1") // active at attach: busy
+	connectV2(t, stub, withTimers(&timers))
+	waitFor(t, "the safety timer to be armed", func() bool { return timers.count() == 1 })
+	timers.at(0).f() // five minutes passed
+	waitFor(t, "a reconnect", func() bool { return hits(stub, subscribeReq) >= 2 })
+	waitFor(t, "its resync", func() bool { return hits(stub, resyncReq) >= 2 })
+	waitFor(t, "a new deadline on the new stream", func() bool { return timers.count() == 2 })
+}
+
+func TestV2SafetyStoppedWhenBusyEmpty(t *testing.T) {
+	var timers fakeTimers
+	stub := ocstub.NewV2("")
+	stub.Ask("s1", "p1")
+	connectV2(t, stub, withTimers(&timers))
+	waitFor(t, "armed", func() bool { return timers.count() == 1 })
+	stub.Interrupt("s1") // busy empties through the resync it triggers
+	waitFor(t, "the timer to be stopped", func() bool { return timers.at(0).stops.Load() == 1 })
+	settle()
+	if timers.count() != 1 {
+		t.Fatalf("%d timers made, want no re-arm while nothing is busy", timers.count())
+	}
+}
+
+func TestV2SafetyNeverArmedWithoutBusy(t *testing.T) {
+	var timers fakeTimers
+	stub, _ := connectedV2(t, withTimers(&timers))
+	stub.Emit(succeeded("s1"))
+	settle()
+	if timers.count() != 0 {
+		t.Fatalf("%d timers made with nothing busy", timers.count())
+	}
+}
+
+// Both a busy that comes from a frame and one that comes from a resync arm the timer, once:
+// later frames do not move the deadline.
+func TestV2SafetyArmedAfterEveryFrameAndResync(t *testing.T) {
+	t.Run("resync", func(t *testing.T) {
+		var timers fakeTimers
+		stub, _ := connectedV2(t, withTimers(&timers))
+		stub.AddSession("s1")
+		stub.Activate("s1")
+		stub.Emit(succeeded("s1")) // no busy of its own: the resync finds s1 active
+		waitFor(t, "armed by the resync", func() bool { return timers.count() == 1 })
+	})
+	// The frame that makes a session busy arms the timer itself, before the resync it asks for.
+	t.Run("frame", func(t *testing.T) {
+		var timers fakeTimers
+		var stubp atomic.Pointer[ocstub.V2]
+		var resyncsWhenArmed atomic.Int32
+		stub, _ := connectedV2(t, func(a *Adapter) {
+			a.safetyTimer = func(f func()) stopper {
+				resyncsWhenArmed.Store(int32(hits(stubp.Load(), resyncReq)))
+				return timers.hook(f)
+			}
+		})
+		stubp.Store(stub)
+		stub.AddSession("s1")
+		stub.Activate("s1")
+		stub.Emit(started("s1"))
+		waitFor(t, "armed", func() bool { return timers.count() == 1 })
+		if got := resyncsWhenArmed.Load(); got != 1 {
+			t.Fatalf("%d resyncs had run when the timer was armed, want only the attach: the frame arms it", got)
+		}
+	})
+	t.Run("deadline is not reset by frames", func(t *testing.T) {
+		var timers fakeTimers
+		stub, _ := connectedV2(t, withTimers(&timers))
+		stub.AddSession("s1")
+		stub.Activate("s1")
+		stub.Emit(started("s1"))
+		waitFor(t, "armed", func() bool { return timers.count() == 1 })
+		for i := range 3 {
+			stub.Emit(started("s1") + ocstub.Frame("session.text.delta", map[string]string{"sessionID": "s1"}))
+			waitFor(t, "the resync", func() bool { return hits(stub, resyncReq) >= 3+i })
+		}
+		if timers.count() != 1 || timers.at(0).stops.Load() != 0 {
+			t.Fatalf("timers = %d stops = %d, want the one deadline untouched", timers.count(), timers.at(0).stops.Load())
+		}
+	})
+}
+
+// A stream that ends for any reason stops its timer (here a failed resync), so a stale
+// deadline cannot cancel the next stream.
+func TestV2SafetyTimerStoppedOnServeExit(t *testing.T) {
+	var timers fakeTimers
+	stub := ocstub.NewV2("")
+	stub.Ask("s1", "p1")
+	connectV2(t, stub, withTimers(&timers))
+	waitFor(t, "armed", func() bool { return timers.count() == 1 })
+	stub.FailActive(500)
+	stub.Emit(succeeded("s1"))
+	waitFor(t, "the old timer to be stopped", func() bool { return timers.at(0).stops.Load() == 1 })
+}
+
+func TestSafetyV2IsFiveMinutes(t *testing.T) {
+	if safetyV2 != 5*time.Minute {
+		t.Fatalf("safetyV2 = %v", safetyV2)
+	}
+}
+
 // A session still busy after the diff has not finished: its run id is not recorded.
 func TestTrackerResyncStillBusyRunIgnored(t *testing.T) {
 	tr := newTracker()
@@ -366,6 +497,30 @@ func TestV2TriggerWithoutSessionIDNoCandidate(t *testing.T) {
 	settle()
 	if hits(stub, subscribeReq) != 1 {
 		t.Fatalf("subscriptions = %d, want the resync to succeed without a reconnect", hits(stub, subscribeReq))
+	}
+}
+
+// The safety reconnect belongs to run-tracking backends only.
+func TestV1SafetyNeverArmed(t *testing.T) {
+	var timers fakeTimers
+	stub := ocstub.New("")
+	t.Cleanup(stub.Close)
+	stub.Ask("s1", "p1") // busy at attach
+	a, err := New(NewConfig(stub.URL(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.safetyTimer = timers.hook
+	ctx, cancel := context.WithCancel(bg)
+	t.Cleanup(cancel)
+	ch, err := a.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv(t, ch)
+	settle()
+	if timers.count() != 0 {
+		t.Fatalf("%d safety timers for a v1 stream", timers.count())
 	}
 }
 
