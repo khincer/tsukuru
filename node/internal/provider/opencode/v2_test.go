@@ -176,6 +176,26 @@ func TestV2PermissionsActiveSid404Fails(t *testing.T) {
 	}
 }
 
+// A gone session counts as "none" only when the active list proves it inactive. If that
+// re-read fails, the read fails: a swallowed error would turn a pending permission into a
+// false replied.
+func TestV2PermissionsGuardReReadFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/session/active" {
+			w.WriteHeader(500)
+			w.Write([]byte(`{"_tag":"Boom"}`))
+			return
+		}
+		w.WriteHeader(404)
+		w.Write([]byte(`{"_tag":"SessionNotFoundError","sessionID":"s1","message":"m"}`))
+	}))
+	defer srv.Close()
+	got, err := v2{newClient(srv.URL, "")}.permissions(bg, []string{"s1"})
+	if err == nil || sessionGone(err) || got != nil {
+		t.Fatalf("got %+v %v, want the failed active re-read as the error", got, err)
+	}
+}
+
 // Anything but a gone session fails the read: a 404 LocationNotFoundError (a missing
 // directory, not a missing session), a server error, a bad body.
 func TestV2PermissionsLocationNotFoundFails(t *testing.T) {

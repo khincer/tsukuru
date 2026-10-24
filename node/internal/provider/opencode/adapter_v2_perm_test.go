@@ -232,4 +232,8 @@ func TestV2BurstResyncStampsProject(t *testing.T) {
 	if ev.Type != provider.PermissionAsked || ev.PermissionID != "p1" || ev.ProjectID != "prj_stub" {
 		t.Fatalf("event %+v, want the asked p1 stamped prj_stub", ev)
 	}
+	settle()
+	if got := hits(stub, sessionListReq); got != 2 {
+		t.Fatalf("session lists = %d, want the attach's plus one for the cache miss", got)
+	}
 }
