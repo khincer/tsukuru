@@ -3,7 +3,6 @@ package opencode
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -20,16 +19,11 @@ const idleV2 = 45 * time.Second
 // sessionPage is how many sessions the list asks for: the newest.
 const sessionPage = 50
 
-// v2 is the OpenCode >= 2.0.29, < 3.0.0 backend. The read paths are live; the event and
-// action operations are stubs until their slices land, and v2 stays unreachable on main.
+// v2 is the OpenCode >= 2.0.29, < 3.0.0 backend. Every operation is live; v2 stays
+// unreachable on main until the probe and the dispatch land.
 type v2 struct{ c *client }
 
 var _ backend = v2{}
-
-// v2Stub is the error every stub returns, naming the operation.
-func v2Stub(op string) error {
-	return fmt.Errorf("opencode: v2 %s: %w", op, errors.ErrUnsupported)
-}
 
 // subscribe opens GET /api/event; the caller closes the body.
 func (v v2) subscribe(ctx context.Context) (io.ReadCloser, error) {
@@ -214,11 +208,32 @@ func normalizedError(name, message string) json.RawMessage {
 	return b
 }
 
-func (v2) reply(context.Context, string, string, provider.Reply) error { return v2Stub("reply") }
+// reply answers a pending permission of the session: once or reject, never always. A permission
+// someone else resolved is 404 PermissionNotFoundError, which unwraps to ErrAlreadyResolved.
+func (v v2) reply(ctx context.Context, sid, pid string, r provider.Reply) error {
+	if r != provider.Once && r != provider.Reject {
+		return fmt.Errorf("opencode: v2 reply: unsupported decision %q", string(r))
+	}
+	path := "/api/session/" + url.PathEscape(sid) + "/permission/" + url.PathEscape(pid) + "/reply"
+	return v.c.call(ctx, "POST", path, map[string]string{"decision": string(r)}, nil)
+}
 
-func (v2) prompt(context.Context, string, string) error { return v2Stub("prompt") }
+// prompt queues the text behind the session's current run (the inbox item that comes back is
+// not needed). A session the server does not have is provider.ErrSessionNotFound; any other
+// failure, 409 included, stays a plain error. No error carries the text.
+func (v v2) prompt(ctx context.Context, sid, text string) error {
+	err := v.c.call(ctx, "POST", "/api/session/"+url.PathEscape(sid)+"/prompt", map[string]string{"text": text, "delivery": "queue"}, nil)
+	if sessionGone(err) {
+		return fmt.Errorf("%w: %w", err, provider.ErrSessionNotFound)
+	}
+	return err
+}
 
-func (v2) interrupt(context.Context, string) error { return v2Stub("interrupt") }
+// interrupt stops the session without resuming queued input. An idle session answers
+// {interrupted:false}, which is no error; OpenCode also removes the pending permissions.
+func (v v2) interrupt(ctx context.Context, sid string) error {
+	return v.c.call(ctx, "POST", "/api/session/"+url.PathEscape(sid)+"/interrupt?resume=false", nil, nil)
+}
 
 // createSession creates a session whose permission rules force the given actions.
 func (v v2) createSession(ctx context.Context, rules []Rule) (string, error) {

@@ -1,9 +1,11 @@
 package ocstub
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +30,8 @@ type V2 struct {
 	active  map[string]bool   // sessions GET /api/session/active lists
 	failAct int               // status GET /api/session/active answers with, 0 = none
 	reqs    []string          // "METHOD path" of every request, in arrival order
+	bodies  []string          // "POST path?query body" of every POST, in arrival order
+	clash   map[string]bool   // sessions whose prompt answers 409 ConflictError
 	history map[string]int    // seeded message count per session; absent = the two-message default
 	outcome map[string]string // outcome of the default history's idle message; absent = succeeded
 	errs    map[string]string // error of that idle message, "" = none
@@ -37,7 +41,7 @@ type V2 struct {
 
 // NewV2 starts a v2 stub. An empty password disables auth.
 func NewV2(password string) *V2 {
-	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, outcome: map[string]string{}, errs: map[string]string{}, runs: map[string]int{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
+	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, outcome: map[string]string{}, errs: map[string]string{}, runs: map[string]int{}, clash: map[string]bool{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/info", s.info)
 	api.HandleFunc("GET /api/session", s.listSessions)
@@ -54,8 +58,16 @@ func NewV2(password string) *V2 {
 	mux.HandleFunc("GET /global/health", s.health)
 	mux.Handle("/api/", basicAuth(password, api))
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body []byte
+		if r.Method == "POST" {
+			body, _ = io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
 		s.mu.Lock()
 		s.reqs = append(s.reqs, r.Method+" "+r.URL.Path)
+		if r.Method == "POST" {
+			s.bodies = append(s.bodies, "POST "+r.URL.RequestURI()+" "+string(body))
+		}
 		s.mu.Unlock()
 		mux.ServeHTTP(w, r)
 	}))
@@ -332,12 +344,16 @@ func (s *V2) messages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"data": msgs[offset:end], "cursor": cur})
 }
 
-// reply resolves a pending permission (204); an unknown one is 404 PermissionNotFoundError.
+// reply resolves a pending permission of the session in the path (204); one the session does not
+// own, or an unknown one, is 404 PermissionNotFoundError.
 func (s *V2) reply(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
 	s.mu.Lock()
-	_, ok := s.pending[pid]
-	delete(s.pending, pid)
+	owner, ok := s.pending[pid]
+	ok = ok && owner == r.PathValue("id")
+	if ok {
+		delete(s.pending, pid)
+	}
 	s.mu.Unlock()
 	if !ok {
 		writeJSON(w, 404, map[string]string{"_tag": "PermissionNotFoundError", "requestID": pid, "message": "permission request not found"})
@@ -346,16 +362,54 @@ func (s *V2) reply(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
-func (s *V2) prompt(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Text, Delivery string }
-	json.NewDecoder(r.Body).Decode(&body)
-	writeJSON(w, 200, map[string]any{"data": map[string]any{"id": "msg_p", "sessionID": r.PathValue("id"), "time": map[string]int{"created": 3},
-		"type": "user", "payload": map[string]string{"text": body.Text}, "delivery": body.Delivery}})
+// has reports whether the server knows sid: listed, or active (mu held).
+func (s *V2) has(sid string) bool { return slices.Contains(s.ids, sid) || s.active[sid] }
+
+func sessionNotFound(w http.ResponseWriter, sid string) {
+	writeJSON(w, 404, map[string]string{"_tag": "SessionNotFoundError", "sessionID": sid, "message": "session not found"})
 }
 
-func (s *V2) interrupt(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]bool{"interrupted": true})
+// Conflict makes a prompt to sid answer 409 ConflictError.
+func (s *V2) Conflict(sid string) { s.mu.Lock(); s.clash[sid] = true; s.mu.Unlock() }
+
+// prompt admits one input: an inbox item for a known session, 404 for an unknown one.
+func (s *V2) prompt(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	var body struct{ Text, Delivery string }
+	json.NewDecoder(r.Body).Decode(&body)
+	s.mu.Lock()
+	known, clash := s.has(sid), s.clash[sid]
+	s.mu.Unlock()
+	switch {
+	case !known:
+		sessionNotFound(w, sid)
+	case clash:
+		writeJSON(w, 409, map[string]string{"_tag": "ConflictError", "message": "conflict"})
+	default:
+		writeJSON(w, 200, map[string]any{"data": map[string]any{"id": "msg_p", "sessionID": sid, "time": map[string]int{"created": 3},
+			"type": "user", "payload": map[string]string{"text": body.Text}, "delivery": body.Delivery}})
+	}
 }
+
+// interrupt stops a running session (Interrupt) and says so; an idle one is a no-op, an unknown
+// one 404 SessionNotFoundError.
+func (s *V2) interrupt(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	s.mu.Lock()
+	known, running := s.has(sid), s.active[sid]
+	s.mu.Unlock()
+	if !known {
+		sessionNotFound(w, sid)
+		return
+	}
+	if running {
+		s.Interrupt(sid)
+	}
+	writeJSON(w, 200, map[string]bool{"interrupted": running})
+}
+
+// Bodies lists "POST path?query body" of every POST so far, in arrival order.
+func (s *V2) Bodies() []string { s.mu.Lock(); defer s.mu.Unlock(); return slices.Clone(s.bodies) }
 
 // FailActive makes GET /api/session/active answer with status (empty body); 0 restores it.
 func (s *V2) FailActive(status int) { s.mu.Lock(); s.failAct = status; s.mu.Unlock() }
