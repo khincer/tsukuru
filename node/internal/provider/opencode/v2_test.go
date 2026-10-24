@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/opencode/ocstub"
@@ -16,7 +17,6 @@ import (
 func TestV2StubsReturnUnsupported(t *testing.T) {
 	var b backend = v2{newClient("http://127.0.0.1:1", "")}
 	calls := map[string]func() error{
-		"subscribe": func() error { _, err := b.subscribe(bg); return err },
 		"reply":     func() error { return b.reply(bg, "s1", "p1", provider.Once) },
 		"prompt":    func() error { return b.prompt(bg, "s1", "hi") },
 		"interrupt": func() error { return b.interrupt(bg, "s1") },
@@ -30,13 +30,9 @@ func TestV2StubsReturnUnsupported(t *testing.T) {
 			t.Errorf("%s: err = %v, want prefix %q", op, err, want)
 		}
 	}
-	// decode and idle have no error to return: v2 frames are ignored until their slice, and the
-	// provisional silence limit is longer than v1's.
-	if typ, _, sid, resync := b.decode(`{"type":"session.status"}`); typ != "" || sid != "" || resync {
-		t.Errorf("decode = %q %q %v, want zero", typ, sid, resync)
-	}
-	if got := b.idle(); got != idleV2 {
-		t.Errorf("idle() = %v, want %v", got, idleV2)
+	// idle has no error to return: it is the v2 silence limit.
+	if got := b.idle(); got != 45*time.Second || idleV2 != 45*time.Second {
+		t.Errorf("idle() = %v, idleV2 = %v, want 45s (three heartbeats)", got, idleV2)
 	}
 }
 
