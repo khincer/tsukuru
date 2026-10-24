@@ -364,6 +364,15 @@ func TestV2MessagesPagingHardCapShortPages(t *testing.T) {
 	}
 }
 
+// At an exact multiple of 200 the bound is limit/200 requests, not one more.
+func TestV2MessagesPagingHardCapExactMultiple(t *testing.T) {
+	b, uris := pagedServer(t, func(n int) ([]string, string) { return fullPage(1000-n, 1), fmt.Sprintf("fresh%d", n) })
+	got, err := b.messages(bg, "ses_1", 400)
+	if err != nil || len(*uris) != 2 || len(got) != 2 {
+		t.Errorf("got %d messages, %d requests, err %v; want 2 requests of 1 message", len(got), len(*uris), err)
+	}
+}
+
 // Enough messages end the loop even when the server still offers a cursor.
 func TestV2MessagesPagingEnoughStops(t *testing.T) {
 	b, uris := pagedServer(t, func(n int) ([]string, string) { return fullPage(1000, 450), fmt.Sprintf("fresh%d", n) })

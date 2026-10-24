@@ -184,6 +184,11 @@ func invalid(w http.ResponseWriter, kind, msg string) {
 	writeJSON(w, 400, map[string]string{"_tag": "InvalidRequestError", "kind": kind, "message": msg})
 }
 
+// badCursor is the live server's answer to an unusable cursor or a cursor combined with order.
+func badCursor(w http.ResponseWriter, msg string) {
+	writeJSON(w, 400, map[string]string{"_tag": "InvalidCursorError", "message": msg})
+}
+
 // messages answers the session's history, a user message then a succeeded idle message
 // unless SeedMessages set one. A first page needs order=desc to list newest first; a cursor
 // page continues that order and must not be combined with order. Unknown sessions are 404.
@@ -222,12 +227,12 @@ func (s *V2) messages(w http.ResponseWriter, r *http.Request) {
 	offset := 0 // messages already served in newest-first order
 	if cursor != "" {
 		if q.Get("order") != "" {
-			invalid(w, "cursor", "cursor cannot be combined with order")
+			badCursor(w, "cursor cannot be combined with order")
 			return
 		}
 		n, err := strconv.Atoi(strings.TrimPrefix(cursor, "cur_"))
 		if err != nil || !strings.HasPrefix(cursor, "cur_") || n < 0 {
-			invalid(w, "cursor", "invalid cursor")
+			badCursor(w, "invalid cursor")
 			return
 		}
 		offset, desc = n, true

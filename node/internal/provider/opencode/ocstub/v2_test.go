@@ -231,7 +231,7 @@ func TestV2StubMessagesCursorPaging(t *testing.T) {
 	if code != 200 || len(p3.Data) != 50 || p3.Data[49].ID != "msg_1" || p3.Cursor.Next != "" {
 		t.Errorf("last page: %d len=%d next=%q, want 50 items and no next", code, len(p3.Data), p3.Cursor.Next)
 	}
-	if code, _, body := get("limit=10&order=desc&cursor=" + p1.Cursor.Next); code != 400 || !strings.Contains(body, "InvalidRequestError") {
-		t.Errorf("cursor with order: %d %s, want 400 InvalidRequestError", code, body)
+	if code, _, body := get("limit=10&order=desc&cursor=" + p1.Cursor.Next); code != 400 || !strings.Contains(body, `"_tag":"InvalidCursorError"`) {
+		t.Errorf("cursor with order: %d %s, want 400 InvalidCursorError", code, body)
 	}
 }
