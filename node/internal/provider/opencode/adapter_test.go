@@ -389,17 +389,20 @@ func recv(t *testing.T, ch <-chan provider.Event) provider.Event {
 }
 
 func TestConnectFailsClosed(t *testing.T) {
+	bothTexts := []string{">= 1.18.33, < 2.0.0", ">= 2.0.29, < 3.0.0"}
 	tests := []struct {
 		name, serverPW, clientPW, version string
 		healthy                           bool
 		contains                          []string
 	}{
-		{"wrong password", "right", "s3cret-wrong", "1.18.33", true, []string{"401"}},
-		{"missing password", "right", "", "1.18.33", true, []string{"401"}},
+		{"wrong password", "right", "s3cret-wrong", "1.18.33", true, []string{"401", "TSUKURU_OPENCODE_PASSWORD"}},
+		{"missing password", "right", "", "1.18.33", true, []string{"401", "TSUKURU_OPENCODE_PASSWORD"}},
 		{"old version", "", "", "1.18.32", true, []string{">= " + MinVersion}},
 		{"unparsable version", "", "", "dev", true, []string{">= " + MinVersion}},
-		{"2.0.0", "", "s3cret", "2.0.0", true, []string{">= 1.18.33", "< 2", "2.x is not supported"}},
-		{"2.0.29", "", "s3cret", "2.0.29", true, []string{">= 1.18.33", "< 2", "2.x is not supported"}},
+		{"2.0.0", "", "s3cret", "2.0.0", true, bothTexts},
+		// 1.x-shaped health JSON with a 2.x version is confirmed only by /api/info, which this stub lacks.
+		{"2.0.29 health json without info", "", "s3cret", "2.0.29", true, bothTexts},
+		{"3.0.0", "", "s3cret", "3.0.0", true, bothTexts},
 		{"unhealthy", "", "", "1.18.33", false, []string{"unhealthy"}},
 	}
 	for _, tc := range tests {
@@ -459,7 +462,7 @@ func TestHealthNotV1(t *testing.T) {
 				t.Fatalf("want error and nil channel, got ch=%v err=%v", ch, err)
 			}
 			msg := err.Error()
-			for _, want := range []string{">= 1.18.33", "< 2", "2.x is not supported", "(got " + tc.media + ")"} {
+			for _, want := range []string{">= 1.18.33, < 2.0.0", ">= 2.0.29, < 3.0.0"} {
 				if !strings.Contains(msg, want) {
 					t.Errorf("error %q lacks %q", msg, want)
 				}

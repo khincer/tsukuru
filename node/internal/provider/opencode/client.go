@@ -166,7 +166,7 @@ func (c *client) Health(ctx context.Context) (h health, err error) {
 		if perr != nil {
 			mt = "no content type"
 		}
-		return health{}, &notV1HealthError{fmt.Sprintf("opencode: GET /global/health did not return OpenCode 1.x health JSON (got %s), so the server is OpenCode 2.x or not OpenCode; %s", mt, unsupported)}
+		return health{}, &notV1HealthError{fmt.Sprintf("opencode: GET /global/health did not return OpenCode 1.x health JSON (got %s), so the server is OpenCode 2.x or not OpenCode", mt)}
 	}
 	return h, nil
 }

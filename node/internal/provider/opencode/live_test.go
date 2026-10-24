@@ -23,6 +23,22 @@ func TestLive(t *testing.T) {
 	if os.Getenv("TSUKURU_OPENCODE_LIVE") != "1" {
 		t.Skip("set TSUKURU_OPENCODE_LIVE=1 to run against a real OpenCode")
 	}
+	liveFlow(t, false)
+}
+
+// TestLiveV2 is the same smoke against a real OpenCode 2.x (>= MinVersionV2), started with
+// OPENCODE_SERVER_PASSWORD set to TSUKURU_OPENCODE_PASSWORD; it fails if the gate selects v1:
+//
+//	TSUKURU_OPENCODE_LIVE_V2=1 go test ./internal/provider/opencode -run LiveV2 -v
+func TestLiveV2(t *testing.T) {
+	if os.Getenv("TSUKURU_OPENCODE_LIVE_V2") != "1" {
+		t.Skip("set TSUKURU_OPENCODE_LIVE_V2=1 to run against a real OpenCode 2.x")
+	}
+	liveFlow(t, true)
+}
+
+func liveFlow(t *testing.T, wantV2 bool) {
+	t.Helper()
 	a, err := New(NewConfig(config.OpenCodeURL(), config.OpenCodePassword()))
 	if err != nil {
 		t.Fatal(err)
@@ -32,6 +48,9 @@ func TestLive(t *testing.T) {
 	ch, err := a.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, isV2 := a.backend().(v2); isV2 != wantV2 {
+		t.Fatalf("backend = %T, want v2 = %v", a.backend(), wantV2)
 	}
 	sid, err := a.CreateSession(ctx, []Rule{{Permission: "bash", Pattern: "*", Action: "ask"}})
 	if err != nil {

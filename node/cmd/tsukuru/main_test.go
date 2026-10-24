@@ -32,6 +32,7 @@ import (
 	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
 	"tsukuru/node/internal/provider/opencode"
+	"tsukuru/node/internal/provider/opencode/ocstub"
 )
 
 var urlRe = regexp.MustCompile(`tsukuru: open (\S+)`)
@@ -752,12 +753,13 @@ func TestRunOpenCodeDownFailsFast(t *testing.T) {
 	}
 }
 
-// A real OpenCode adapter against a 2.x server must fail the version gate at startup:
-// exit 1, the gate error in the log, nothing bound, no URL, token or password printed.
+// A real OpenCode adapter against a server outside both supported ranges must fail the
+// version gate at startup: exit 1, the gate error naming both ranges in the log, nothing
+// bound, no URL, token or password printed.
 func TestRunRefusedProviderExits1(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"healthy":true,"version":"2.0.29"}`))
+		w.Write([]byte(`{"healthy":true,"version":"3.0.0"}`))
 	}))
 	defer srv.Close()
 	swapProvider(t, func() (provider.Provider, error) {
@@ -769,7 +771,7 @@ func TestRunRefusedProviderExits1(t *testing.T) {
 		t.Fatalf("exit %d, want 1; stderr:\n%s", code, n.out)
 	}
 	out := n.out.String()
-	for _, want := range []string{"msg=provider", "OpenCode 2.x is not supported"} {
+	for _, want := range []string{"msg=provider", ">= 1.18.33, < 2.0.0", ">= 2.0.29, < 3.0.0"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
@@ -781,6 +783,22 @@ func TestRunRefusedProviderExits1(t *testing.T) {
 	}
 	if !refused(addr) {
 		t.Error("something listens on the chosen port")
+	}
+}
+
+// A real OpenCode adapter against an in-range 2.x server is accepted: the Node binds and
+// prints its open and pair lines, and the OpenCode password never reaches the output.
+func TestRunOpenCodeV2Accepted(t *testing.T) {
+	stub := ocstub.NewV2("s3cret")
+	defer stub.Close()
+	swapProvider(t, func() (provider.Provider, error) {
+		return opencode.New(opencode.NewConfig(stub.URL(), "s3cret"))
+	})
+	n := start(t, map[string]string{"TSUKURU_ADDR": freeAddr(t)})
+	n.open()
+	eventually(t, func() bool { return strings.Contains(n.out.String(), "tsukuru: pair") })
+	if s := n.out.String(); strings.Contains(s, "s3cret") || strings.Contains(s, "msg=provider") {
+		t.Errorf("unexpected output:\n%s", s)
 	}
 }
 
