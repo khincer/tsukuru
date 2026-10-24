@@ -349,6 +349,26 @@ export interface components {
             version: string;
             /** Format: date-time */
             started_at: string;
+            provider: components["schemas"]["ProviderInfo"];
+        };
+        /** @description The agent provider this Node runs. Carries no credential, path or backend version. */
+        ProviderInfo: {
+            /** @description The provider name, e.g. fake, opencode or claude */
+            name: string;
+            capabilities: components["schemas"]["Capabilities"];
+        };
+        /** @description What the provider can do; the Node reads these to choose its recovery rule */
+        Capabilities: {
+            /** @description Can create a new session */
+            start_session: boolean;
+            /** @description Accepts a reply other than once or reject */
+            always_reply: boolean;
+            /** @description Pending permissions survive a Node restart */
+            permissions_durable: boolean;
+            /** @description Messages returns real history */
+            transcripts: boolean;
+            /** @description A prompt sent to a busy session is queued, not refused */
+            queued_prompts: boolean;
         };
         GitChangedFile: {
             /** @description Repository-root-relative. Never absolute: the response must not publish the operator's directory layout */

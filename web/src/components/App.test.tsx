@@ -1219,7 +1219,7 @@ it('renders Settings while the sessions snapshot is still pending, with no Loadi
     'fetch',
     vi.fn(async (url: string) => {
       calls.push(url)
-      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z' })
+      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true } } })
       if (url === '/api/v1/auth/devices')
         return json(200, [
           { id: 'd1', name: 'laptop', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: true },
@@ -1256,7 +1256,7 @@ function stubSettingsApp(del: Response | Promise<Response>) {
       calls.push([method, url])
       if (method === 'DELETE') return del
       if (url === '/api/v1/auth/devices') return json(200, devices)
-      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z' })
+      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true } } })
       if (url === '/api/v1/sessions') return sessionsRes(0)
       return approvalsRes(0)
     }),

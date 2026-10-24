@@ -384,11 +384,31 @@ components:
     NodeInfo:
       type: object
       additionalProperties: false
-      required: [node_id, version, started_at]
+      required: [node_id, version, started_at, provider]
       properties:
         node_id: {type: string, minLength: 1}
         version: {type: string, minLength: 1}
         started_at: {type: string, format: date-time}
+        provider: {$ref: '#/components/schemas/ProviderInfo'}
+    ProviderInfo:
+      type: object
+      additionalProperties: false
+      description: The agent provider this Node runs. Carries no credential, path or backend version.
+      required: [name, capabilities]
+      properties:
+        name: {type: string, minLength: 1, description: 'The provider name, e.g. fake, opencode or claude'}
+        capabilities: {$ref: '#/components/schemas/Capabilities'}
+    Capabilities:
+      type: object
+      additionalProperties: false
+      description: What the provider can do; the Node reads these to choose its recovery rule
+      required: [start_session, always_reply, permissions_durable, transcripts, queued_prompts]
+      properties:
+        start_session: {type: boolean, description: Can create a new session}
+        always_reply: {type: boolean, description: Accepts a reply other than once or reject}
+        permissions_durable: {type: boolean, description: Pending permissions survive a Node restart}
+        transcripts: {type: boolean, description: Messages returns real history}
+        queued_prompts: {type: boolean, description: "A prompt sent to a busy session is queued, not refused"}
     GitChangedFile:
       type: object
       additionalProperties: false

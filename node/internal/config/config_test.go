@@ -215,3 +215,25 @@ func TestDBPath(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckProvider(t *testing.T) {
+	for in, want := range map[string]string{"": "opencode", "opencode": "opencode", "fake": "fake"} {
+		t.Setenv("TSUKURU_PROVIDER", in)
+		got, err := CheckProvider()
+		if err != nil || got != want {
+			t.Errorf("CheckProvider(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"claud", "claude", "Fake", " fake", "opencode2"} {
+		t.Setenv("TSUKURU_PROVIDER", in)
+		_, err := CheckProvider()
+		if err == nil {
+			t.Fatalf("CheckProvider(%q) accepted it", in)
+		}
+		for _, w := range []string{"TSUKURU_PROVIDER", "opencode", "fake"} {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("the error for %q does not name %q: %v", in, w, err)
+			}
+		}
+	}
+}

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { json, stubFetch } from '../test/fetch'
 import { getId, getToken, setCredential, setToken, subscribe } from '../token/token'
-import { api, ApiError, type MessagesResponse } from './client'
+import { api, ApiError, type MessagesResponse, type NodeInfo } from './client'
 
 const T = 'tok-SECRET_123'
 const envelope = (status: number, code: string, message: string) => json(status, { error: { code, message } })
@@ -417,7 +417,21 @@ describe('devices and node', () => {
       revoked_at: null,
       current: true,
     }
-    const info = { node_id: 'n1', version: '0.1.0', started_at: '2026-01-01T00:00:00Z' }
+    const info: NodeInfo = {
+      node_id: 'n1',
+      version: '0.1.0',
+      started_at: '2026-01-01T00:00:00Z',
+      provider: {
+        name: 'fake',
+        capabilities: {
+          start_session: false,
+          always_reply: false,
+          permissions_durable: true,
+          transcripts: true,
+          queued_prompts: true,
+        },
+      },
+    }
     const calls = stubFetch(json(200, [device]), json(200, info))
     const devices = await api.devices()
     const node = await api.node()

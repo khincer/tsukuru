@@ -227,6 +227,11 @@ func run(ctx context.Context, stderr io.Writer, stdin io.Reader) int {
 		defer web.Close()
 		fmt.Fprintln(stderr, "tsukuru: web: serving", web.Name())
 	}
+	// An unknown provider name is refused here, before the store opens: it used to run OpenCode.
+	providerName, err := config.CheckProvider()
+	if err != nil {
+		return refuse(err)
+	}
 	p, err := newProvider()
 	if err != nil {
 		return refuse(err)
@@ -333,7 +338,7 @@ func run(ctx context.Context, stderr io.Writer, stdin io.Reader) int {
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
 	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, PublicOrigin: public, Web: webFS(web), Log: log,
-		NodeID: nodeID, Version: version, StartedAt: startedAt, Creds: creds}, svc, st, p)
+		NodeID: nodeID, Version: version, StartedAt: startedAt, ProviderName: providerName, Creds: creds}, svc, st, p)
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()

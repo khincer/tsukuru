@@ -40,6 +40,7 @@ type Config struct {
 	// What GET /node reports: the persisted node id, the build version and the process start.
 	NodeID, Version string
 	StartedAt       time.Time
+	ProviderName    string // the active provider's name; its capabilities are read from the provider itself
 
 	// Creds adds per-device credentials to the static token; nil accepts the static token only.
 	// It is never rendered by String, GoString or LogValue.

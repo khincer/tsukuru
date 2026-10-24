@@ -36,6 +36,21 @@ func Addr() string { return env("TSUKURU_ADDR", "127.0.0.1:7878") }
 // Provider returns TSUKURU_PROVIDER, defaulting to opencode ("fake" selects the fake).
 func Provider() string { return env("TSUKURU_PROVIDER", "opencode") }
 
+// providers are the TSUKURU_PROVIDER values the Node accepts.
+var providers = []string{"opencode", "fake"}
+
+// CheckProvider returns the validated TSUKURU_PROVIDER (opencode when unset). Any other
+// value is an error naming the allowed ones: a typo must never silently run another provider.
+func CheckProvider() (string, error) {
+	name := Provider()
+	for _, p := range providers {
+		if name == p {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("TSUKURU_PROVIDER %q is not supported; use one of: %s", name, strings.Join(providers, ", "))
+}
+
 // Token returns TSUKURU_TOKEN; empty means there is no static token, and pairing is the
 // only way in. The Node mints none.
 func Token() string { return os.Getenv("TSUKURU_TOKEN") }

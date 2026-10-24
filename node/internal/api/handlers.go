@@ -40,8 +40,8 @@ type handlers struct {
 
 	creds *Creds // nil: static token only, no exchange route
 
-	nodeID, version string
-	started         time.Time // process start, fixed at construction
+	nodeID, version, provider string
+	started                   time.Time // process start, fixed at construction
 
 	sem          chan struct{}   // WS connection slots
 	wg           *sync.WaitGroup // the Server's: WS handlers Shutdown does not track
@@ -84,16 +84,20 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 // ping. It is separate from New because the Server does not expose the handlers.
 func newHandlers(c Config, svc *commands.Service, st *events.Store, p provider.Provider) *handlers {
 	return &handlers{svc: svc, st: st, p: p, log: c.Log, creds: c.Creds,
-		nodeID: c.NodeID, version: c.Version, started: c.StartedAt,
+		nodeID: c.NodeID, version: c.Version, provider: c.ProviderName, started: c.StartedAt,
 		sem:          make(chan struct{}, cmp.Or(c.MaxConns, 16)),
 		origins:      originPatterns(c),
 		writeTimeout: cmp.Or(c.WriteTimeout, 10*time.Second),
 		ping:         cmp.Or(c.PingInterval, 25*time.Second)}
 }
 
-// node reports who this Node is: three fields and nothing else (never the pid or the lease).
+// node reports who this Node is and which provider it runs: the identity, the provider
+// name and its capabilities. Nothing else (never the pid, the lease or a backend version).
 func (h *handlers) node(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]string{"node_id": h.nodeID, "version": h.version, "started_at": h.started.UTC().Format(time.RFC3339)})
+	writeJSON(w, 200, map[string]any{
+		"node_id": h.nodeID, "version": h.version, "started_at": h.started.UTC().Format(time.RFC3339),
+		"provider": map[string]any{"name": h.provider, "capabilities": h.p.Capabilities()},
+	})
 }
 
 // exchange trades the bootstrap code for a device credential. It decodes its own body (1 KiB, 400
