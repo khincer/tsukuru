@@ -408,7 +408,7 @@ components:
         always_reply: {type: boolean, description: Accepts a reply other than once or reject}
         permissions_durable: {type: boolean, description: Pending permissions survive a Node restart}
         transcripts: {type: boolean, description: Messages returns real history}
-        queued_prompts: {type: boolean, description: A prompt sent to a busy session is queued, not refused}
+        queued_prompts: {type: boolean, description: "A prompt sent to a busy session is queued, not refused"}
     GitChangedFile:
       type: object
       additionalProperties: false

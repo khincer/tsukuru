@@ -367,7 +367,7 @@ export interface components {
             permissions_durable: boolean;
             /** @description Messages returns real history */
             transcripts: boolean;
-            /** @description A prompt sent to a busy session is queued */
+            /** @description A prompt sent to a busy session is queued, not refused */
             queued_prompts: boolean;
         };
         GitChangedFile: {
