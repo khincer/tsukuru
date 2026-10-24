@@ -37,7 +37,12 @@ operation it asks for. `fake` answers without a real agent; drop
 `engines` asks (22.22.2+, 24.15+ or 26+), and in PowerShell set the two variables
 with `$env:NAME = 'value'` before the command rather than with the POSIX prefix.
 
-Supported OpenCode versions: >= 1.18.33, < 2 (OpenCode 2.x is refused at startup).
+Supported OpenCode versions: 1.x >= 1.18.33, < 2.0.0 and 2.x >= 2.0.29, < 3.0.0. Anything
+else is refused at startup, and the error names both ranges.
+
+To run against OpenCode 2.x, start `opencode serve` with `OPENCODE_SERVER_PASSWORD` set and
+give the Node the same value in `TSUKURU_OPENCODE_PASSWORD` (2.x prints no password when the
+variable is set). A missing or wrong password is reported as a 401 that names both variables.
 
 ## Dev mode
 
