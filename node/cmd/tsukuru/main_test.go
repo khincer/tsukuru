@@ -126,12 +126,42 @@ func (n *node) exit() int {
 	}
 }
 
+// waitBound is how long a test waits for a condition. A node prints its lines in about
+// 0.1 s on an idle machine, but the loaded Windows CI runner took past 5 s; a node that
+// returned ends the wait at once (node.eventually), so the bound only costs time on a hang.
+const waitBound = 30 * time.Second
+
+// waitFor polls ok until it holds, done is closed, or bound elapses. The check after done
+// is final, so a line printed just before run returned still counts.
+func waitFor(bound time.Duration, done <-chan struct{}, ok func() bool) error {
+	for end := time.Now().Add(bound); !ok(); time.Sleep(10 * time.Millisecond) {
+		select {
+		case <-done:
+			if ok() {
+				return nil
+			}
+			return errors.New("run returned before the condition was met")
+		default:
+		}
+		if time.Now().After(end) {
+			return fmt.Errorf("condition not met within %s", bound)
+		}
+	}
+	return nil
+}
+
 func eventually(t *testing.T, ok func() bool) {
 	t.Helper()
-	for end := time.Now().Add(5 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatal("condition not met within 5s")
-		}
+	if err := waitFor(waitBound, nil, ok); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// eventually waits on this node's output: it fails as soon as run returns, with its stderr.
+func (n *node) eventually(ok func() bool) {
+	n.t.Helper()
+	if err := waitFor(waitBound, n.done, ok); err != nil {
+		n.t.Fatalf("%v (exit %d); stderr:\n%s", err, n.code, n.out)
 	}
 }
 
@@ -165,7 +195,7 @@ func TestNewServiceWiresSecrets(t *testing.T) {
 // no token there any more.
 func (n *node) open() string {
 	var m []string
-	eventually(n.t, func() bool { m = urlRe.FindStringSubmatch(n.out.String()); return m != nil })
+	n.eventually(func() bool { m = urlRe.FindStringSubmatch(n.out.String()); return m != nil })
 	return m[1]
 }
 
@@ -796,7 +826,7 @@ func TestRunOpenCodeV2Accepted(t *testing.T) {
 	})
 	n := start(t, map[string]string{"TSUKURU_ADDR": freeAddr(t)})
 	n.open()
-	eventually(t, func() bool { return strings.Contains(n.out.String(), "tsukuru: pair") })
+	n.eventually(func() bool { return strings.Contains(n.out.String(), "tsukuru: pair") })
 	if s := n.out.String(); strings.Contains(s, "s3cret") || strings.Contains(s, "msg=provider") {
 		t.Errorf("unexpected output:\n%s", s)
 	}
