@@ -1,5 +1,9 @@
 name: ci
-on: [push, pull_request]
+# A pushed feature branch is covered by its pull_request run; push runs only on main.
+on:
+  push:
+    branches: [main]
+  pull_request:
 jobs:
   go-ubuntu:
     runs-on: ubuntu-latest
