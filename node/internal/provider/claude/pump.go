@@ -55,10 +55,10 @@ func (p *pump) pop() (provider.Event, bool) {
 	return ev, true
 }
 
-// run sends the queue on out until ctx is done, then drops whatever is left
-// (the next start's recovery and reconcile cover it) and closes out.
+// run sends the queue on out until ctx is done, then returns and drops whatever
+// is left (the next start's recovery and reconcile cover it). The caller closes
+// out, after the children are gone.
 func (p *pump) run(ctx context.Context, out chan<- provider.Event) {
-	defer close(out)
 	for {
 		ev, ok := p.pop()
 		if !ok {
