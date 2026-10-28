@@ -19,7 +19,18 @@ type pump struct {
 	wake chan struct{} // capacity 1: a pending wake is never lost, never blocks
 }
 
+// maxQueuedEvents is the soft cap of one adapter's queue: a child whose event
+// finds the queue this full is retired (the consumer is stalled and it floods).
+const maxQueuedEvents = 4096
+
 func newPump() *pump { return &pump{wake: make(chan struct{}, 1)} }
+
+// size is the number of events waiting for the sender.
+func (p *pump) size() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.q)
+}
 
 // emit queues ev behind everything emitted before it.
 func (p *pump) emit(ev provider.Event) {
