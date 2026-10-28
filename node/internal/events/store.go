@@ -293,7 +293,10 @@ func (s *Store) LatestState(ctx context.Context, cmdID string) (string, error) {
 		return "", err
 	}
 	var p struct{ State string }
-	return p.State, json.Unmarshal(e.Payload, &p)
+	// Unmarshal first: Go leaves unspecified whether p.State in a return list is read
+	// before or after a call in the same list.
+	err = json.Unmarshal(e.Payload, &p)
+	return p.State, err
 }
 
 // DispatchedCommands returns the newest transition of every command whose own
