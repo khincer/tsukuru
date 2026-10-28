@@ -196,6 +196,37 @@ it('resources alone, with no action word, still get judged', () => {
   expect(describeApproval(v2(['sudo ls'], null)).risk).toBe('high')
 })
 
+// The Raw the Claude adapter sends: action = tool name, resources = what the call touches, the
+// native fields alongside. The judge reads only `action` and `resources`, so no Claude code exists.
+const claude = (tool: string, input: Record<string, unknown>, resources?: string[]) =>
+  approval({
+    raw: {
+      action: tool,
+      ...(resources ? { resources } : {}),
+      tool_name: tool,
+      input,
+      tool_use_id: 'toolu_01',
+      description: 'Claude says what it wants to do',
+      display_name: tool,
+      permission_suggestions: [],
+    },
+  })
+
+it('a Claude Bash rm -rf is high risk, judged on its resource', () => {
+  const f = describeApproval(claude('Bash', { command: 'rm -rf build' }, ['rm -rf build']))
+  expect(f.action).toBe('Bash')
+  expect(f.targets).toEqual(['rm -rf build'])
+  expect(f.risk).toBe('high')
+  expect(f.markers).toEqual(['rm -rf'])
+})
+
+it('a Claude mcp__ tool with no resources is routine, not unknown and not an error', () => {
+  const f = describeApproval(claude('mcp__x', { anything: 1 }))
+  expect(f.action).toBe('mcp__x')
+  expect(f.targets).toEqual([])
+  expect(f.risk).toBe('routine')
+})
+
 it('a provider that described nothing is unknown, never invented', () => {
   // The fake provider sends permission.asked with no raw at all, so this is a real shape, not an edge.
   expect(describeApproval(approval())).toEqual({
