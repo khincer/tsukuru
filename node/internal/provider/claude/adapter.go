@@ -383,18 +383,22 @@ func (a *Adapter) read(p *proc) {
 	for m := range p.s.recv() {
 		switch m.Kind {
 		case KindResult, KindControlRequest, KindControlCancel:
+			deny := ""
 			a.mu.Lock()
 			if a.procs[p.sid] == p && !p.retiring {
 				switch m.Kind {
 				case KindResult:
 					a.finishLocked(p, m)
 				case KindControlRequest:
-					a.askLocked(p, m)
+					deny = a.askLocked(p, m)
 				default:
 					a.cancelLocked(p, m.RequestID)
 				}
 			}
 			a.mu.Unlock()
+			if deny != "" {
+				a.denyUnreadable(p, deny) // outside the lock: the write may wait
+			}
 		}
 	}
 	a.mu.Lock()
