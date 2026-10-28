@@ -36,7 +36,7 @@ func checkVersion(ctx context.Context, bin string) error {
 
 	out := &capWriter{}
 	cmd := exec.CommandContext(ctx, bin, "--version")
-	cmd.Env = probeEnv(os.Environ())
+	cmd.Env = childEnv(os.Environ())
 	cmd.Stdout = out // stdin and stderr stay on the null device: never read, never echoed
 	cmd.WaitDelay = time.Second
 	if err := cmd.Run(); err != nil {
@@ -71,20 +71,6 @@ func versionSupported(out []byte) bool {
 		}
 	}
 	return true
-}
-
-// probeEnv drops every TSUKURU_* variable (the Node's token and passwords
-// must not reach the agent binary); the match is case-insensitive because
-// Windows names are.
-func probeEnv(env []string) []string {
-	kept := make([]string, 0, len(env))
-	for _, kv := range env {
-		if strings.HasPrefix(strings.ToUpper(kv), "TSUKURU_") {
-			continue
-		}
-		kept = append(kept, kv)
-	}
-	return kept
 }
 
 // capWriter keeps the first versionOutputCap bytes and drops the rest, but
