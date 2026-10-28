@@ -20,7 +20,7 @@ var pairRe = regexp.MustCompile(`(?m)^tsukuru: pair (https?://\S+?)/#code=([A-HJ
 // pair waits for the pair line and returns the base URL and the code it carries.
 func (n *node) pair() (base, code string) {
 	var m []string
-	eventually(n.t, func() bool { m = pairRe.FindStringSubmatch(n.out.String()); return m != nil })
+	n.eventually(func() bool { m = pairRe.FindStringSubmatch(n.out.String()); return m != nil })
 	return m[1], m[2]
 }
 
@@ -28,7 +28,7 @@ func (n *node) pair() (base, code string) {
 func (n *node) remint(want int) (base, code string) {
 	n.t.Helper()
 	var all [][]string
-	eventually(n.t, func() bool {
+	n.eventually(func() bool {
 		all = pairRe.FindAllStringSubmatch(n.out.String(), -1)
 		return len(all) >= want
 	})
