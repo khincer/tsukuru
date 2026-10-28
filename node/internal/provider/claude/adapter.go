@@ -37,6 +37,8 @@ const (
 // ccSession is one running child (stdioSession; tests inject scripted ones).
 type ccSession interface {
 	sendUser(ctx context.Context, text string) error
+	// answer writes the control response to one can_use_tool request.
+	answer(ctx context.Context, requestID string, d decision) error
 	closeInput()
 	kill()
 	recv() <-chan Message
@@ -61,10 +63,10 @@ const (
 type stopper interface{ Stop() bool }
 
 type proc struct {
-	sid     string
-	s       ccSession
-	turns   int // prompts written whose result has not arrived
-	pending int // permissions awaiting a reply (always 0 until permissions land)
+	sid   string
+	s     ccSession
+	turns int     // prompts written whose result has not arrived
+	asks  []*perm // permissions awaiting a reply, oldest first
 
 	retiring bool          // no new prompt may use it; it is being ended or waited for
 	gone     chan struct{} // closed once the child has been waited for and forgotten
@@ -100,6 +102,7 @@ type Adapter struct {
 	// child stays here until it was waited for, and a new prompt waits for that.
 	procs map[string]*proc
 	errs  map[string]json.RawMessage // newest finished run's error, until the session is busy again
+	perms map[string]*perm           // pending permissions by minted id; only live children's
 }
 
 // New returns an adapter that is inert until Connect.
@@ -112,7 +115,7 @@ func New(cfg Config) *Adapter {
 		mode: cfg.PermissionMode, getenv: os.Getenv, lookPath: exec.LookPath,
 		locate: defaultLocate, newSession: newStdio, pump: newPump(),
 		idleReap: idle, exitGrace: exitGrace, shutdownGrace: shutdownGrace, afterFunc: realAfterFunc,
-		procs: map[string]*proc{}, errs: map[string]json.RawMessage{},
+		procs: map[string]*proc{}, errs: map[string]json.RawMessage{}, perms: map[string]*perm{},
 	}
 }
 
@@ -209,7 +212,7 @@ func (a *Adapter) endGracefully(p *proc, grace time.Duration) {
 // generation and does nothing.
 func (a *Adapter) armLocked(p *proc) {
 	a.disarmLocked(p)
-	if p.turns > 0 || p.pending > 0 || p.retiring || a.closing {
+	if p.turns > 0 || len(p.asks) > 0 || p.retiring || a.closing {
 		return
 	}
 	gen := p.gen
@@ -229,7 +232,7 @@ func (a *Adapter) disarmLocked(p *proc) {
 // check L7) or a permission waiting for its answer.
 func (a *Adapter) reapIdle(p *proc, gen uint64) {
 	a.mu.Lock()
-	if p.gen != gen || p.retiring || p.turns > 0 || p.pending > 0 || a.closing {
+	if p.gen != gen || p.retiring || p.turns > 0 || len(p.asks) > 0 || a.closing {
 		a.mu.Unlock()
 		return
 	}
@@ -291,6 +294,7 @@ func (a *Adapter) retireLocked(p *proc, message string) {
 	p.retiring = true
 	a.disarmLocked(p)
 	p.s.kill()
+	a.dropAllLocked(p)
 	a.endTurnsLocked(p, message)
 }
 
@@ -369,17 +373,26 @@ func (a *Adapter) spawnLocked(ctx context.Context, sid string) (*proc, error) {
 // and forgets it; a child that ends mid-turn fails its runs. Only results are
 // lifecycle: assistant, user and stream_event never enter the queue, a repeated
 // system/init is a turn header, never a new process, and a retiring child's
-// output is dropped.
+// output is dropped. Permission requests and their withdrawals are lifecycle too.
 //
 // A stdout that ends with the process still alive is not a reason to kill it at
 // once (that would hide its real exit code): it is ended like a reaped child,
-// stdin closed and killed only after the grace.
+// stdin closed and killed only after the grace. Its pending permissions are
+// dropped (replied) before its failed runs are closed.
 func (a *Adapter) read(p *proc) {
 	for m := range p.s.recv() {
-		if m.Kind == KindResult {
+		switch m.Kind {
+		case KindResult, KindControlRequest, KindControlCancel:
 			a.mu.Lock()
 			if a.procs[p.sid] == p && !p.retiring {
-				a.finishLocked(p, m)
+				switch m.Kind {
+				case KindResult:
+					a.finishLocked(p, m)
+				case KindControlRequest:
+					a.askLocked(p, m)
+				default:
+					a.cancelLocked(p, m.RequestID)
+				}
 			}
 			a.mu.Unlock()
 		}
@@ -388,6 +401,7 @@ func (a *Adapter) read(p *proc) {
 	first := !p.retiring
 	p.retiring = true
 	a.disarmLocked(p)
+	a.dropAllLocked(p)
 	a.mu.Unlock()
 	if first {
 		a.endGracefully(p, a.exitGrace)
@@ -453,14 +467,14 @@ func errorRaw(name, message string) json.RawMessage {
 	return raw
 }
 
-// SessionStatusMap reports "busy" for sessions with a prompt in flight; idle
-// sessions are absent.
+// SessionStatusMap reports "busy" for sessions with a prompt in flight or a
+// permission waiting for its answer; idle sessions are absent.
 func (a *Adapter) SessionStatusMap(context.Context) (map[string]string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	m := map[string]string{}
 	for sid, p := range a.procs {
-		if p.turns > 0 {
+		if p.turns > 0 || len(p.asks) > 0 {
 			m[sid] = "busy"
 		}
 	}
@@ -483,12 +497,8 @@ func (a *Adapter) SessionErrors(_ context.Context, ids []string) (map[string]jso
 
 // Inert until their slices land.
 
-func (a *Adapter) ReplyPermission(context.Context, string, string, provider.Reply) error {
-	return provider.ErrAlreadyResolved
-}
-func (a *Adapter) Abort(context.Context, string) error                     { return nil }
-func (a *Adapter) Sessions(context.Context) ([]provider.Session, error)    { return nil, nil }
-func (a *Adapter) UnresolvedPermissions(context.Context) ([]string, error) { return []string{}, nil }
+func (a *Adapter) Abort(context.Context, string) error                  { return nil }
+func (a *Adapter) Sessions(context.Context) ([]provider.Session, error) { return nil, nil }
 func (a *Adapter) Messages(context.Context, string, int) ([]provider.Message, error) {
 	return nil, provider.ErrSessionNotFound
 }

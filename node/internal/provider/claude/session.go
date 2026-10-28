@@ -105,6 +105,16 @@ func (s *stdioSession) readLoop(r *os.File) {
 	}
 }
 
+// answer writes the control response to one permission request. Like a prompt, it
+// is bounded by ctx: a write that does not finish retires the child.
+func (s *stdioSession) answer(ctx context.Context, requestID string, d decision) error {
+	b, err := answerFrame(requestID, d)
+	if err != nil {
+		return err
+	}
+	return s.w.send(ctx, append(b, '\n'))
+}
+
 // recv returns the decoded messages; it is closed when the child's stdout ends.
 func (s *stdioSession) recv() <-chan Message { return s.msgs }
 

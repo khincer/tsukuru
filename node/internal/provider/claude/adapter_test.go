@@ -38,9 +38,19 @@ type fakeSess struct {
 	kills       atomic.Int32 // kill calls
 	waited      atomic.Bool  // wait() returned
 
-	mu      sync.Mutex
-	sent    []string
-	sendErr error
+	mu        sync.Mutex
+	sent      []string
+	sendErr   error
+	answered  []answered
+	answerErr error
+	gate      chan struct{} // when set, answer blocks until it is closed
+	entered   atomic.Int32  // answer calls that started
+}
+
+// answered is one control response the adapter wrote to the child.
+type answered struct {
+	requestID string
+	d         decision
 }
 
 func newFake(sendErr error) *fakeSess {
@@ -88,6 +98,25 @@ func (f *fakeSess) sendUser(_ context.Context, text string) error {
 	}
 	f.sent = append(f.sent, text)
 	return nil
+}
+func (f *fakeSess) answer(_ context.Context, requestID string, d decision) error {
+	f.entered.Add(1)
+	if f.gate != nil {
+		<-f.gate
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.answerErr != nil {
+		return f.answerErr
+	}
+	f.answered = append(f.answered, answered{requestID, d})
+	return nil
+}
+func (f *fakeSess) setAnswerErr(err error) { f.mu.Lock(); f.answerErr = err; f.mu.Unlock() }
+func (f *fakeSess) answers() []answered {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]answered(nil), f.answered...)
 }
 func (f *fakeSess) recv() <-chan Message { return f.out }
 func (f *fakeSess) closeInput() {
