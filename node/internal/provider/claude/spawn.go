@@ -2,7 +2,6 @@ package claude
 
 import (
 	"errors"
-	"os/exec"
 	"regexp"
 	"strings"
 
@@ -73,34 +72,19 @@ func childEnv(env []string) []string {
 	return kept
 }
 
-// procTree is a started child. S1c2 replaces the plain implementation with
-// one that owns the whole process tree (Job Object / process group).
+// procTree is a started child together with every process it spawns: a Job
+// Object on Windows, a process group on Linux (proc_windows.go, proc_unix.go).
 type procTree interface {
-	// kill ends the child; it is idempotent.
+	// kill ends the child and all its descendants; it is idempotent and safe
+	// to call before, during or after wait.
 	kill()
-	// wait blocks until the child has ended and returns its exit code
-	// (-1 when it was killed or the code is unknown).
+	// wait blocks until the child has ended, ends any descendant it left
+	// behind, and returns its exit code (-1 when the code is unknown). It may
+	// be called more than once.
 	wait() int
 }
 
-// startProc starts cmd. It is a variable so the tree-owning version can be
-// swapped in, and so tests can observe it.
-var startProc = func(cmd *exec.Cmd) (procTree, error) {
-	if err := cmd.Start(); err != nil {
-		return nil, errStart // never wrap err: it can carry the path
-	}
-	return &plainTree{cmd: cmd}, nil
-}
-
-// plainTree kills only the direct child.
-type plainTree struct{ cmd *exec.Cmd }
-
-func (p *plainTree) kill() { _ = p.cmd.Process.Kill() }
-
-func (p *plainTree) wait() int {
-	_ = p.cmd.Wait()
-	if p.cmd.ProcessState == nil {
-		return -1
-	}
-	return p.cmd.ProcessState.ExitCode()
-}
+// startProc starts cmd as the root of an owned process tree. It is a
+// variable so tests can observe it. Any failure returns errStart, never the
+// underlying error (it can carry the binary path).
+var startProc = startTree
