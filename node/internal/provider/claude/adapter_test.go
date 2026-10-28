@@ -21,13 +21,42 @@ const guard = 15 * time.Second // upper bound for "must not hang"; never an asse
 
 // fakeSess is a scripted ccSession: the test pushes decoded messages into msgs.
 type fakeSess struct {
-	msgs chan Message
+	msgs chan Message // what the test pushes; never closed
+	out  chan Message // recv(): closed by kill, after msgs is no longer forwarded
 	dead chan struct{}
 	once sync.Once
 
 	mu      sync.Mutex
 	sent    []string
 	sendErr error
+}
+
+func newFake(sendErr error) *fakeSess {
+	f := &fakeSess{msgs: make(chan Message, 16), out: make(chan Message), dead: make(chan struct{}), sendErr: sendErr}
+	go func() {
+		defer close(f.out)
+		for {
+			select {
+			case m := <-f.msgs:
+				select {
+				case f.out <- m:
+				case <-f.dead:
+					return
+				}
+			case <-f.dead:
+				return
+			}
+		}
+	}()
+	return f
+}
+
+// push delivers m unless the child was killed meanwhile (then it is dropped).
+func (f *fakeSess) push(m Message) {
+	select {
+	case f.msgs <- m:
+	case <-f.dead:
+	}
 }
 
 func (f *fakeSess) sendUser(_ context.Context, text string) error {
@@ -40,9 +69,17 @@ func (f *fakeSess) sendUser(_ context.Context, text string) error {
 	return nil
 }
 func (f *fakeSess) closeInput()          {}
-func (f *fakeSess) recv() <-chan Message { return f.msgs }
+func (f *fakeSess) recv() <-chan Message { return f.out }
 func (f *fakeSess) wait() int            { <-f.dead; return 0 }
-func (f *fakeSess) kill()                { f.once.Do(func() { close(f.dead); close(f.msgs) }) }
+func (f *fakeSess) kill()                { f.once.Do(func() { close(f.dead) }) }
+func (f *fakeSess) killed() bool {
+	select {
+	case <-f.dead:
+		return true
+	default:
+		return false
+	}
+}
 func (f *fakeSess) texts() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -59,7 +96,9 @@ type rig struct {
 	mu       sync.Mutex
 	spawns   []spawnConfig
 	sessions map[string]*fakeSess
+	all      []*fakeSess // every child ever spawned, in order
 	sendErr  error
+	sendFor  func(spawn int) error // optional: the write error of the nth child (1-based)
 }
 
 func newRig(t *testing.T) *rig {
@@ -71,9 +110,13 @@ func newRig(t *testing.T) *rig {
 	r.a.newSession = func(cfg spawnConfig) (ccSession, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		f := &fakeSess{msgs: make(chan Message, 16), dead: make(chan struct{}), sendErr: r.sendErr}
+		f := newFake(r.sendErr)
 		r.spawns = append(r.spawns, cfg)
+		if r.sendFor != nil {
+			f.sendErr = r.sendFor(len(r.spawns))
+		}
 		r.sessions[cfg.SessionID] = f
+		r.all = append(r.all, f)
 		return f, nil
 	}
 	r.out = r.a.start(ctx)
@@ -81,7 +124,7 @@ func newRig(t *testing.T) *rig {
 		cancel()
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		for _, f := range r.sessions {
+		for _, f := range r.all {
 			f.kill()
 		}
 	})

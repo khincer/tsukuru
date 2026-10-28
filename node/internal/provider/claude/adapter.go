@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"sync"
 
 	"tsukuru/node/internal/provider"
@@ -17,6 +18,8 @@ import (
 var (
 	errNotConnected     = errors.New("the Claude provider is not connected")
 	errAlreadyConnected = errors.New("the Claude provider is already connected")
+	// errUnreachable: the child's pipe was dead, and so was the respawned one.
+	errUnreachable = errors.New("the Claude process could not be reached")
 	// errSubtype is the only shape of subtype that may become an error name (it
 	// comes off the wire); anything else is ClaudeError.
 	errSubtype = regexp.MustCompile(`^error[a-z0-9_]{0,60}$`)
@@ -25,6 +28,8 @@ var (
 const (
 	runErrorName    = "ClaudeError"
 	runErrorMessage = "the Claude run ended with an error"
+	exitedName      = "ProcessExited"
+	floodMessage    = "the Claude process was stopped for producing too many events"
 )
 
 // ccSession is one running child (stdioSession; tests inject scripted ones).
@@ -121,32 +126,76 @@ func (a *Adapter) start(ctx context.Context) <-chan provider.Event {
 
 // SendPrompt writes the text to the session's child (spawning it if needed) and
 // returns once the pipe accepted it, not when the run ends; a busy child queues it.
+//
+// A write that finds the pipe closed (the child ended) retires that child and
+// respawns once; a second dead pipe returns errUnreachable.
 func (a *Adapter) SendPrompt(ctx context.Context, sessionID, text string) error {
-	a.mu.Lock()
-	p, err := a.procLocked(ctx, sessionID)
-	if err != nil {
-		a.mu.Unlock()
-		return err
-	}
-	// Count the prompt and announce busy before the write, so a fast result can
-	// never overtake it. A failed write takes both back below.
-	if p.turns++; p.turns == 1 {
-		delete(a.errs, sessionID)
-		a.emit(status(sessionID, "busy"))
-	}
-	a.mu.Unlock()
-
-	if err := p.s.sendUser(ctx, text); err != nil {
+	for attempt := 0; ; attempt++ {
 		a.mu.Lock()
-		if p.turns > 0 {
-			if p.turns--; p.turns == 0 {
-				a.emit(status(sessionID, "idle"))
-			}
+		p, err := a.procLocked(ctx, sessionID)
+		if err != nil {
+			a.mu.Unlock()
+			return err
+		}
+		// Count the prompt and announce busy before the write, so a fast result
+		// can never overtake it. A failed write takes both back below.
+		if p.turns++; p.turns == 1 {
+			delete(a.errs, sessionID)
+			a.emit(status(sessionID, "busy"))
 		}
 		a.mu.Unlock()
-		return err
+
+		err = p.s.sendUser(ctx, text)
+		if err == nil {
+			return nil
+		}
+		dead := errors.Is(err, errPipeClosed)
+		a.abandon(p, dead)
+		switch {
+		case !dead:
+			return err
+		case attempt == 1:
+			return errUnreachable
+		}
 	}
-	return nil
+}
+
+// abandon takes back the prompt whose write failed. A dead child is also retired;
+// prompts queued behind it end like in a crash.
+func (a *Adapter) abandon(p *proc, dead bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if p.turns > 0 {
+		if p.turns--; p.turns == 0 {
+			a.emit(status(p.sid, "idle"))
+		}
+	}
+	if dead {
+		a.retireLocked(p, errUnreachable.Error())
+	}
+}
+
+// retireLocked kills p and forgets it, unless it was already forgotten. Prompts
+// still in flight end with a ProcessExited error and idle.
+func (a *Adapter) retireLocked(p *proc, message string) {
+	if a.procs[p.sid] != p {
+		return
+	}
+	delete(a.procs, p.sid)
+	p.s.kill()
+	a.endTurnsLocked(p, message)
+}
+
+// endTurnsLocked closes every run still in flight as a ProcessExited failure.
+func (a *Adapter) endTurnsLocked(p *proc, message string) {
+	if p.turns == 0 {
+		return
+	}
+	p.turns = 0
+	raw := errorRaw(exitedName, message)
+	a.errs[p.sid] = raw
+	a.emit(provider.Event{Type: provider.SessionError, SessionID: p.sid, Raw: raw})
+	a.emit(status(p.sid, "idle"))
 }
 
 // procLocked returns the live child of sid, spawning one for a known session.
@@ -172,22 +221,25 @@ func (a *Adapter) procLocked(ctx context.Context, sid string) (*proc, error) {
 	return p, nil
 }
 
-// read maps the child's output until its stdout ends, then forgets the child
-// (events for a child that ends mid-turn arrive with the failure slice). Only
-// results are lifecycle: assistant, user and stream_event never enter the queue,
-// and a repeated system/init is a turn header, never a new process.
+// read maps the child's output until its stdout ends, then forgets the child; a
+// child that ends mid-turn fails its runs. Only results are lifecycle: assistant,
+// user and stream_event never enter the queue, a repeated system/init is a turn
+// header, never a new process, and a retired child's output is dropped.
 func (a *Adapter) read(p *proc) {
 	for m := range p.s.recv() {
 		if m.Kind == KindResult {
 			a.mu.Lock()
-			a.finishLocked(p, m)
+			if a.procs[p.sid] == p {
+				a.finishLocked(p, m)
+			}
 			a.mu.Unlock()
 		}
 	}
-	p.s.wait()
+	code := p.s.wait()
 	a.mu.Lock()
 	if a.procs[p.sid] == p {
 		delete(a.procs, p.sid)
+		a.endTurnsLocked(p, "the Claude process ended (exit code "+strconv.Itoa(code)+")")
 	}
 	a.mu.Unlock()
 }
@@ -198,6 +250,10 @@ func (a *Adapter) read(p *proc) {
 func (a *Adapter) finishLocked(p *proc, m Message) {
 	if p.turns == 0 {
 		return // a result nobody asked for
+	}
+	if a.pump.size() >= maxQueuedEvents { // the consumer is stalled and this child floods
+		a.retireLocked(p, floodMessage)
+		return
 	}
 	p.turns--
 	if m.Failed() {
@@ -226,8 +282,12 @@ func runError(m Message) json.RawMessage {
 	if errSubtype.MatchString(m.Subtype) {
 		name = m.Subtype
 	}
+	return errorRaw(name, runErrorMessage)
+}
+
+func errorRaw(name, message string) json.RawMessage {
 	raw, _ := json.Marshal(map[string]any{"error": map[string]any{
-		"name": name, "data": map[string]string{"message": runErrorMessage}}})
+		"name": name, "data": map[string]string{"message": message}}})
 	return raw
 }
 
