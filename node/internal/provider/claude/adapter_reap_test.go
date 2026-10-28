@@ -287,7 +287,7 @@ func TestIdleReapSkippedWhileTurnInFlight(t *testing.T) {
 	r.expect(s1 + idle)
 	eventually(t, "the idle timer is armed", func() bool { return len(r.clk.pending(defaultIdleReap)) == 1 })
 	r.a.mu.Lock()
-	r.a.procs[s1].pending = 1
+	r.a.procs[s1].asks = []*perm{{}}
 	r.a.mu.Unlock()
 	r.clk.fire(t, defaultIdleReap)
 	if f := r.fake(s1); f.closes.Load() != 0 {
