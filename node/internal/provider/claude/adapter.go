@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"time"
 
 	"tsukuru/node/internal/provider"
 )
@@ -17,6 +18,7 @@ import (
 // env, prompt or tool output.
 var (
 	errNotConnected     = errors.New("the Claude provider is not connected")
+	errClosing          = errors.New("the Claude provider is shutting down")
 	errAlreadyConnected = errors.New("the Claude provider is already connected")
 	// errUnreachable: the child's pipe was dead, and so was the respawned one.
 	errUnreachable = errors.New("the Claude process could not be reached")
@@ -43,13 +45,32 @@ type ccSession interface {
 
 // Config is what the Node passes to New.
 type Config struct {
-	PermissionMode string // "", "default" or "acceptEdits" (validated by buildArgv)
+	PermissionMode string        // "", "default" or "acceptEdits" (validated by buildArgv)
+	IdleReap       time.Duration // idle time before a child is reaped; 0 means defaultIdleReap
 }
 
+// Lifecycle timings. The idle default and the exit grace were measured live
+// (L7, L11): the CLI needs up to 4.6 s to leave after its stdin closes.
+const (
+	defaultIdleReap = 300 * time.Second
+	exitGrace       = 5 * time.Second // after the stdin close, before the kill
+	shutdownGrace   = 2 * time.Second // the same, when the Node is stopping
+)
+
+// stopper is what a started timer offers (a *time.Timer; tests inject fakes).
+type stopper interface{ Stop() bool }
+
 type proc struct {
-	sid   string
-	s     ccSession
-	turns int // prompts written whose result has not arrived
+	sid     string
+	s       ccSession
+	turns   int // prompts written whose result has not arrived
+	pending int // permissions awaiting a reply (always 0 until permissions land)
+
+	retiring bool          // no new prompt may use it; it is being ended or waited for
+	gone     chan struct{} // closed once the child has been waited for and forgotten
+	gen      uint64        // bumped on every arm/disarm: a stale timer callback is a no-op
+	reap     stopper       // idle timer
+	grace    stopper       // kill-after-grace timer
 }
 
 // Adapter drives one Claude Code child per active session and delivers their
@@ -64,22 +85,38 @@ type Adapter struct {
 	locate     func(ctx context.Context, sid string) (dir string, err error)
 	newSession func(spawnConfig) (ccSession, error)
 
+	// Timing, replaced by tests so that none of them waits for real time.
+	idleReap      time.Duration
+	exitGrace     time.Duration
+	shutdownGrace time.Duration
+	afterFunc     func(time.Duration, func()) stopper
+
 	pump *pump
 
-	mu    sync.Mutex // guards what follows; nothing sends on the event channel under it
-	bin   string     // resolved by Connect
+	mu      sync.Mutex // guards what follows; nothing sends on the event channel under it
+	bin     string     // resolved by Connect
+	closing bool       // shutdown began: nothing is spawned any more
+	// procs holds at most one child per session, live or retiring: a retiring
+	// child stays here until it was waited for, and a new prompt waits for that.
 	procs map[string]*proc
 	errs  map[string]json.RawMessage // newest finished run's error, until the session is busy again
 }
 
 // New returns an adapter that is inert until Connect.
 func New(cfg Config) *Adapter {
+	idle := cfg.IdleReap
+	if idle <= 0 {
+		idle = defaultIdleReap
+	}
 	return &Adapter{
 		mode: cfg.PermissionMode, getenv: os.Getenv, lookPath: exec.LookPath,
 		locate: defaultLocate, newSession: newStdio, pump: newPump(),
+		idleReap: idle, exitGrace: exitGrace, shutdownGrace: shutdownGrace, afterFunc: realAfterFunc,
 		procs: map[string]*proc{}, errs: map[string]json.RawMessage{},
 	}
 }
+
+func realAfterFunc(d time.Duration, f func()) stopper { return time.AfterFunc(d, f) }
 
 // defaultLocate knows no session: the Sessions scan is wired in a later slice.
 func defaultLocate(context.Context, string) (string, error) { return "", provider.ErrSessionNotFound }
@@ -117,11 +154,89 @@ func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 	return a.start(ctx), nil
 }
 
-// start begins event delivery; the channel closes when ctx is done.
+// start begins event delivery. When ctx is done the pump stops (what it still
+// holds is dropped), every child is ended and waited for, and only then does
+// the channel close: no child outlives it.
 func (a *Adapter) start(ctx context.Context) <-chan provider.Event {
 	out := make(chan provider.Event)
-	go a.pump.run(ctx, out)
+	go func() {
+		a.pump.run(ctx, out)
+		a.shutdown()
+		close(out)
+	}()
 	return out
+}
+
+// shutdown ends every child: stdin closed, killed after the shutdown grace,
+// then waited for. Nothing is spawned once it has begun.
+func (a *Adapter) shutdown() {
+	a.mu.Lock()
+	a.closing = true
+	all := make([]*proc, 0, len(a.procs))
+	for _, p := range a.procs {
+		p.retiring = true
+		a.disarmLocked(p)
+		all = append(all, p)
+	}
+	a.mu.Unlock()
+	for _, p := range all {
+		p.s.closeInput()
+		t := a.afterFunc(a.shutdownGrace, p.s.kill)
+		defer t.Stop()
+	}
+	for _, p := range all {
+		<-p.gone
+	}
+}
+
+// endGracefully closes p's stdin and kills it if it is still there when the
+// grace ends. A child that leaves by itself keeps its real exit code.
+func (a *Adapter) endGracefully(p *proc, grace time.Duration) {
+	p.s.closeInput()
+	t := a.afterFunc(grace, p.s.kill)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	select {
+	case <-p.gone:
+		t.Stop()
+	default:
+		p.grace = t
+	}
+}
+
+// armLocked starts the idle timer when nothing is in flight; disarmLocked stops
+// it. A callback of a timer that was replaced or stopped finds a newer
+// generation and does nothing.
+func (a *Adapter) armLocked(p *proc) {
+	a.disarmLocked(p)
+	if p.turns > 0 || p.pending > 0 || p.retiring || a.closing {
+		return
+	}
+	gen := p.gen
+	p.reap = a.afterFunc(a.idleReap, func() { a.reapIdle(p, gen) })
+}
+
+func (a *Adapter) disarmLocked(p *proc) {
+	p.gen++
+	if p.reap != nil {
+		p.reap.Stop()
+		p.reap = nil
+	}
+}
+
+// reapIdle ends a child that stayed idle for the whole interval. It never
+// reaps a child with a run in flight (closing stdin does not abort a turn, live
+// check L7) or a permission waiting for its answer.
+func (a *Adapter) reapIdle(p *proc, gen uint64) {
+	a.mu.Lock()
+	if p.gen != gen || p.retiring || p.turns > 0 || p.pending > 0 || a.closing {
+		a.mu.Unlock()
+		return
+	}
+	p.retiring = true
+	p.reap = nil
+	a.mu.Unlock()
+	a.endGracefully(p, a.exitGrace)
 }
 
 // SendPrompt writes the text to the session's child (spawning it if needed) and
@@ -131,20 +246,10 @@ func (a *Adapter) start(ctx context.Context) <-chan provider.Event {
 // respawns once; a second dead pipe returns errUnreachable.
 func (a *Adapter) SendPrompt(ctx context.Context, sessionID, text string) error {
 	for attempt := 0; ; attempt++ {
-		a.mu.Lock()
-		p, err := a.procLocked(ctx, sessionID)
+		p, err := a.claim(ctx, sessionID)
 		if err != nil {
-			a.mu.Unlock()
 			return err
 		}
-		// Count the prompt and announce busy before the write, so a fast result
-		// can never overtake it. A failed write takes both back below.
-		if p.turns++; p.turns == 1 {
-			delete(a.errs, sessionID)
-			a.emit(status(sessionID, "busy"))
-		}
-		a.mu.Unlock()
-
 		err = p.s.sendUser(ctx, text)
 		if err == nil {
 			return nil
@@ -168,6 +273,7 @@ func (a *Adapter) abandon(p *proc, dead bool) {
 	if p.turns > 0 {
 		if p.turns--; p.turns == 0 {
 			a.emit(status(p.sid, "idle"))
+			a.armLocked(p)
 		}
 	}
 	if dead {
@@ -175,13 +281,15 @@ func (a *Adapter) abandon(p *proc, dead bool) {
 	}
 }
 
-// retireLocked kills p and forgets it, unless it was already forgotten. Prompts
-// still in flight end with a ProcessExited error and idle.
+// retireLocked kills p, unless it is already being ended. p stays in procs until
+// it was waited for (see claim). Prompts still in flight end with a
+// ProcessExited error and idle.
 func (a *Adapter) retireLocked(p *proc, message string) {
-	if a.procs[p.sid] != p {
+	if a.procs[p.sid] != p || p.retiring {
 		return
 	}
-	delete(a.procs, p.sid)
+	p.retiring = true
+	a.disarmLocked(p)
 	p.s.kill()
 	a.endTurnsLocked(p, message)
 }
@@ -198,11 +306,47 @@ func (a *Adapter) endTurnsLocked(p *proc, message string) {
 	a.emit(status(p.sid, "idle"))
 }
 
-// procLocked returns the live child of sid, spawning one for a known session.
-// The spawn runs under a.mu; a later slice narrows that with a spawn guard.
-func (a *Adapter) procLocked(ctx context.Context, sid string) (*proc, error) {
-	if p := a.procs[sid]; p != nil {
+// claim returns the child of sid with one more prompt counted against it. There
+// is at most one child per session: while the previous one is retiring (reaped,
+// retired or ended) the prompt waits until it was waited for, then spawns the
+// next. The prompt is counted and busy announced before the write, so a fast
+// result can never overtake it; a failed write takes both back (abandon).
+func (a *Adapter) claim(ctx context.Context, sid string) (*proc, error) {
+	for {
+		a.mu.Lock()
+		p := a.procs[sid]
+		if p != nil && p.retiring {
+			gone := p.gone
+			a.mu.Unlock()
+			select {
+			case <-gone:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if p == nil {
+			var err error
+			if p, err = a.spawnLocked(ctx, sid); err != nil {
+				a.mu.Unlock()
+				return nil, err
+			}
+		}
+		a.disarmLocked(p)
+		if p.turns++; p.turns == 1 {
+			delete(a.errs, sid)
+			a.emit(status(sid, "busy"))
+		}
+		a.mu.Unlock()
 		return p, nil
+	}
+}
+
+// spawnLocked starts the child of a known session. The spawn runs under a.mu,
+// which is what keeps it single; a.procs[sid] is empty here by construction.
+func (a *Adapter) spawnLocked(ctx context.Context, sid string) (*proc, error) {
+	if a.closing {
+		return nil, errClosing
 	}
 	if a.bin == "" {
 		return nil, errNotConnected
@@ -215,33 +359,50 @@ func (a *Adapter) procLocked(ctx context.Context, sid string) (*proc, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &proc{sid: sid, s: s}
+	p := &proc{sid: sid, s: s, gone: make(chan struct{})}
 	a.procs[sid] = p
 	go a.read(p)
 	return p, nil
 }
 
-// read maps the child's output until its stdout ends, then forgets the child; a
-// child that ends mid-turn fails its runs. Only results are lifecycle: assistant,
-// user and stream_event never enter the queue, a repeated system/init is a turn
-// header, never a new process, and a retired child's output is dropped.
+// read maps the child's output until its stdout ends, then waits for the child
+// and forgets it; a child that ends mid-turn fails its runs. Only results are
+// lifecycle: assistant, user and stream_event never enter the queue, a repeated
+// system/init is a turn header, never a new process, and a retiring child's
+// output is dropped.
+//
+// A stdout that ends with the process still alive is not a reason to kill it at
+// once (that would hide its real exit code): it is ended like a reaped child,
+// stdin closed and killed only after the grace.
 func (a *Adapter) read(p *proc) {
 	for m := range p.s.recv() {
 		if m.Kind == KindResult {
 			a.mu.Lock()
-			if a.procs[p.sid] == p {
+			if a.procs[p.sid] == p && !p.retiring {
 				a.finishLocked(p, m)
 			}
 			a.mu.Unlock()
 		}
 	}
+	a.mu.Lock()
+	first := !p.retiring
+	p.retiring = true
+	a.disarmLocked(p)
+	a.mu.Unlock()
+	if first {
+		a.endGracefully(p, a.exitGrace)
+	}
 	code := p.s.wait()
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if p.grace != nil {
+		p.grace.Stop()
+	}
 	if a.procs[p.sid] == p {
 		delete(a.procs, p.sid)
-		a.endTurnsLocked(p, "the Claude process ended (exit code "+strconv.Itoa(code)+")")
 	}
-	a.mu.Unlock()
+	a.endTurnsLocked(p, "the Claude process ended (exit code "+strconv.Itoa(code)+")")
+	close(p.gone)
 }
 
 // finishLocked ends one run. Every queued prompt has its own result; the session
@@ -265,6 +426,7 @@ func (a *Adapter) finishLocked(p *proc, m Message) {
 	}
 	if p.turns == 0 {
 		a.emit(status(p.sid, "idle"))
+		a.armLocked(p)
 	}
 }
 
