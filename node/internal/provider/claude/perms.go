@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"sort"
+	"time"
 
 	"tsukuru/node/internal/provider"
 )
@@ -75,26 +76,65 @@ func answerFrame(requestID string, d decision) ([]byte, error) {
 	return out, nil
 }
 
+// unanswerableMessage is the fixed text of the failure for a permission request
+// that carries no id: nothing can be answered, so the child is retired.
+const unanswerableMessage = "the Claude process sent a permission request that cannot be answered"
+
+// denyTimeout bounds the write of a fail-closed denial; a write that does not
+// finish retires the child, like any other.
+const denyTimeout = 5 * time.Second
+
+// isPermissionRequest reports whether a control_request is, or may be, a request for
+// a tool decision: a can_use_tool, or one whose subtype cannot be read at all. A
+// readable request of another subtype is not ours to answer.
+func isPermissionRequest(m Message) bool {
+	sub := m.ControlSubtype()
+	return sub == "can_use_tool" || sub == ""
+}
+
 // askLocked turns a can_use_tool request into a pending permission and a
-// permission.asked event. One without an id, with a repeated id, or that the
-// normalizer cannot read is ignored: the child keeps waiting and the tool never runs.
-func (a *Adapter) askLocked(p *proc, m Message) {
-	req, ok := m.CanUseTool()
-	if !ok || m.RequestID == "" || p.askFor(m.RequestID) != nil {
-		return
+// permission.asked event. It fails closed, never silently:
+//   - without an id it cannot be answered: the child is retired;
+//   - one the normalizer cannot read is denied at once (no card, no event, the tool
+//     never runs, the turn continues): the returned id is the one to deny, and the
+//     caller writes the denial after releasing the lock;
+//   - a repeated id is ignored, its card already exists.
+func (a *Adapter) askLocked(p *proc, m Message) (deny string) {
+	if !isPermissionRequest(m) {
+		return ""
+	}
+	if m.RequestID == "" {
+		a.retireLocked(p, unanswerableMessage)
+		return ""
+	}
+	if p.askFor(m.RequestID) != nil {
+		return ""
 	}
 	if a.pump.size() >= maxQueuedEvents { // the consumer is stalled and this child floods
 		a.retireLocked(p, floodMessage)
-		return
+		return ""
+	}
+	req, ok := m.CanUseTool()
+	if !ok {
+		return m.RequestID
 	}
 	raw, err := normalizeAsk(m.RequestID, m.Request)
 	if err != nil {
-		return
+		return m.RequestID
 	}
 	pm := &perm{id: mintID(), requestID: m.RequestID, p: p, input: present(req.Input)}
 	p.asks = append(p.asks, pm)
 	a.perms[pm.id] = pm
 	a.emit(provider.Event{Type: provider.PermissionAsked, SessionID: p.sid, PermissionID: pm.id, Raw: raw})
+	return ""
+}
+
+// denyUnreadable answers a permission request nobody can see with a rejection. The
+// write error is dropped: a dead or stuck pipe retires the child by itself.
+func (a *Adapter) denyUnreadable(p *proc, requestID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), denyTimeout)
+	defer cancel()
+	_ = p.s.answer(ctx, requestID, decision{})
 }
 
 func (p *proc) askFor(requestID string) *perm {
