@@ -1,0 +1,4 @@
+{"type":"control_response","response":{"subtype":"success","request_id":"tsk_1","response":{"still_queued":[]}}}
+{"type":"control_cancel_request","request_id":"req-0001"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_PLACEHOLDER01","content":"placeholder denied","is_error":true}]},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-0009"}
+{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":99,"num_turns":1,"stop_reason":null,"terminal_reason":"aborted_streaming","errors":["placeholder error"],"session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-0010"}

@@ -1,0 +1,9 @@
+{"type":"system","subtype":"hook_started","session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-hook_started"}
+{"type":"system","subtype":"hook_response","session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-hook_response"}
+{"type":"system","subtype":"hook_progress","session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-hook_progress"}
+{"type":"system","subtype":"commands_changed","session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-commands_changed"}
+{"type":"system","subtype":"informational","session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-informational"}
+{"type":"system","subtype":"thinking_tokens","session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-thinking_tokens"}
+{"type":"system","subtype":"task_started","session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-task_started"}
+{"type":"system","subtype":"task_notification","session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-task_notification"}
+{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001","cwd":"/placeholder/project","claude_code_version":"2.1.312","capabilities":[],"uuid":"uuid-init2"}

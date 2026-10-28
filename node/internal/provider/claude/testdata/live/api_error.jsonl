@@ -1,0 +1,2 @@
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1700000000,"overageStatus":"rejected","overageDisabledReason":"placeholder","isUsingOverage":false,"unifiedWindows":{}},"session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-0011"}
+{"type":"result","subtype":"success","is_error":true,"duration_ms":50,"num_turns":1,"result":"placeholder api failure text","stop_reason":"stop_sequence","terminal_reason":"api_error","session_id":"00000000-0000-4000-8000-000000000001","uuid":"uuid-0012"}
