@@ -185,10 +185,9 @@ func TestMessagesSkipsIsMetaIsSidechainMalformed(t *testing.T) {
 }
 
 func TestMessagesPartsWithoutPayloadYieldNoMessage(t *testing.T) {
-	// Tool parts belong to the pairing slice: until then a tool_use or a
-	// tool_result carries nothing, and an entry left with no part is not a message.
+	// An entry left with no part is not a message: a tool_result is not a part (it
+	// fills the tool part of the entry before), so a result-only entry yields none.
 	s, _ := msgRoot(t,
-		asstLine(t, "m1", "a1", 1, map[string]any{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": map[string]any{"command": "ls"}}),
 		userLine(t, "r1", 2, []any{map[string]any{"type": "tool_result", "tool_use_id": "toolu_1", "content": "out"}}, nil),
 		userLine(t, "r2", 3, []any{}, nil),
 		asstLine(t, "m2", "a2", 4),

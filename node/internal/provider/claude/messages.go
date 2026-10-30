@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strings"
 	"time"
 
 	"tsukuru/node/internal/provider"
@@ -26,9 +27,11 @@ import (
 //   - images and base64 are dropped, never carried;
 //   - assistant lines sharing message.id are one message: their parts merge in
 //     file order, under the first line's id and time;
-//   - tool_use and tool_result parts are NOT mapped here: pairing them is the
-//     next slice, which also decides what an entry that holds only tool parts
-//     becomes. Until then such an entry has no parts and yields no message.
+//   - tool_use -> a pending tool part (Input = the raw JSON as written); a
+//     tool_result, found in a later user entry, fills the part its tool_use_id
+//     names (completed, or error when is_error) with its text as Output. A
+//     result is never a part of its own: an entry left with no part yields no
+//     message, and a result whose tool_use left the window is dropped.
 //
 // ID is message.id (assistant) or the entry uuid; Time is the entry timestamp in
 // unix milliseconds. Errors are fixed text: no path, id or transcript text.
@@ -76,7 +79,7 @@ func (s *sessionScan) messages(ctx context.Context, sid string, limit int) ([]pr
 	}
 	defer f.Close()
 
-	ring := &messageRing{limit: limit, byID: map[string]*provider.Message{}}
+	ring := newMessageRing(limit)
 	d := newDecoder(io.NewSectionReader(f, 0, math.MaxInt64), DefaultMaxLine)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -105,10 +108,25 @@ func (s *sessionScan) messages(ctx context.Context, sid string, limit int) ([]pr
 // messageRing keeps the newest limit messages, oldest first, and the assistant
 // message ids still inside the window so that later lines can merge into them.
 // A line whose message was already evicted starts a new message of its own.
+//
+// tools indexes the pending tool parts of the messages in the window by
+// tool_use_id, so a result in a later entry fills the part it answers; toolIDs
+// lists each message's ids so eviction prunes them with it.
 type messageRing struct {
-	limit int
-	list  []*provider.Message
-	byID  map[string]*provider.Message
+	limit   int
+	list    []*provider.Message
+	byID    map[string]*provider.Message
+	tools   map[string]*provider.ToolCall
+	toolIDs map[*provider.Message][]string
+}
+
+func newMessageRing(limit int) *messageRing {
+	return &messageRing{
+		limit:   limit,
+		byID:    map[string]*provider.Message{},
+		tools:   map[string]*provider.ToolCall{},
+		toolIDs: map[*provider.Message][]string{},
+	}
 }
 
 func (r *messageRing) add(e lineEntry) {
@@ -128,11 +146,19 @@ func (r *messageRing) add(e lineEntry) {
 		return
 	}
 
-	parts := []provider.Part{}
+	mapped := mappedContent{parts: []provider.Part{}}
 	if role != "other" {
-		parts = mapParts(e.Message.Content)
-		if len(parts) == 0 {
-			return
+		mapped = mapContent(e.Message.Content)
+		// Results fill the part of an earlier tool_use before anything else; one
+		// whose tool_use left the window is dropped.
+		for _, res := range mapped.results {
+			if call := r.tools[res.id]; call != nil {
+				call.Status, call.Output = res.status, res.output
+				delete(r.tools, res.id)
+			}
+		}
+		if len(mapped.parts) == 0 {
+			return // a result-only entry is never a message
 		}
 	}
 	mergeKey := ""
@@ -140,7 +166,8 @@ func (r *messageRing) add(e lineEntry) {
 		mergeKey = e.Message.ID
 	}
 	if m := r.byID[mergeKey]; mergeKey != "" && m != nil {
-		m.Parts = append(m.Parts, parts...)
+		m.Parts = append(m.Parts, mapped.parts...)
+		r.indexTools(m, mapped.uses)
 		return
 	}
 
@@ -148,8 +175,9 @@ func (r *messageRing) add(e lineEntry) {
 	if mergeKey != "" {
 		id = mergeKey
 	}
-	m := &provider.Message{ID: id, Role: role, Time: entryTime(e.Timestamp), Parts: parts}
+	m := &provider.Message{ID: id, Role: role, Time: entryTime(e.Timestamp), Parts: mapped.parts}
 	r.list = append(r.list, m)
+	r.indexTools(m, mapped.uses)
 	if mergeKey != "" {
 		r.byID[mergeKey] = m
 	}
@@ -159,29 +187,69 @@ func (r *messageRing) add(e lineEntry) {
 		if r.byID[old.ID] == old {
 			delete(r.byID, old.ID)
 		}
+		for _, tid := range r.toolIDs[old] {
+			delete(r.tools, tid)
+		}
+		delete(r.toolIDs, old)
 	}
 }
 
-// mapParts maps a message's content: a string is one text part, a list is
-// mapped part by part. The result is never nil.
-func mapParts(content json.RawMessage) []provider.Part {
-	parts := []provider.Part{}
+// indexTools makes the pending tool parts of m answerable by their tool_use_id.
+func (r *messageRing) indexTools(m *provider.Message, uses []pendingTool) {
+	for _, u := range uses {
+		r.tools[u.id] = u.call
+		r.toolIDs[m] = append(r.toolIDs[m], u.id)
+	}
+}
+
+// pendingTool is a tool part waiting for its result; toolOutcome is a result
+// found in a user entry.
+type pendingTool struct {
+	id   string
+	call *provider.ToolCall
+}
+
+type toolOutcome struct {
+	id, status, output string
+}
+
+// mappedContent is a message's content: the parts it yields, the tool parts among
+// them (pending), and the tool results it carries (which are not parts).
+type mappedContent struct {
+	parts   []provider.Part
+	uses    []pendingTool
+	results []toolOutcome
+}
+
+// mapContent maps a message's content: a string is one text part, a list is
+// mapped part by part. tool_use becomes a pending tool part (Input is the raw
+// JSON as written); tool_result is not a part but an outcome for the tool part
+// its tool_use_id names. parts is never nil.
+func mapContent(content json.RawMessage) mappedContent {
+	out := mappedContent{parts: []provider.Part{}}
 	var str string
 	if json.Unmarshal(content, &str) == nil {
 		if str != "" {
-			parts = append(parts, provider.Part{Type: "text", Text: str})
+			out.parts = append(out.parts, provider.Part{Type: "text", Text: str})
 		}
-		return parts
+		return out
 	}
 	var raws []json.RawMessage
 	if json.Unmarshal(content, &raws) != nil {
-		return parts
+		return out
 	}
+	parts := out.parts
 	for _, raw := range raws {
 		var p struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			Thinking string `json:"thinking"`
+			Type      string          `json:"type"`
+			Text      string          `json:"text"`
+			Thinking  string          `json:"thinking"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			Input     json.RawMessage `json:"input"`
+			ToolUseID string          `json:"tool_use_id"`
+			IsError   bool            `json:"is_error"`
+			Content   json.RawMessage `json:"content"`
 		}
 		if json.Unmarshal(raw, &p) != nil {
 			continue
@@ -195,13 +263,49 @@ func mapParts(content json.RawMessage) []provider.Part {
 			if p.Thinking != "" {
 				parts = append(parts, provider.Part{Type: "reasoning", Text: p.Thinking})
 			}
-		case "image", "tool_use", "tool_result":
-			// Images and base64 are never carried; tool parts are paired later.
+		case "tool_use":
+			call := &provider.ToolCall{Name: p.Name, Status: "pending", Input: string(p.Input)}
+			parts = append(parts, provider.Part{Type: "tool", Tool: call})
+			if p.ID != "" {
+				out.uses = append(out.uses, pendingTool{id: p.ID, call: call})
+			}
+		case "tool_result":
+			status := "completed"
+			if p.IsError {
+				status = "error"
+			}
+			out.results = append(out.results, toolOutcome{id: p.ToolUseID, status: status, output: resultText(p.Content)})
+		case "image":
+			// Images and base64 are never carried.
 		default:
 			parts = append(parts, provider.Part{Type: "other"})
 		}
 	}
-	return parts
+	out.parts = parts
+	return out
+}
+
+// resultText is a tool result's content as text: a string as is, a block list as
+// its text blocks joined by a newline. Images and other blocks are dropped.
+func resultText(content json.RawMessage) string {
+	var str string
+	if json.Unmarshal(content, &str) == nil {
+		return str
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(content, &blocks) != nil {
+		return ""
+	}
+	var texts []string
+	for _, b := range blocks {
+		if b.Type == "text" {
+			texts = append(texts, b.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
 }
 
 // entryTime parses an RFC 3339 timestamp to unix milliseconds; 0 when absent or bad.
