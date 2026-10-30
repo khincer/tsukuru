@@ -327,7 +327,7 @@ func TestSendPromptReusesLiveChild(t *testing.T) {
 
 func TestSendPromptUnknownSessionNoSpawn(t *testing.T) {
 	r := newRig(t)
-	r.a.locate = defaultLocate
+	useScan(r, t.TempDir()) // a config dir without transcripts
 	if err := r.a.SendPrompt(r.ctx, s1, "x"); !errors.Is(err, provider.ErrSessionNotFound) || r.spawned() != 0 {
 		t.Fatalf("err = %v, spawned %d; want ErrSessionNotFound and no spawn", err, r.spawned())
 	}

@@ -124,18 +124,18 @@ func New(cfg Config) *Adapter {
 	if abort <= 0 {
 		abort = defaultAbortGrace
 	}
-	return &Adapter{
+	a := &Adapter{
 		mode: cfg.PermissionMode, getenv: os.Getenv, lookPath: exec.LookPath,
-		locate: defaultLocate, newSession: newStdio, pump: newPump(), scan: newSessionScan(os.Getenv),
+		newSession: newStdio, pump: newPump(), scan: newSessionScan(os.Getenv),
 		idleReap: idle, exitGrace: exitGrace, shutdownGrace: shutdownGrace, abortGrace: abort, afterFunc: realAfterFunc,
 		procs: map[string]*proc{}, errs: map[string]json.RawMessage{}, perms: map[string]*perm{},
 	}
+	// A session may start only where its transcript says it lives (sessions.go).
+	a.locate = func(ctx context.Context, sid string) (string, error) { return a.scan.locate(ctx, sid) }
+	return a
 }
 
 func realAfterFunc(d time.Duration, f func()) stopper { return time.AfterFunc(d, f) }
-
-// defaultLocate knows no session: the Sessions scan is wired in a later slice.
-func defaultLocate(context.Context, string) (string, error) { return "", provider.ErrSessionNotFound }
 
 func newStdio(cfg spawnConfig) (ccSession, error) {
 	s, err := newStdioSession(cfg)
@@ -333,7 +333,14 @@ func (a *Adapter) endTurnsLocked(p *proc, message string) {
 // retired or ended) the prompt waits until it was waited for, then spawns the
 // next. The prompt is counted and busy announced before the write, so a fast
 // result can never overtake it; a failed write takes both back (abandon).
+//
+// The directory of an unknown child is looked up on disk with a.mu released, so
+// a slow disk delays only the prompt that waits for it. The child is spawned only
+// after the lock is taken again and the session is checked once more: of two
+// prompts that looked the same session up, one spawns and the other reuses it.
 func (a *Adapter) claim(ctx context.Context, sid string) (*proc, error) {
+	var dir string
+	located := false
 	for {
 		a.mu.Lock()
 		p := a.procs[sid]
@@ -348,8 +355,21 @@ func (a *Adapter) claim(ctx context.Context, sid string) (*proc, error) {
 			}
 		}
 		if p == nil {
+			if err := a.spawnableLocked(); err != nil {
+				a.mu.Unlock()
+				return nil, err
+			}
+			if !located {
+				a.mu.Unlock()
+				var err error
+				if dir, err = a.locate(ctx, sid); err != nil {
+					return nil, err
+				}
+				located = true
+				continue
+			}
 			var err error
-			if p, err = a.spawnLocked(ctx, sid); err != nil {
+			if p, err = a.spawnLocked(sid, dir); err != nil {
 				a.mu.Unlock()
 				return nil, err
 			}
@@ -364,17 +384,22 @@ func (a *Adapter) claim(ctx context.Context, sid string) (*proc, error) {
 	}
 }
 
-// spawnLocked starts the child of a known session. The spawn runs under a.mu,
-// which is what keeps it single; a.procs[sid] is empty here by construction.
-func (a *Adapter) spawnLocked(ctx context.Context, sid string) (*proc, error) {
+// spawnableLocked refuses a spawn before any lookup when the adapter is not
+// connected or is shutting down.
+func (a *Adapter) spawnableLocked() error {
 	if a.closing {
-		return nil, errClosing
+		return errClosing
 	}
 	if a.bin == "" {
-		return nil, errNotConnected
+		return errNotConnected
 	}
-	dir, err := a.locate(ctx, sid)
-	if err != nil {
+	return nil
+}
+
+// spawnLocked starts the child of a located session in dir. The spawn runs under
+// a.mu, which is what keeps it single; a.procs[sid] is empty here by construction.
+func (a *Adapter) spawnLocked(sid, dir string) (*proc, error) {
+	if err := a.spawnableLocked(); err != nil {
 		return nil, err
 	}
 	s, err := a.newSession(spawnConfig{Bin: a.bin, Dir: dir, SessionID: sid, PermissionMode: a.mode})
