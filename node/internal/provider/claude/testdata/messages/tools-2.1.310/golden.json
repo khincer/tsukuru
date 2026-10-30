@@ -1,0 +1,10 @@
+[
+  {"id":"uuid-u1","role":"user","time":1767225601000,"parts":[{"type":"text","text":"placeholder: count lines","truncated":false}]},
+  {"id":"msg_q1","role":"assistant","time":1767225602000,"parts":[
+    {"type":"tool","tool":{"name":"Bash","status":"completed","input":"{\"command\":\"wc -l placeholder.txt\"}","output":"3 placeholder.txt"},"truncated":false}
+  ]},
+  {"id":"uuid-r1","role":"user","time":1767225603000,"parts":[{"type":"text","text":"placeholder follow-up","truncated":false}]},
+  {"id":"msg_q2","role":"assistant","time":1767225604000,"parts":[
+    {"type":"tool","tool":{"name":"Grep","status":"pending","input":"{\"pattern\":\"placeholder\"}","output":""},"truncated":false}
+  ]}
+]
