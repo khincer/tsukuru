@@ -102,6 +102,7 @@ type Adapter struct {
 	afterFunc     func(time.Duration, func()) stopper
 
 	pump *pump
+	scan *sessionScan // lists the on-disk transcripts (sessions.go)
 
 	mu      sync.Mutex // guards what follows; nothing sends on the event channel under it
 	bin     string     // resolved by Connect
@@ -125,7 +126,7 @@ func New(cfg Config) *Adapter {
 	}
 	return &Adapter{
 		mode: cfg.PermissionMode, getenv: os.Getenv, lookPath: exec.LookPath,
-		locate: defaultLocate, newSession: newStdio, pump: newPump(),
+		locate: defaultLocate, newSession: newStdio, pump: newPump(), scan: newSessionScan(os.Getenv),
 		idleReap: idle, exitGrace: exitGrace, shutdownGrace: shutdownGrace, abortGrace: abort, afterFunc: realAfterFunc,
 		procs: map[string]*proc{}, errs: map[string]json.RawMessage{}, perms: map[string]*perm{},
 	}
@@ -520,9 +521,12 @@ func (a *Adapter) SessionErrors(_ context.Context, ids []string) (map[string]jso
 	return m, nil
 }
 
-// Inert until their slices land.
+// Sessions lists the newest transcripts on disk (see sessions.go).
+func (a *Adapter) Sessions(ctx context.Context) ([]provider.Session, error) {
+	return a.scan.list(ctx)
+}
 
-func (a *Adapter) Sessions(context.Context) ([]provider.Session, error) { return nil, nil }
+// Inert until its slice lands.
 func (a *Adapter) Messages(context.Context, string, int) ([]provider.Message, error) {
 	return nil, provider.ErrSessionNotFound
 }

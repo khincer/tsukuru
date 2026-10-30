@@ -1,0 +1,2 @@
+{"type":"file-history-snapshot","messageId":"cccccccc-0000-4000-8000-000000000000","snapshot":{"trackedFileBackups":{}},"isSnapshotUpdate":false}
+{"type":"user","uuid":"cccccccc-0000-4000-8000-000000000001","parentUuid":null,"isSidechain":false,"sessionId":"33333333-3333-4333-8333-333333333333","cwd":"C:\\Users\\placeholder\\my-proj\\sub","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Placeholder prompt C"}]}}

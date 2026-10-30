@@ -1,0 +1,4 @@
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-01-01T00:00:00.000Z","sessionId":"11111111-1111-4111-8111-111111111111","content":"placeholder"}
+{"type":"user","uuid":"aaaaaaaa-0000-4000-8000-000000000001","parentUuid":null,"isSidechain":false,"sessionId":"11111111-1111-4111-8111-111111111111","cwd":"C:\\Users\\placeholder\\my-proj","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"Placeholder prompt A"}}
+{"type":"assistant","uuid":"aaaaaaaa-0000-4000-8000-000000000002","parentUuid":"aaaaaaaa-0000-4000-8000-000000000001","isSidechain":false,"sessionId":"11111111-1111-4111-8111-111111111111","cwd":"C:\\Users\\placeholder\\my-proj","timestamp":"2026-01-01T00:00:02.000Z","message":{"id":"msg_placeholder_1","role":"assistant","content":[{"type":"text","text":"Placeholder answer"}]}}
+{"type":"last-prompt","lastPrompt":"Placeholder prompt A","sessionId":"11111111-1111-4111-8111-111111111111"}
