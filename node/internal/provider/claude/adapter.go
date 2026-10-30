@@ -551,9 +551,9 @@ func (a *Adapter) Sessions(ctx context.Context) ([]provider.Session, error) {
 	return a.scan.list(ctx)
 }
 
-// Inert until its slice lands.
-func (a *Adapter) Messages(context.Context, string, int) ([]provider.Message, error) {
-	return nil, provider.ErrSessionNotFound
+// Messages maps a session's transcript to messages (see messages.go).
+func (a *Adapter) Messages(ctx context.Context, sid string, limit int) ([]provider.Message, error) {
+	return a.scan.messages(ctx, sid, limit)
 }
 
 var _ provider.Provider = (*Adapter)(nil)

@@ -1,0 +1,5 @@
+{"type":"file-history-snapshot","messageId":"placeholder-snapshot","snapshot":{}}
+{"type":"user","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"C:\\placeholder\\proj","uuid":"uuid-user-1","parentUuid":null,"isSidechain":false,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"placeholder question"}}
+{"type":"attachment","sessionId":"11111111-1111-4111-8111-111111111111","uuid":"uuid-att-1","attachment":{"type":"placeholder"}}
+{"type":"assistant","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"C:\\placeholder\\proj","uuid":"uuid-asst-1","parentUuid":"uuid-user-1","isSidechain":false,"timestamp":"2026-01-01T00:00:02.500Z","message":{"id":"msg_placeholder_1","role":"assistant","content":[{"type":"text","text":"placeholder answer"}]}}
+{"type":"last-prompt","sessionId":"11111111-1111-4111-8111-111111111111","lastPrompt":"placeholder"}

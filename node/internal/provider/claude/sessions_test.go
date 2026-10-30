@@ -36,7 +36,13 @@ var baseTime = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 // stageFixture copies testdata/sessions/<name> to dest and returns dest.
 func stageFixture(t *testing.T, name, dest string) string {
 	t.Helper()
-	src := filepath.Join("testdata", "sessions", name)
+	return stageTestdata(t, "sessions", name, dest)
+}
+
+// stageTestdata copies testdata/<family>/<name> to dest and returns dest.
+func stageTestdata(t *testing.T, family, name, dest string) string {
+	t.Helper()
+	src := filepath.Join("testdata", family, name)
 	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
