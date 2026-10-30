@@ -61,6 +61,60 @@ func (s *sessionScan) cwdOf(sid string) (string, bool) {
 	return dir, ok
 }
 
+// locate returns the directory to start sid's child in: the cwd its transcript
+// records. A listed session is answered from memory; any other is looked up by
+// reading that one transcript, never by listing everything again. The id is
+// validated as a UUID before it names anything on disk. A session with no
+// transcript, an unusable one, or one without a cwd is unknown.
+func (s *sessionScan) locate(ctx context.Context, sid string) (string, error) {
+	if !uuidRe.MatchString(sid) {
+		return "", provider.ErrSessionNotFound
+	}
+	if dir, ok := s.cwdOf(sid); ok {
+		return dir, nil
+	}
+	root, ok := s.configRoot()
+	if !ok {
+		return "", provider.ErrSessionNotFound
+	}
+	t, err := findTranscript(ctx, root, sid)
+	if err != nil {
+		return "", err
+	}
+	cwd, _, ok := s.read(t)
+	if !ok {
+		return "", provider.ErrSessionNotFound
+	}
+	s.mu.Lock()
+	s.cwds[sid] = cwd
+	s.mu.Unlock()
+	return cwd, nil
+}
+
+// findTranscript looks for <root>/projects/*/<sid>.jsonl, stat-ing one candidate
+// per project folder (no pattern is built from the id, so nothing in root or sid
+// can act as a wildcard). sid must already be a validated UUID.
+func findTranscript(ctx context.Context, root, sid string) (transcript, error) {
+	projects := filepath.Join(root, "projects")
+	dirs, err := os.ReadDir(projects)
+	if err != nil {
+		return transcript{}, provider.ErrSessionNotFound
+	}
+	for _, d := range dirs {
+		if err := ctx.Err(); err != nil {
+			return transcript{}, err
+		}
+		if !d.IsDir() {
+			continue
+		}
+		path := filepath.Join(projects, d.Name(), sid+".jsonl")
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			return transcript{path: path, project: d.Name(), sid: sid, mtime: info.ModTime(), size: info.Size()}, nil
+		}
+	}
+	return transcript{}, provider.ErrSessionNotFound
+}
+
 // configRoot is CLAUDE_CONFIG_DIR when set, else ~/.claude.
 func (s *sessionScan) configRoot() (string, bool) {
 	if dir := s.getenv("CLAUDE_CONFIG_DIR"); dir != "" {
