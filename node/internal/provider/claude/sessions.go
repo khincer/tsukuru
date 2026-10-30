@@ -1,0 +1,262 @@
+package claude
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"tsukuru/node/internal/provider"
+)
+
+// The Sessions scan reads Claude Code's transcripts, read-only:
+// <config>/projects/<project>/<session-id>.jsonl, where config is
+// CLAUDE_CONFIG_DIR or ~/.claude. Nothing else under the config dir is ever
+// opened (credentials and settings live there). The project folder name is the
+// cwd with every non-alphanumeric character replaced by "-": that is lossy, so
+// the directory of a session is read from the cwd its entries carry, never
+// decoded from the folder name. Subdirectories of a project folder hold
+// sub-agent and tool files and are ignored.
+const (
+	maxSessions       = 50
+	maxTitleRunes     = 80
+	sessionReadWindow = 64 << 10 // bytes read from the head and from the tail of a transcript
+)
+
+// sessionFile is what the scan needs of an opened transcript. The open seam
+// returns it so that tests can prove which files are opened and how much is read.
+type sessionFile interface {
+	io.ReaderAt
+	io.Closer
+}
+
+func openSessionFile(path string) (sessionFile, error) { return os.Open(path) }
+
+// sessionScan lists transcripts and remembers each listed session's cwd.
+type sessionScan struct {
+	// Seams, replaced by tests.
+	getenv func(string) string
+	home   func() (string, error)
+	open   func(path string) (sessionFile, error)
+
+	mu   sync.Mutex
+	cwds map[string]string // session id -> cwd, refreshed by every list
+}
+
+func newSessionScan(getenv func(string) string) *sessionScan {
+	return &sessionScan{getenv: getenv, home: os.UserHomeDir, open: openSessionFile, cwds: map[string]string{}}
+}
+
+// cwdOf returns the cwd a listed session was found with.
+func (s *sessionScan) cwdOf(sid string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, ok := s.cwds[sid]
+	return dir, ok
+}
+
+// configRoot is CLAUDE_CONFIG_DIR when set, else ~/.claude.
+func (s *sessionScan) configRoot() (string, bool) {
+	if dir := s.getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		return dir, true
+	}
+	home, err := s.home()
+	if err != nil || home == "" {
+		return "", false
+	}
+	return filepath.Join(home, ".claude"), true
+}
+
+type transcript struct {
+	path, project, sid string
+	mtime              time.Time
+	size               int64
+}
+
+// transcripts finds <root>/projects/*/<uuid>.jsonl, newest first. Directory
+// listings are the only thing read here; no file is opened.
+func transcripts(root string) []transcript {
+	projects := filepath.Join(root, "projects")
+	dirs, err := os.ReadDir(projects)
+	if err != nil {
+		return nil
+	}
+	var found []transcript
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		files, err := os.ReadDir(filepath.Join(projects, d.Name()))
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			stem, ok := strings.CutSuffix(f.Name(), ".jsonl")
+			if !ok || !f.Type().IsRegular() || !uuidRe.MatchString(stem) {
+				continue
+			}
+			info, err := f.Info()
+			if err != nil {
+				continue
+			}
+			found = append(found, transcript{
+				path: filepath.Join(projects, d.Name(), f.Name()), project: d.Name(),
+				sid: stem, mtime: info.ModTime(), size: info.Size(),
+			})
+		}
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if !found[i].mtime.Equal(found[j].mtime) {
+			return found[i].mtime.After(found[j].mtime)
+		}
+		return found[i].path < found[j].path
+	})
+	return found
+}
+
+// list returns the newest maxSessions usable sessions, newest first. A file that
+// cannot be used is skipped; it never fails the listing.
+func (s *sessionScan) list(ctx context.Context) ([]provider.Session, error) {
+	out := []provider.Session{}
+	root, ok := s.configRoot()
+	if !ok {
+		return out, nil
+	}
+	for _, t := range transcripts(root) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(out) == maxSessions {
+			break
+		}
+		cwd, title, ok := s.read(t)
+		if !ok {
+			continue
+		}
+		out = append(out, provider.Session{
+			ID: t.sid, ProjectID: t.project, Directory: cwd, Title: title, Updated: t.mtime.UnixMilli(),
+		})
+	}
+	s.mu.Lock()
+	for _, o := range out {
+		s.cwds[o.ID] = o.Directory
+	}
+	s.mu.Unlock()
+	return out, nil
+}
+
+// entry is the part of a transcript line the scan looks at.
+type entry struct {
+	Type        string `json:"type"`
+	SessionID   string `json:"sessionId"`
+	CWD         string `json:"cwd"`
+	IsMeta      bool   `json:"isMeta"`
+	IsSidechain bool   `json:"isSidechain"`
+	Summary     string `json:"summary"`
+	Message     struct {
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+// read returns the cwd and the title of one transcript, from at most its first
+// and its last sessionReadWindow bytes. ok is false when the file is unusable.
+func (s *sessionScan) read(t transcript) (cwd, title string, ok bool) {
+	f, err := s.open(t.path)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+
+	head := readWindow(f, 0, t.size)
+	var tail []byte
+	if t.size > sessionReadWindow {
+		tail = readWindow(f, t.size-sessionReadWindow, t.size)
+		// The tail starts mid-line: drop the partial first line.
+		if i := bytes.IndexByte(tail, '\n'); i >= 0 {
+			tail = tail[i+1:]
+		} else {
+			tail = nil
+		}
+	}
+
+	var summary, firstUser string
+	for _, chunk := range [][]byte{head, tail} {
+		for _, line := range bytes.Split(chunk, []byte{'\n'}) {
+			var e entry
+			if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &e) != nil {
+				continue
+			}
+			if e.SessionID != "" && e.SessionID != t.sid {
+				continue
+			}
+			if cwd == "" {
+				cwd = e.CWD
+			}
+			switch {
+			case e.Type == "summary" && e.Summary != "":
+				summary = e.Summary // the newest one wins
+			case e.Type == "user" && firstUser == "" && !e.IsMeta && !e.IsSidechain:
+				firstUser = userText(e.Message.Content)
+			}
+		}
+	}
+	if cwd == "" {
+		return "", "", false
+	}
+	if summary != "" {
+		return cwd, oneLine(summary), true
+	}
+	return cwd, oneLine(firstUser), true
+}
+
+// readWindow reads up to sessionReadWindow bytes at off; a short or failed read
+// yields what was read (a bad file is judged by its content, not by the error).
+func readWindow(f io.ReaderAt, off, size int64) []byte {
+	n := size - off
+	if n > sessionReadWindow {
+		n = sessionReadWindow
+	}
+	if n <= 0 {
+		return nil
+	}
+	buf := make([]byte, n)
+	got, _ := f.ReadAt(buf, off)
+	return buf[:got]
+}
+
+// userText is the first text of a user message: the content is a string, or a
+// list of parts of which the first text part counts.
+func userText(content json.RawMessage) string {
+	var text string
+	if json.Unmarshal(content, &text) == nil {
+		return text
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(content, &parts) != nil {
+		return ""
+	}
+	for _, p := range parts {
+		if p.Type == "text" && p.Text != "" {
+			return p.Text
+		}
+	}
+	return ""
+}
+
+// oneLine collapses whitespace and cuts at maxTitleRunes runes.
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > maxTitleRunes {
+		return string(r[:maxTitleRunes])
+	}
+	return s
+}

@@ -1,0 +1,1 @@
+{"type":"user","uuid":"b1b1b1b1-0000-4000-8000-000000000001","parentUuid":null,"isSidechain":true,"sessionId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","cwd":"/work/nested","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"Placeholder nested prompt"}}

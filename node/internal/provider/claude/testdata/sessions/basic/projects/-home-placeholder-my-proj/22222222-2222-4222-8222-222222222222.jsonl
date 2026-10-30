@@ -1,0 +1,2 @@
+{"type":"mode","mode":"default","sessionId":"22222222-2222-4222-8222-222222222222"}
+{"type":"user","uuid":"bbbbbbbb-0000-4000-8000-000000000001","parentUuid":null,"isSidechain":false,"sessionId":"22222222-2222-4222-8222-222222222222","cwd":"/home/placeholder/my-proj","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"Placeholder prompt B"}}
