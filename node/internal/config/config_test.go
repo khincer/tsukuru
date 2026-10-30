@@ -217,23 +217,48 @@ func TestDBPath(t *testing.T) {
 }
 
 func TestCheckProvider(t *testing.T) {
-	for in, want := range map[string]string{"": "opencode", "opencode": "opencode", "fake": "fake"} {
+	for in, want := range map[string]string{"": "opencode", "opencode": "opencode", "fake": "fake", "claude": "claude"} {
 		t.Setenv("TSUKURU_PROVIDER", in)
 		got, err := CheckProvider()
 		if err != nil || got != want {
 			t.Errorf("CheckProvider(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"claud", "claude", "Fake", " fake", "opencode2"} {
+	for _, in := range []string{"claud", "Claude", "Fake", " fake", "opencode2"} {
 		t.Setenv("TSUKURU_PROVIDER", in)
 		_, err := CheckProvider()
 		if err == nil {
 			t.Fatalf("CheckProvider(%q) accepted it", in)
 		}
-		for _, w := range []string{"TSUKURU_PROVIDER", "opencode", "fake"} {
+		for _, w := range []string{"TSUKURU_PROVIDER", "opencode", "fake", "claude"} {
 			if !strings.Contains(err.Error(), w) {
 				t.Errorf("the error for %q does not name %q: %v", in, w, err)
 			}
+		}
+	}
+}
+
+func TestClaudePermissionMode(t *testing.T) {
+	for in, want := range map[string]string{"": "default", "default": "default", "acceptEdits": "acceptEdits"} {
+		t.Setenv("TSUKURU_CLAUDE_PERMISSION_MODE", in)
+		got, err := ClaudePermissionMode()
+		if err != nil || got != want {
+			t.Errorf("ClaudePermissionMode(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"bypassPermissions", "plan", "auto", "dontAsk", "AcceptEdits", " default", "x"} {
+		t.Setenv("TSUKURU_CLAUDE_PERMISSION_MODE", in)
+		_, err := ClaudePermissionMode()
+		if err == nil {
+			t.Fatalf("ClaudePermissionMode(%q) accepted it", in)
+		}
+		for _, w := range []string{"TSUKURU_CLAUDE_PERMISSION_MODE", "default", "acceptEdits"} {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("the error for %q does not name %q: %v", in, w, err)
+			}
+		}
+		if strings.Contains(in, "bypass") && strings.Contains(err.Error(), in) {
+			t.Errorf("the error echoes the rejected value %q: %v", in, err)
 		}
 	}
 }

@@ -8,6 +8,10 @@ function when(ts: string): string {
   return Number.isNaN(d.getTime()) ? ts : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+// How the UI names a provider. A name with no entry is shown as the Node sent it, as text.
+const PROVIDER_LABELS: Record<string, string> = { claude: 'Claude', opencode: 'OpenCode', fake: 'Fake' }
+const providerLabel = (name: string): string => PROVIDER_LABELS[name] ?? name
+
 // Screen-local state on purpose: devices and node info are not in the event stream, so nothing here
 // is lifted into the Shell. The Shell's "a screen must never take its own second snapshot" rule is
 // about sessions and approvals only.
@@ -178,6 +182,8 @@ export function SettingsScreen({
             <dd>{node.node_id}</dd>
             <dt>Version</dt>
             <dd>{node.version}</dd>
+            <dt>Provider</dt>
+            <dd>{providerLabel(node.provider.name)}</dd>
             <dt>Started</dt>
             <dd>{node.started_at}</dd>
           </dl>

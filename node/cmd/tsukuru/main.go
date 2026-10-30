@@ -25,6 +25,7 @@ import (
 	"tsukuru/node/internal/config"
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/provider"
+	"tsukuru/node/internal/provider/claude"
 	"tsukuru/node/internal/provider/fake"
 	"tsukuru/node/internal/provider/opencode"
 )
@@ -45,12 +46,21 @@ var version = "dev"
 // newProvider builds the provider TSUKURU_PROVIDER selects. It is a variable so a
 // test can substitute one that observes the startup order.
 var newProvider = func() (provider.Provider, error) {
-	if config.Provider() == "fake" {
+	switch config.Provider() {
+	case "fake":
 		f := fake.New()
 		// One session, so a fresh client opens onto something instead of an empty list.
 		// Seeded once, here: an Ask for the same id is deduped by the fake, not appended.
 		f.AddSession(provider.Session{ID: "ses_demo", ProjectID: "fake", Directory: ".", Title: "demo"})
 		return f, nil
+	case "claude":
+		// The binary (TSUKURU_CLAUDE_BIN) and the config dir (CLAUDE_CONFIG_DIR) are read by
+		// the adapter itself; Connect resolves the binary and gates its version.
+		mode, err := config.ClaudePermissionMode()
+		if err != nil {
+			return nil, err
+		}
+		return claude.New(claude.Config{PermissionMode: mode}), nil
 	}
 	return opencode.New(opencode.NewConfig(config.OpenCodeURL(), config.OpenCodePassword()))
 }
@@ -232,6 +242,8 @@ func run(ctx context.Context, stderr io.Writer, stdin io.Reader) int {
 	if err != nil {
 		return refuse(err)
 	}
+	// newProvider validates the claude permission mode (and only for claude), so a bad value
+	// is refused here too, before the store opens.
 	p, err := newProvider()
 	if err != nil {
 		return refuse(err)

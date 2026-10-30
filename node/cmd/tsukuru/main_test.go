@@ -1890,7 +1890,7 @@ func TestRunPublicURL(t *testing.T) {
 // silently. It is now a configuration refusal: exit 2 naming the allowed values, before the
 // store opens, with no token or pairing line.
 func TestRunUnknownProviderExit2BeforeStore(t *testing.T) {
-	for _, name := range []string{"claud", "Fake", "OPENCODE", "claude", "nope", " fake"} {
+	for _, name := range []string{"claud", "Fake", "OPENCODE", "Claude", "nope", " fake"} {
 		t.Run(name, func(t *testing.T) {
 			db := dbFile(t)
 			addr := freeAddr(t)
@@ -1899,7 +1899,7 @@ func TestRunUnknownProviderExit2BeforeStore(t *testing.T) {
 				t.Fatalf("exit %d, want 2; stderr:\n%s", code, n.out)
 			}
 			out := n.out.String()
-			for _, want := range []string{"TSUKURU_PROVIDER", "opencode", "fake"} {
+			for _, want := range []string{"TSUKURU_PROVIDER", "opencode", "fake", "claude"} {
 				if !strings.Contains(out, want) {
 					t.Errorf("the refusal does not mention %q:\n%s", want, out)
 				}
@@ -1935,15 +1935,6 @@ func TestRunKnownProvidersAccepted(t *testing.T) {
 				t.Errorf("exit %d, want 0; stderr:\n%s", code, n.out)
 			}
 		})
-	}
-}
-
-// TestRunClaudeRefusedUntilWired: claude is an unknown name until the wiring slice (S5)
-// replaces this test.
-func TestRunClaudeRefusedUntilWired(t *testing.T) {
-	n := start(t, map[string]string{"TSUKURU_PROVIDER": "claude"})
-	if code := n.exit(); code != 2 {
-		t.Fatalf("exit %d, want 2; stderr:\n%s", code, n.out)
 	}
 }
 

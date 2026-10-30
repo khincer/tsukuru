@@ -71,6 +71,28 @@ it('shows the Settings title and the node id, version and start time as text', a
   expect(calls).toContainEqual(['GET', '/api/v1/node'])
 })
 
+const withProvider = (name: string) => ({ ...INFO, provider: { ...INFO.provider, name } })
+const nodeCard = () => screen.getByRole('heading', { level: 3, name: 'Node' }).parentElement as HTMLElement
+
+it.each([
+  ['claude', 'Claude'],
+  ['opencode', 'OpenCode'],
+  ['fake', 'Fake'],
+])('labels the %s provider "%s" under Provider', async (name, label) => {
+  stubApi([], { node: json(200, withProvider(name)) })
+  show()
+  const card = nodeCard()
+  expect(await within(card).findByText('Provider')).toBeInTheDocument()
+  expect(within(card).getByText(label)).toBeInTheDocument()
+})
+
+it('shows a provider name it has no label for as plain text, never as markup', async () => {
+  stubApi([], { node: json(200, withProvider('<b>codex</b>')) })
+  show()
+  expect(await within(nodeCard()).findByText('<b>codex</b>')).toBeInTheDocument()
+  expect(nodeCard().querySelector('b')).toBeNull()
+})
+
 it('shows a loading text while the node is pending, then the error text in an alert', async () => {
   const pending = gate()
   stubApi([], { node: pending.promise })
