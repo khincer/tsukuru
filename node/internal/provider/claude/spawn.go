@@ -73,7 +73,8 @@ func childEnv(env []string) []string {
 }
 
 // procTree is a started child together with every process it spawns: a Job
-// Object on Windows, a process group on Linux (proc_windows.go, proc_unix.go).
+// Object on Windows (proc_windows.go); every other OS refuses to start the
+// child (proc_other.go).
 type procTree interface {
 	// kill ends the child and all its descendants; it is idempotent and safe
 	// to call before, during or after wait.

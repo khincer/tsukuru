@@ -40,6 +40,11 @@ with `$env:NAME = 'value'` before the command rather than with the POSIX prefix.
 Supported OpenCode versions: 1.x >= 1.18.33, < 2.0.0 and 2.x >= 2.0.29, < 3.0.0. Anything
 else is refused at startup, and the error names both ranges.
 
+The Claude Code provider is Windows-only for now: the Node owns the agent's whole process
+tree with a Windows Job Object, the only implementation, so on any other OS it refuses to
+start the agent. The rest of the Node (OpenCode, the API, the store, the web client) is
+cross-platform.
+
 To run against OpenCode 2.x, start `opencode serve` with `OPENCODE_SERVER_PASSWORD` set and
 give the Node the same value in `TSUKURU_OPENCODE_PASSWORD` (2.x prints no password when the
 variable is set). A missing or wrong password is reported as a 401 that names both variables.
@@ -112,7 +117,7 @@ fails on drift.
 ## Tests
 
 ```sh
-cd node && go test -race ./... && go vet ./...   # -race needs cgo: Linux only
+cd node && go test -race ./... && go vet ./...   # -race needs cgo; CI runs it on Linux
 cd web  && npm test && npm run typecheck && npm run build && npm run test:dist
 ```
 

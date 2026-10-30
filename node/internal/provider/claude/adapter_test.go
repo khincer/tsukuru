@@ -534,6 +534,7 @@ func TestConnectRefusalReturnsNoChannelNoSpawn(t *testing.T) {
 }
 
 func TestConnectUsesVersionGateAndBinResolution(t *testing.T) {
+	requireTreeOwnership(t)
 	script := ccstub.Script{Steps: []ccstub.Step{
 		ccstub.Expect(ccstub.ExpectUser),
 		ccstub.Emit(ccstub.Init(sidA), ccstub.Assistant("ok"), ccstub.Result(sidA, "ok")),

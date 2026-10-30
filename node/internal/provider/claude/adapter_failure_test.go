@@ -20,6 +20,7 @@ const procExited = " error:ProcessExited"
 // connected runs a real ccstub child through Connect and returns the event channel.
 func connected(t *testing.T, sc ccstub.Script) (*Adapter, <-chan provider.Event) {
 	t.Helper()
+	requireTreeOwnership(t)
 	bin, _ := stubBin(t, sc)
 	a, _ := connectRig(t, map[string]string{"TSUKURU_CLAUDE_BIN": bin}, noPath)
 	ctx, cancel := context.WithCancel(context.Background())

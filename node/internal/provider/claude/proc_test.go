@@ -1,4 +1,4 @@
-//go:build linux || windows
+//go:build windows
 
 package claude
 
@@ -165,8 +165,8 @@ func TestSessionOwnsItsProcessTree(t *testing.T) {
 	}
 }
 
-// Pdeathsig is tied to the OS thread that started the child, so the start must
-// never run on a goroutine that locks its thread and then exits.
+// A child must never be started from a goroutine that locks its OS thread and
+// then exits: the process could end with that thread.
 func TestNoLockOSThreadInPackage(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil || len(files) == 0 {

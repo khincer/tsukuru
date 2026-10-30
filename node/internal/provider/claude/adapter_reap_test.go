@@ -401,6 +401,7 @@ func TestShutdownDropsUndeliveredEvents(t *testing.T) {
 }
 
 func TestConnectCtxCancelNoChildSurvives(t *testing.T) {
+	requireTreeOwnership(t)
 	bin, _ := stubBin(t, ccstub.Script{Steps: []ccstub.Step{
 		ccstub.Expect(ccstub.ExpectUser),
 		ccstub.Emit(ccstub.Init(sidA)),
