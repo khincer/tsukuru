@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 )
 
 // spawnConfig describes one session child.
@@ -33,7 +34,8 @@ type stdioSession struct {
 	dead chan struct{} // closed when the process has ended
 	code int           // valid after dead is closed
 
-	closeOnce sync.Once
+	closeOnce  sync.Once
+	interrupts atomic.Uint64 // numbers the interrupt requests: tsk_1, tsk_2, ...
 }
 
 // newStdioSession validates the session id and directory, then starts the

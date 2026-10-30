@@ -27,6 +27,8 @@ var (
 type decision struct {
 	allow bool
 	input json.RawMessage // allow: the original tool input, echoed as updatedInput
+	// interrupt marks a denial caused by an abort: the CLI stops the whole turn.
+	interrupt bool
 }
 
 // perm is one can_use_tool request waiting for its answer. Pending permissions
@@ -56,7 +58,10 @@ func answerFrame(requestID string, d decision) ([]byte, error) {
 		Message      string          `json:"message,omitempty"`
 		Interrupt    *bool           `json:"interrupt,omitempty"`
 	}
-	b := body{Behavior: "deny", Message: denyMessage, Interrupt: new(bool)}
+	b := body{Behavior: "deny", Message: denyMessage, Interrupt: &d.interrupt}
+	if d.interrupt {
+		b.Message = abortMessage
+	}
 	if d.allow {
 		b = body{Behavior: "allow", UpdatedInput: d.input}
 	}
