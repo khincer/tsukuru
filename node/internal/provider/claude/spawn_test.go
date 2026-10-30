@@ -23,6 +23,7 @@ const sidA = "11111111-2222-4333-8444-555555555555"
 // spawnStub starts a stdioSession whose child is the ccstub running sc.
 func spawnStub(t *testing.T, sc ccstub.Script) (*stdioSession, string) {
 	t.Helper()
+	requireTreeOwnership(t)
 	bin, logPath := stubBin(t, sc)
 	s, err := newStdioSession(spawnConfig{Bin: bin, Dir: t.TempDir(), SessionID: sidA})
 	if err != nil {

@@ -25,7 +25,7 @@ approve the operations that need a decision.
 Node (`workdir: node`):
 
 - build: `go build ./cmd/tsukuru`
-- test: `go test -count=1 ./...` (`-race` only on Linux — it needs cgo)
+- test: `go test -count=1 ./...` (`-race` needs cgo; CI runs it on Linux)
 - vet / fmt: `go vet ./...`; `gofmt -l .` must print nothing
 
 Web (`workdir: web`):
