@@ -538,7 +538,18 @@ notifications (APNs/FCM) are introduced here, not earlier. Desktop stays before 
 
 Claude Code, then Codex, each behind the capability-based `Provider` interface. The
 interface is provisional until the Claude Code adapter exists (its approval mechanism
-differs); expect one revision. Today only the OpenCode adapter and the fake exist.
+differs); expect one revision. Today the OpenCode adapter, the fake and (locally) the Claude Code
+adapter exist.
+
+- `p5-claude-code` (in progress): the Claude Code adapter landed locally through PR 18 of 19, as
+  stacked local commits that are not pushed (no per-slice CI by choice; a batch push and CI run
+  come later). `TSUKURU_PROVIDER=claude` now selects it, with `TSUKURU_CLAUDE_BIN` and
+  `TSUKURU_CLAUDE_PERMISSION_MODE` (`default` or `acceptEdits`), and the Settings screen labels
+  it "Claude". The provider is Windows-only (a Job Object owns the process tree). Supported
+  Claude Code: `>= 2.1.310, < 3.0.0`, verified live on 2.1.312. Still pending: SL (PR 19), the
+  user-run live test behind `TSUKURU_CLAUDE_LIVE=1`; then verify, the batch push with CI
+  (the Linux run of the Node is unproven until then), and archive. README documents the
+  provider, its auth note and its caveats.
 
 ### Phase 6 — advanced
 

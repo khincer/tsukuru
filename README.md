@@ -40,14 +40,53 @@ with `$env:NAME = 'value'` before the command rather than with the POSIX prefix.
 Supported OpenCode versions: 1.x >= 1.18.33, < 2.0.0 and 2.x >= 2.0.29, < 3.0.0. Anything
 else is refused at startup, and the error names both ranges.
 
+To run against OpenCode 2.x, start `opencode serve` with `OPENCODE_SERVER_PASSWORD` set and
+give the Node the same value in `TSUKURU_OPENCODE_PASSWORD` (2.x prints no password when the
+variable is set). A missing or wrong password is reported as a 401 that names both variables.
+
+## Claude Code
+
+`TSUKURU_PROVIDER=claude` drives Claude Code instead of OpenCode. The Node drives your
+own locally installed, logged-in Claude Code CLI, on your own machine, for your own use:
+it starts `claude` itself, one process per active session, and talks to it over its
+stream-json protocol. As found in Claude Code's documentation, third-party products may not
+offer claude.ai login, so Tsukuru never asks for one: it never passes `--bare` (which would
+skip your login) and never reads or stores Claude credential files. It only reads the session transcripts under
+`<config>/projects/*/*.jsonl`. The client labels the provider "Claude". No legal conclusion
+is drawn here; check Anthropic's current terms for your use.
+
+Supported Claude Code versions: `>= 2.1.310, < 3.0.0` (verified on 2.1.312). Anything else
+is refused at startup with one message, and the Node exits 1 before it binds.
+
 The Claude Code provider is Windows-only for now: the Node owns the agent's whole process
 tree with a Windows Job Object, the only implementation, so on any other OS it refuses to
 start the agent. The rest of the Node (OpenCode, the API, the store, the web client) is
 cross-platform.
 
-To run against OpenCode 2.x, start `opencode serve` with `OPENCODE_SERVER_PASSWORD` set and
-give the Node the same value in `TSUKURU_OPENCODE_PASSWORD` (2.x prints no password when the
-variable is set). A missing or wrong password is reported as a 401 that names both variables.
+| Variable | Meaning |
+|---|---|
+| `TSUKURU_PROVIDER` | `claude` selects this provider (`opencode` is the default, `fake` is the demo). Any other value exits 2. |
+| `TSUKURU_CLAUDE_BIN` | The `claude` executable; default is the `claude` found on `PATH`. It must be the native executable: a `.cmd` or `.bat` file, such as npm's `claude.cmd` shim, is refused. |
+| `TSUKURU_CLAUDE_PERMISSION_MODE` | `default` or `acceptEdits` (unset means `default`, which asks for every decision). Anything else, including `bypassPermissions`, exits 2 before the store opens. Read only when the provider is `claude`. |
+| `CLAUDE_CONFIG_DIR` | Where Claude keeps its config and transcripts; default `~/.claude`. |
+
+What to expect:
+
+- Sessions are the ones Claude already has on disk; the Node resumes them with
+  `--resume` and cannot start a new one yet.
+- Your own allow rules: allow rules were not observed to auto-approve under the stdio permission prompt; every
+  tool call that needs a decision appears as an approval. That is what was seen on 2.1.312,
+  not a promise about your settings.
+- An approval waits until you answer it. It has no timeout, and Claude stays running
+  while it waits.
+- Pending approvals live only in the Claude process. If the Node restarts they are gone:
+  the command that was waiting on one ends `FAILED` and its card is expired.
+- Resuming the same session in a terminal while the Node has it open writes into the same
+  transcript: both processes append to one file. Avoid doing it at the same time.
+- Aborting a turn asks Claude to stop; if it does not, the Node ends the process tree after
+  a short grace. The transcript can keep that turn unfinished.
+- An idle Claude process is ended after five minutes and started again, with `--resume`,
+  by the next prompt.
 
 ## Dev mode
 

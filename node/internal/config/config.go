@@ -37,7 +37,7 @@ func Addr() string { return env("TSUKURU_ADDR", "127.0.0.1:7878") }
 func Provider() string { return env("TSUKURU_PROVIDER", "opencode") }
 
 // providers are the TSUKURU_PROVIDER values the Node accepts.
-var providers = []string{"opencode", "fake"}
+var providers = []string{"opencode", "fake", "claude"}
 
 // CheckProvider returns the validated TSUKURU_PROVIDER (opencode when unset). Any other
 // value is an error naming the allowed ones: a typo must never silently run another provider.
@@ -49,6 +49,22 @@ func CheckProvider() (string, error) {
 		}
 	}
 	return "", fmt.Errorf("TSUKURU_PROVIDER %q is not supported; use one of: %s", name, strings.Join(providers, ", "))
+}
+
+// claudeModes are the TSUKURU_CLAUDE_PERMISSION_MODE values the Node accepts. Anything that
+// skips the human (bypassPermissions, dontAsk, auto, plan) is deliberately absent.
+var claudeModes = []string{"default", "acceptEdits"}
+
+// ClaudePermissionMode returns the validated TSUKURU_CLAUDE_PERMISSION_MODE (default when
+// unset). Any other value is an error naming the allowed ones; it never echoes the value.
+func ClaudePermissionMode() (string, error) {
+	mode := env("TSUKURU_CLAUDE_PERMISSION_MODE", "default")
+	for _, m := range claudeModes {
+		if mode == m {
+			return mode, nil
+		}
+	}
+	return "", fmt.Errorf("TSUKURU_CLAUDE_PERMISSION_MODE is not supported; use one of: %s", strings.Join(claudeModes, ", "))
 }
 
 // Token returns TSUKURU_TOKEN; empty means there is no static token, and pairing is the
