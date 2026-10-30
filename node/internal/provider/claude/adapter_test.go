@@ -45,6 +45,10 @@ type fakeSess struct {
 	answerErr error
 	gate      chan struct{} // when set, answer blocks until it is closed
 	entered   atomic.Int32  // answer calls that started
+
+	interruptErr error    // interrupt fails with it
+	interrupts   int      // interrupt calls
+	order        []string // "answer" and "interrupt", in the order they were written
 }
 
 // answered is one control response the adapter wrote to the child.
@@ -110,7 +114,21 @@ func (f *fakeSess) answer(_ context.Context, requestID string, d decision) error
 		return f.answerErr
 	}
 	f.answered = append(f.answered, answered{requestID, d})
+	f.order = append(f.order, "answer")
 	return nil
+}
+func (f *fakeSess) interrupt(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.interrupts++
+	f.order = append(f.order, "interrupt")
+	return f.interruptErr
+}
+func (f *fakeSess) interruptCount() int { f.mu.Lock(); defer f.mu.Unlock(); return f.interrupts }
+func (f *fakeSess) writes() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.order...)
 }
 func (f *fakeSess) setAnswerErr(err error) { f.mu.Lock(); f.answerErr = err; f.mu.Unlock() }
 func (f *fakeSess) answers() []answered {

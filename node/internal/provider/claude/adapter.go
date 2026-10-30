@@ -39,6 +39,8 @@ type ccSession interface {
 	sendUser(ctx context.Context, text string) error
 	// answer writes the control response to one can_use_tool request.
 	answer(ctx context.Context, requestID string, d decision) error
+	// interrupt asks the CLI to stop the turn in flight; the process survives it.
+	interrupt(ctx context.Context) error
 	closeInput()
 	kill()
 	recv() <-chan Message
@@ -49,6 +51,7 @@ type ccSession interface {
 type Config struct {
 	PermissionMode string        // "", "default" or "acceptEdits" (validated by buildArgv)
 	IdleReap       time.Duration // idle time before a child is reaped; 0 means defaultIdleReap
+	AbortGrace     time.Duration // wait for an interrupted turn before the tree is killed; 0 means defaultAbortGrace
 }
 
 // Lifecycle timings. The idle default and the exit grace were measured live
@@ -73,6 +76,10 @@ type proc struct {
 	gen      uint64        // bumped on every arm/disarm: a stale timer callback is a no-op
 	reap     stopper       // idle timer
 	grace    stopper       // kill-after-grace timer
+
+	aborting bool    // an interrupt was sent; the turn's end is expected (see abort.go)
+	abortGen uint64  // bumped when the abort ends: a stale watchdog callback is a no-op
+	watchdog stopper // kills the tree when the interrupted result does not come
 }
 
 // Adapter drives one Claude Code child per active session and delivers their
@@ -91,6 +98,7 @@ type Adapter struct {
 	idleReap      time.Duration
 	exitGrace     time.Duration
 	shutdownGrace time.Duration
+	abortGrace    time.Duration
 	afterFunc     func(time.Duration, func()) stopper
 
 	pump *pump
@@ -111,10 +119,14 @@ func New(cfg Config) *Adapter {
 	if idle <= 0 {
 		idle = defaultIdleReap
 	}
+	abort := cfg.AbortGrace
+	if abort <= 0 {
+		abort = defaultAbortGrace
+	}
 	return &Adapter{
 		mode: cfg.PermissionMode, getenv: os.Getenv, lookPath: exec.LookPath,
 		locate: defaultLocate, newSession: newStdio, pump: newPump(),
-		idleReap: idle, exitGrace: exitGrace, shutdownGrace: shutdownGrace, afterFunc: realAfterFunc,
+		idleReap: idle, exitGrace: exitGrace, shutdownGrace: shutdownGrace, abortGrace: abort, afterFunc: realAfterFunc,
 		procs: map[string]*proc{}, errs: map[string]json.RawMessage{}, perms: map[string]*perm{},
 	}
 }
@@ -196,9 +208,14 @@ func (a *Adapter) shutdown() {
 // grace ends. A child that leaves by itself keeps its real exit code.
 func (a *Adapter) endGracefully(p *proc, grace time.Duration) {
 	p.s.closeInput()
-	t := a.afterFunc(grace, p.s.kill)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.killAfterLocked(p, grace)
+}
+
+// killAfterLocked kills p when the grace runs out, unless it is gone by then.
+func (a *Adapter) killAfterLocked(p *proc, grace time.Duration) {
+	t := a.afterFunc(grace, p.s.kill)
 	select {
 	case <-p.gone:
 		t.Stop()
@@ -319,7 +336,7 @@ func (a *Adapter) claim(ctx context.Context, sid string) (*proc, error) {
 	for {
 		a.mu.Lock()
 		p := a.procs[sid]
-		if p != nil && p.retiring {
+		if p != nil && (p.retiring || p.aborting) { // an aborting child always ends: see abort.go
 			gone := p.gone
 			a.mu.Unlock()
 			select {
@@ -430,6 +447,10 @@ func (a *Adapter) finishLocked(p *proc, m Message) {
 	if p.turns == 0 {
 		return // a result nobody asked for
 	}
+	if p.aborting { // the interrupt was sent: this result ends the aborted run
+		a.abortedLocked(p, true)
+		return
+	}
 	if a.pump.size() >= maxQueuedEvents { // the consumer is stalled and this child floods
 		a.retireLocked(p, floodMessage)
 		return
@@ -501,7 +522,6 @@ func (a *Adapter) SessionErrors(_ context.Context, ids []string) (map[string]jso
 
 // Inert until their slices land.
 
-func (a *Adapter) Abort(context.Context, string) error                  { return nil }
 func (a *Adapter) Sessions(context.Context) ([]provider.Session, error) { return nil, nil }
 func (a *Adapter) Messages(context.Context, string, int) ([]provider.Message, error) {
 	return nil, provider.ErrSessionNotFound
