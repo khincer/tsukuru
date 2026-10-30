@@ -536,7 +536,8 @@ notifications (APNs/FCM) are introduced here, not earlier. Desktop stays before 
 
 ### Phase 5 — more providers
 
-Claude Code, then Codex, each behind the capability-based `Provider` interface. The
+Claude Code, behind the capability-based `Provider` interface. Codex is omitted for now
+(user decision, 2026-10-30); the rest of the plan is unchanged. The
 interface is provisional until the Claude Code adapter exists (its approval mechanism
 differs); expect one revision. Today the OpenCode adapter, the fake and (locally) the Claude Code
 adapter exist.
