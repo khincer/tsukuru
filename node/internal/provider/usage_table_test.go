@@ -27,9 +27,8 @@ func connected(t *testing.T, url string) *opencode.Adapter {
 	return a
 }
 
-// TestCapabilitiesUsageTable pins which providers claim usage. The Claude row turns true in
-// its own slice; until then its Usage is a stub. OpenCode claims it only on a 2.x server, and
-// only once Connect has probed the version.
+// TestCapabilitiesUsageTable pins which providers claim usage. Claude always does (it reads
+// the transcript); OpenCode only on a 2.x server, and only once Connect has probed the version.
 func TestCapabilitiesUsageTable(t *testing.T) {
 	oc, err := opencode.New(opencode.NewConfig("http://127.0.0.1:1", ""))
 	if err != nil {
@@ -47,7 +46,7 @@ func TestCapabilitiesUsageTable(t *testing.T) {
 		{"opencode before Connect", oc, false},
 		{"opencode v2", connected(t, v2stub.URL()), true},
 		{"opencode v1", connected(t, v1stub.URL()), false},
-		{"claude", claude.New(claude.Config{}), false},
+		{"claude", claude.New(claude.Config{}), true},
 	}
 	for _, c := range cases {
 		if got := c.p.Capabilities().Usage; got != c.want {
@@ -56,17 +55,24 @@ func TestCapabilitiesUsageTable(t *testing.T) {
 	}
 }
 
-// TestUsageStubsAreUnsupported: while the flag is off, the real adapters answer
+// TestUsageStubsAreUnsupported: while the flag is off, the real adapter answers
 // ErrUnsupported, never data and never a made-up zero.
 func TestUsageStubsAreUnsupported(t *testing.T) {
 	oc, err := opencode.New(opencode.NewConfig("http://127.0.0.1:1", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, p := range map[string]provider.Provider{"opencode": oc, "claude": claude.New(claude.Config{})} {
-		u, err := p.Usage(context.Background(), "s1")
-		if u != nil || !errors.Is(err, errors.ErrUnsupported) {
-			t.Errorf("%s: Usage = %+v, %v; want nil and ErrUnsupported", name, u, err)
-		}
+	u, err := oc.Usage(context.Background(), "s1")
+	if u != nil || !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("opencode: Usage = %+v, %v; want nil and ErrUnsupported", u, err)
+	}
+}
+
+// TestClaudeUsageUnknownSession: the Claude flag is on, so an id with no transcript is a
+// plain unknown session, not an unsupported provider.
+func TestClaudeUsageUnknownSession(t *testing.T) {
+	u, err := claude.New(claude.Config{}).Usage(context.Background(), "s1")
+	if u != nil || !errors.Is(err, provider.ErrSessionNotFound) {
+		t.Errorf("claude: Usage = %+v, %v; want nil and ErrSessionNotFound", u, err)
 	}
 }
