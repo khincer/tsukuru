@@ -66,6 +66,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "GET", prefix+"/sessions", h.sessions)
 	route(m, "GET", prefix+"/sessions/{session_id}/commands", h.sessionCommands)
 	route(m, "GET", prefix+"/sessions/{session_id}/messages", h.messages)
+	route(m, "GET", prefix+"/sessions/{session_id}/usage", h.usage)
 	route(m, "GET", prefix+"/projects/{project_id}/commands", h.projectCommands)
 	route(m, "GET", prefix+"/events", h.eventsPage)
 	route(m, "GET", prefix+"/commands/{command_id}", h.command)
@@ -790,6 +791,37 @@ func (h *handlers) messages(w http.ResponseWriter, r *http.Request) {
 		Messages  []provider.Message `json:"messages"`
 		Truncated bool               `json:"truncated"`
 	}{out, truncated})
+}
+
+// sessionUsage is the usage response: supported false means the provider cannot report usage, and
+// an absent usage on a supported provider means a known session with no data yet.
+type sessionUsage struct {
+	Supported bool            `json:"supported"`
+	Usage     *provider.Usage `json:"usage,omitempty"`
+}
+
+// usage serves what the provider reports a session has consumed. Like messages it is read-through:
+// nothing is appended to the log or kept. With the capability off the provider is not called and the
+// session is not checked. The statuses are 200, 401/403 (the chain), 404 (ErrSessionNotFound) and 502
+// (any other provider error); the store is never touched, so there is no 500. The 502 log record
+// carries no error text, because a provider error may quote a response body.
+func (h *handlers) usage(w http.ResponseWriter, r *http.Request) {
+	if !h.p.Capabilities().Usage {
+		writeJSON(w, 200, sessionUsage{})
+		return
+	}
+	u, err := h.p.Usage(r.Context(), r.PathValue("session_id"))
+	switch {
+	case errors.Is(err, provider.ErrSessionNotFound):
+		writeErr(w, 404, "not_found", "no such session")
+	case errors.Is(err, errors.ErrUnsupported):
+		writeJSON(w, 200, sessionUsage{})
+	case err != nil:
+		h.log.Error("usage failed", "method", r.Method, "path", r.URL.Path)
+		writeErr(w, 502, "provider_error", "provider call failed")
+	default:
+		writeJSON(w, 200, sessionUsage{Supported: true, Usage: u})
+	}
 }
 
 // cleanMessage forces the role and every part type into the known sets (anything else is "other" with

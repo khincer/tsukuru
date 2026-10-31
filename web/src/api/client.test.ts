@@ -429,6 +429,7 @@ describe('devices and node', () => {
           permissions_durable: true,
           transcripts: true,
           queued_prompts: true,
+          usage: true,
         },
       },
     }

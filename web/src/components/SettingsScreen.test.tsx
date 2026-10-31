@@ -6,7 +6,7 @@ import { json } from '../test/fetch'
 import { setToken } from '../token/token'
 import { SettingsScreen } from './SettingsScreen'
 
-const INFO = { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true } } }
+const INFO = { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true, usage: true } } }
 const CONFIG = {
   listen_addr: '127.0.0.1:7878',
   public_url: null as string | null,
