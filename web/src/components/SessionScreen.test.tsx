@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import type { components } from '../api/schema'
 import type { State } from '../state/reducer'
-import { json } from '../test/fetch'
+import { json, stubUsage } from '../test/fetch'
 import { approvalsFor, boot, fold, gate, one, openGate, snap, statusEvent, TOKEN } from '../test/harness'
 import { lastSocket } from '../test/mockws'
 import { App } from './App'
@@ -1352,4 +1352,48 @@ it('switching session remounts the Transcript, so the previous session talk is g
   expect(after.open).toBe(false)
   expect(screen.queryByText('belongs to s1')).toBeNull()
   expect(calls).toHaveLength(1) // closed again: nothing is read for s2 until it is opened
+})
+
+// --- the usage line in the header ------------------------------------------------------------
+
+it('the header shows the provider-reported usage under the title and directory, inside .project-head', async () => {
+  boot()
+  stubUsage(json(200, { supported: true, usage: { source: 'session_total', partial: false, input_tokens: 12345, cost_usd: 0.42 } }))
+  show({ status: statusOf('s1', 'idle') })
+  const usage = await waitFor(() => {
+    const el = document.querySelector('.project-head .usage')
+    if (!el) throw new Error('no usage line yet')
+    return el
+  })
+  expect(usage.textContent).toBe('12,345 in · $0.42 provider-reported')
+  // it belongs to the title block, below the directory
+  expect(usage.previousElementSibling).toBe(document.querySelector('.row-dir'))
+})
+
+it('a running to idle status refreshes the header usage, and a running session does not', async () => {
+  boot()
+  const calls = stubUsage(
+    json(200, { supported: true, usage: { source: 'session_total', partial: false, input_tokens: 1 } }),
+    json(200, { supported: true, usage: { source: 'session_total', partial: false, input_tokens: 2 } }),
+  )
+  const { rerender } = show({ status: statusOf('s1', 'busy') })
+  await waitFor(() => expect(document.querySelector('.usage')?.textContent).toBe('1 in'))
+  rerender(<SessionScreen {...view({ status: statusOf('s1', 'busy') })} />)
+  expect(calls).toHaveLength(1)
+  rerender(<SessionScreen {...view({ status: statusOf('s1', 'idle') })} />)
+  await waitFor(() => expect(document.querySelector('.usage')?.textContent).toBe('2 in'))
+  expect(calls).toHaveLength(2)
+})
+
+it('switching session shows nothing of the old session usage', async () => {
+  boot()
+  const calls = stubUsage(
+    json(200, { supported: true, usage: { source: 'session_total', partial: false, input_tokens: 1 } }),
+    json(200, { supported: false }),
+  )
+  const { rerender } = show({ status: statusOf('s1', 'idle') })
+  await waitFor(() => expect(document.querySelector('.usage')?.textContent).toBe('1 in'))
+  rerender(<SessionScreen {...view({ session: S2, status: statusOf('s2', 'idle') })} />)
+  expect(document.querySelector('.usage')).toBeNull()
+  await waitFor(() => expect(calls.map((c) => c.url)).toEqual(['/api/v1/sessions/s1/usage', '/api/v1/sessions/s2/usage']))
 })
