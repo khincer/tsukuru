@@ -25,7 +25,8 @@ import (
 // session (one you can afford to append a few turns to; it needs a transcript on
 // disk). The binary is TSUKURU_CLAUDE_BIN or the first `claude` on PATH, and must
 // satisfy the supported version range. The tests append a few harmless turns to
-// that session: the prompts only ask for the word "ok" and for `echo` and `sleep`.
+// that session: the prompts only ask for the word "ok" and for two `touch` commands
+// (the approved one leaves tsukuru-live-ok.txt in the session's directory).
 //
 // Hygiene: no failure message carries an env value, a prompt, transcript text, an
 // event payload or the child's stderr; every message is fixed text.
