@@ -58,11 +58,13 @@ var hostSessionVars = map[string]bool{
 var hostSettingVars = map[string]bool{"CLAUDE_PID": true, "AI_AGENT": true, "CLAUDE_EFFORT": true}
 
 // nestedKeep lists the CLAUDE_CODE_* user settings that pass even inside a host:
-// provider selection, auth skipping, output size and the DISABLE_* switches.
+// provider selection, the token login (`claude setup-token`), auth skipping,
+// output size and the DISABLE_* switches.
 func nestedKeep(name string) bool {
 	const skip = "CLAUDE_CODE_SKIP_"
 	switch name {
-	case "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_MAX_OUTPUT_TOKENS":
+	case "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+		"CLAUDE_CODE_OAUTH_TOKEN":
 		return true
 	}
 	return strings.HasPrefix(name, "CLAUDE_CODE_DISABLE_") ||
