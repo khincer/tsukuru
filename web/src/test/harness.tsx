@@ -1,7 +1,7 @@
 import { act } from '@testing-library/react'
 import { vi } from 'vitest'
 import type { components } from '../api/schema'
-import { json, type Call } from './fetch'
+import { answerUsage, json, type Call } from './fetch'
 import { stubWebSocket, type MockWebSocket } from './mockws'
 import { setToken } from '../token/token'
 
@@ -46,6 +46,8 @@ export function stubQueuedFetch(...items: Array<Response | Gate | Error>): Call[
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init: RequestInit = {}) => {
+      const usage = answerUsage(url, init)
+      if (usage) return usage
       calls.push({
         url,
         method: init.method ?? 'GET',

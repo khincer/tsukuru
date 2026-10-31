@@ -275,6 +275,12 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* Provider-reported usage: metadata, so it stays muted and small; figures line up when they change. */
+.usage {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 /* A glyph beside the word, never colour on its own. Exactly two things earn the accent: an agent
    working, and an approval waiting on the operator. Everything else stays muted. */
 .badge {

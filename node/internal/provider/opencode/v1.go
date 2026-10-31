@@ -57,6 +57,11 @@ func (v1) messages(context.Context, string, int) ([]provider.Message, error) {
 	return nil, fmt.Errorf("opencode: messages: %w", errors.ErrUnsupported)
 }
 
+// usage is unsupported on 1.x: no session total is read, and no request is made.
+func (v1) usage(context.Context, string) (*provider.Usage, error) {
+	return nil, fmt.Errorf("opencode: usage: %w", errors.ErrUnsupported)
+}
+
 func (v v1) createSession(ctx context.Context, rules []Rule) (string, error) {
 	return v.CreateSession(ctx, rules)
 }

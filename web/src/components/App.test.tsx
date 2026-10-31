@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { StrictMode } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError } from '../api/client'
-import { json } from '../test/fetch'
+import { json, stubUsage } from '../test/fetch'
 import {
   approvalsFor,
   boot,
@@ -1221,7 +1221,7 @@ it('renders Settings while the sessions snapshot is still pending, with no Loadi
     'fetch',
     vi.fn(async (url: string) => {
       calls.push(url)
-      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true } } })
+      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true, usage: true } } })
       if (url === '/api/v1/node/config') return json(200, NODE_CONFIG)
       if (url === '/api/v1/auth/devices')
         return json(200, [
@@ -1259,7 +1259,7 @@ function stubSettingsApp(del: Response | Promise<Response>) {
       calls.push([method, url])
       if (method === 'DELETE') return del
       if (url === '/api/v1/auth/devices') return json(200, devices)
-      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true } } })
+      if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true, usage: true } } })
       if (url === '/api/v1/node/config') return json(200, NODE_CONFIG)
       if (url === '/api/v1/sessions') return sessionsRes(0)
       return approvalsRes(0)
@@ -1301,4 +1301,16 @@ it('while the current device is being revoked, every Revoke and the bar Sign out
   expect(screen.getByRole('button', { name: /sign out/i })).toBeDisabled()
   await openGate(() => revoke.open())
   await screen.findByLabelText(PROMPT)
+})
+
+it('the sessions list never reads usage: the line lives in the session header only', async () => {
+  boot(snap(0, [one(), one({ id: 's2', title: 'billing work' })]), approvalsRes(0))
+  const usageCalls = stubUsage()
+  history.replaceState(null, '', '/#/projects/p1')
+  render(<App />)
+
+  expect(await screen.findByText('i18n work')).toBeInTheDocument()
+  expect(screen.getByText('billing work')).toBeInTheDocument()
+  await act(async () => {})
+  expect(usageCalls).toHaveLength(0)
 })

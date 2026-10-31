@@ -161,6 +161,26 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
+  /api/v1/sessions/{session_id}/usage:
+    get:
+      operationId: getSessionUsage
+      summary: What the provider reports a session has consumed, read through
+      description: >-
+        A read-through: the node asks the provider on every request and stores nothing, so it appends
+        nothing to the event log. The body never carries prompt, transcript or tool text. A provider that
+        cannot report usage answers 200 with supported false (the provider is not asked, and the session
+        is not checked). A known session with no data yet answers supported true and no usage. A session
+        the provider does not know is 404. Any other provider failure is 502 with a fixed message, never
+        the provider text. This route never answers 500.
+      security: [{bearer: []}]
+      parameters:
+        - {name: session_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200': {description: The usage the provider reports, or supported false, content: {application/json: {schema: {$ref: '#/components/schemas/SessionUsage'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
   /api/v1/sessions/{session_id}/prompt:
     post:
       operationId: promptSession
@@ -429,13 +449,14 @@ components:
       type: object
       additionalProperties: false
       description: What the provider can do; the Node reads these to choose its recovery rule
-      required: [start_session, always_reply, permissions_durable, transcripts, queued_prompts]
+      required: [start_session, always_reply, permissions_durable, transcripts, queued_prompts, usage]
       properties:
         start_session: {type: boolean, description: Can create a new session}
         always_reply: {type: boolean, description: Accepts a reply other than once or reject}
         permissions_durable: {type: boolean, description: Pending permissions survive a Node restart}
         transcripts: {type: boolean, description: Messages returns real history}
         queued_prompts: {type: boolean, description: "A prompt sent to a busy session is queued, not refused"}
+        usage: {type: boolean, description: Usage returns provider-reported consumption}
     GitChangedFile:
       type: object
       additionalProperties: false
@@ -586,6 +607,34 @@ components:
           description: The newest messages, oldest first; never null.
           items: {$ref: '#/components/schemas/Message'}
         truncated: {type: boolean, description: 'True when older messages exist or a part of a message was cut'}
+    SessionUsage:
+      type: object
+      additionalProperties: false
+      required: [supported]
+      properties:
+        supported: {type: boolean, description: False when the provider cannot report usage}
+        usage:
+          $ref: '#/components/schemas/Usage'
+    Usage:
+      type: object
+      additionalProperties: false
+      description: >-
+        What the provider reports a session has consumed, as reported and not a bill. A token or cost
+        field is absent when the provider did not report it; a reported 0 is present and is never
+        the same as absent.
+      required: [source, partial]
+      properties:
+        source:
+          type: string
+          enum: [session_total, message_sum]
+          description: Whether the provider reported a session total or the sum of its messages
+        input_tokens: {type: integer, minimum: 0}
+        output_tokens: {type: integer, minimum: 0}
+        reasoning_tokens: {type: integer, minimum: 0}
+        cache_read_tokens: {type: integer, minimum: 0}
+        cache_write_tokens: {type: integer, minimum: 0}
+        cost_usd: {type: number, minimum: 0, description: The provider-reported cost in US dollars}
+        partial: {type: boolean, description: True when the cost is a lower bound because some model costs were unknown}
     Message:
       type: object
       additionalProperties: false

@@ -6,6 +6,7 @@ import type { State } from '../state/reducer'
 import { parseDiff, unquotePath, type DiffFile, type DiffLine } from '../state/diff'
 import { commandTraces, TERMINAL, type Trace } from '../state/trace'
 import { GLYPH, StatusBadge } from './ProjectScreens'
+import { SessionUsage } from './SessionUsage'
 import { Transcript } from './Transcript'
 import { errorText } from './ui'
 
@@ -72,6 +73,7 @@ export function SessionScreen({ session, events, status, commands, approvals, re
         <div className="row-link">
           <h2 className="project-name">{session.title}</h2>
           <span className="row-dir">{session.directory}</span>
+          <SessionUsage sessionId={session.id} state={status[session.id]?.value} />
         </div>
         {/* An empty project_id cannot round-trip through a hash, so that row gets no way back. */}
         {session.project_id ? (

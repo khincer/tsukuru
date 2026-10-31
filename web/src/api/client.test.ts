@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { json, stubFetch } from '../test/fetch'
 import { getId, getToken, setCredential, setToken, subscribe } from '../token/token'
-import { api, ApiError, type MessagesResponse, type NodeInfo } from './client'
+import { api, ApiError, type MessagesResponse, type NodeInfo, type SessionUsage } from './client'
 
 const T = 'tok-SECRET_123'
 const envelope = (status: number, code: string, message: string) => json(status, { error: { code, message } })
@@ -150,6 +150,41 @@ describe('requests', () => {
     expect(e).toBeInstanceOf(ApiError)
     expect([e.status, e.code]).toEqual([502, 'provider_error'])
     expect(e.message).not.toContain(T)
+  })
+
+  it('usage reads one session: GET, encoded id, no key, token only in the Authorization header', async () => {
+    const body = { supported: true, usage: { source: 'session_total', input_tokens: 5, partial: false } }
+    const calls = stubFetch(json(200, body))
+    const res: SessionUsage = await api.usage('a/b c')
+    expect(res).toEqual(body)
+    expect([calls[0]?.method, calls[0]?.url, calls[0]?.body]).toEqual([
+      'GET',
+      '/api/v1/sessions/a%2Fb%20c/usage',
+      null,
+    ])
+    expect(calls[0]?.headers.has('Idempotency-Key')).toBe(false)
+    expect(calls[0]?.headers.get('Authorization')).toBe(`Bearer ${T}`)
+    expect(calls[0]?.url).not.toContain(T)
+    expect([...calls[0]!.headers.values()].filter((v) => v.includes(T))).toHaveLength(1)
+  })
+
+  it.each([
+    [404, 'not_found', 'no such session'],
+    [502, 'provider_error', 'provider call failed'],
+  ])('usage maps a %d to a thrown ApiError that echoes no body and no token', async (status, code, message) => {
+    stubFetch(envelope(status, code, message))
+    const e = await caught(api.usage('s1'))
+    expect(e).toBeInstanceOf(ApiError)
+    expect([e.status, e.code]).toEqual([status, code])
+    expect(e.message).not.toContain(T)
+  })
+
+  it('usage with an HTML error page is a generic ApiError, never the page', async () => {
+    stubFetch(new Response('<html>SECRET page</html>', { status: 502 }))
+    const e = await caught(api.usage('s1'))
+    expect(e).toBeInstanceOf(ApiError)
+    expect(e.status).toBe(502)
+    expect(e.message).not.toContain('SECRET')
   })
 
   it('gitStatus surfaces the not_git_repo answer as data, not an error', async () => {
@@ -429,6 +464,7 @@ describe('devices and node', () => {
           permissions_durable: true,
           transcripts: true,
           queued_prompts: true,
+          usage: true,
         },
       },
     }

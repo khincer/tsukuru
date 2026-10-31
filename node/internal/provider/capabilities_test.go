@@ -10,7 +10,7 @@ func TestCapabilitiesJSONTags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"start_session":true,"always_reply":false,"permissions_durable":true,"transcripts":false,"queued_prompts":true}`
+	want := `{"start_session":true,"always_reply":false,"permissions_durable":true,"transcripts":false,"queued_prompts":true,"usage":false}`
 	if string(b) != want {
 		t.Fatalf("json = %s, want %s", b, want)
 	}
