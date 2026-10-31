@@ -278,6 +278,16 @@ func Run(ctx context.Context, o Options) int {
 	if err != nil {
 		return refuse(err)
 	}
+	// What /node/config reports of the provider's settings: only the selected provider's.
+	var claudeMode, openCodeURL string
+	switch providerName {
+	case "claude":
+		if claudeMode, err = config.ClaudePermissionMode(); err != nil {
+			return refuse(err)
+		}
+	case "opencode":
+		openCodeURL = config.OpenCodeURL() // api serves its origin only
+	}
 	// newProvider validates the claude permission mode (and only for claude), so a bad value
 	// is refused here too, before the store opens.
 	p, err := newProvider()
@@ -394,7 +404,8 @@ func Run(ctx context.Context, o Options) int {
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
 	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, PublicOrigin: public, Web: webTree, Log: log,
-		NodeID: nodeID, Version: nodeVersion, StartedAt: startedAt, ProviderName: providerName, Creds: creds}, svc, st, p)
+		NodeID: nodeID, Version: nodeVersion, StartedAt: startedAt, ProviderName: providerName, Creds: creds,
+		ListenAddr: l.Addr().String(), WebEmbedded: o.Web != nil, ClaudePermissionMode: claudeMode, OpenCodeURL: openCodeURL}, svc, st, p)
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
