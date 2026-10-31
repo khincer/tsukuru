@@ -98,7 +98,7 @@ func (s *Service) AddSecret(sec string) {
 }
 
 // setAfterRecoveryCommit installs the per-command recovery hook. It is unexported and
-// never called in production. cmd/tsukuru's test drives it with go:linkname, because a
+// never called in production. nodeapp's test drives it with go:linkname, because a
 // _test.go file here is not part of what an importer links against and so cannot carry
 // the hook to that package.
 func setAfterRecoveryCommit(s *Service, f func()) { s.afterRecoveryCommit = f }

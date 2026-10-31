@@ -1,4 +1,4 @@
-package main
+package nodeapp
 
 import (
 	"context"
@@ -1384,7 +1384,7 @@ func TestRunShutdownWithOpenWS(t *testing.T) {
 }
 
 func TestCIWorkflowPresent(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join("..", "..", "..", ".github", "workflows", "ci.yml"))
+	b, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
