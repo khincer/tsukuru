@@ -65,8 +65,20 @@ func (a window) Focus()               { a.w.Focus() }
 func (a window) Restore()             { a.w.Restore() }
 func (a window) SetTitle(t string)    { a.w.SetTitle(t) }
 
+// wire connects the real dialog and the real WebView2 detection to the shell.
+// The headless core never shows a dialog on its own.
+func wire(sh *shell.Shell) {
+	sh.Alert = alert
+	sh.WebView2 = webview2Installed
+}
+
 func main() {
 	sh := shell.New()
+	wire(sh)
+	// No WebView2 runtime: say so and leave before Wails or the Node start.
+	if exit, ok := sh.Preflight(); !ok {
+		os.Exit(exit)
+	}
 	// A second launch exits inside application.New, before the Node starts.
 	app := application.New(appOptions(sh))
 	win := app.Window.NewWithOptions(windowOptions())
