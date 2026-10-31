@@ -10,6 +10,7 @@ export type GitStatus = Schemas['GitStatus']
 export type MessagesResponse = Schemas['MessagesResponse']
 export type Device = Schemas['Device']
 export type NodeInfo = Schemas['NodeInfo']
+export type NodeConfig = Schemas['NodeConfig']
 
 // status 0 / code 'network' when fetch rejects; a body that is not the error envelope is `http_<status>`.
 export class ApiError extends Error {
@@ -97,6 +98,8 @@ export const api = {
     read<Schemas['ExchangeResult']>(await request('/auth/exchange', { method: 'POST', body: { code }, token: '' })),
   devices: async () => read<Device[]>(await request('/auth/devices')),
   node: async () => read<NodeInfo>(await request('/node')),
+  // read-only: the Node's configuration comes only from its environment, never from a client
+  nodeConfig: async () => read<NodeConfig>(await request('/node/config')),
   // 401/404 mean the device is already gone: the caller wanted it revoked, so that is success.
   // The credential is passed explicitly so a 401 does not clear the store: signOut clears after its message.
   revoke: async (id: string) => {

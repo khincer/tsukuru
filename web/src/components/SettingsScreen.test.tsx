@@ -7,6 +7,15 @@ import { setToken } from '../token/token'
 import { SettingsScreen } from './SettingsScreen'
 
 const INFO = { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true } } }
+const CONFIG = {
+  listen_addr: '127.0.0.1:7878',
+  public_url: null as string | null,
+  allowed_origins: [] as string[],
+  static_token: false,
+  web_client: 'none',
+  claude_permission_mode: null as string | null,
+  opencode_url: null as string | null,
+}
 
 beforeEach(() => setToken(TOKEN))
 afterEach(() => {
@@ -30,10 +39,14 @@ const local = (ts: string) => new Date(ts).toLocaleString(undefined, { dateStyle
 // has happened the list read answers with `afterDelete`, like the Node would.
 interface Opts {
   node?: Response | Promise<Response>
+  config?: Response | Promise<Response>
   del?: (id: string) => Response | Promise<Response>
   afterDelete?: Dev[]
 }
-function stubApi(devices: Dev[] | Response | Promise<Response>, { node = json(200, INFO), del, afterDelete }: Opts = {}) {
+function stubApi(
+  devices: Dev[] | Response | Promise<Response>,
+  { node = json(200, INFO), config = json(200, CONFIG), del, afterDelete }: Opts = {},
+) {
   const calls: Array<[string, string]> = []
   let deleted = false
   vi.stubGlobal(
@@ -42,6 +55,7 @@ function stubApi(devices: Dev[] | Response | Promise<Response>, { node = json(20
       const method = init.method ?? 'GET'
       calls.push([method, url])
       if (url === '/api/v1/node') return node
+      if (url === '/api/v1/node/config') return config
       if (url === '/api/v1/auth/devices' && method === 'GET') {
         const list = deleted && afterDelete ? afterDelete : devices
         return Array.isArray(list) ? json(200, list) : list
@@ -108,6 +122,66 @@ it('a node failure does not stop the Devices region from mounting', async () => 
   show()
   expect(await screen.findByRole('alert')).toHaveTextContent('node exploded')
   expect(screen.getByRole('heading', { level: 3, name: 'Devices' })).toBeInTheDocument()
+})
+
+// The term a <dt> names, read as the text of the <dd> that follows it.
+const term = (card: HTMLElement, name: string) => within(card).getByText(name, { selector: 'dt' }).nextElementSibling?.textContent
+
+it('shows the effective configuration of an OpenCode Node as text', async () => {
+  const calls = stubApi([], {
+    config: json(200, {
+      ...CONFIG,
+      public_url: 'https://box.ts.net',
+      allowed_origins: ['http://app.example:5173', 'http://other.example:3000'],
+      static_token: true,
+      web_client: 'directory',
+      opencode_url: 'http://127.0.0.1:4096',
+    }),
+  })
+  show()
+  const card = nodeCard()
+  await within(card).findByText('127.0.0.1:7878')
+  expect(term(card, 'Listen address')).toBe('127.0.0.1:7878')
+  expect(term(card, 'Public URL')).toBe('https://box.ts.net')
+  expect(term(card, 'Allowed origins')).toBe('http://app.example:5173, http://other.example:3000')
+  expect(term(card, 'Static token')).toBe('Set')
+  expect(term(card, 'Web client')).toBe('Directory')
+  expect(term(card, 'OpenCode URL')).toBe('http://127.0.0.1:4096')
+  expect(within(card).queryByText('Permission mode')).toBeNull()
+  expect(calls).toContainEqual(['GET', '/api/v1/node/config'])
+})
+
+it('shows the Claude permission mode, and what is unset as "Not set" or "None"', async () => {
+  stubApi([], { config: json(200, { ...CONFIG, claude_permission_mode: 'acceptEdits', web_client: 'embedded' }) })
+  show()
+  const card = nodeCard()
+  await within(card).findByText('127.0.0.1:7878')
+  expect(term(card, 'Permission mode')).toBe('acceptEdits')
+  expect(term(card, 'Public URL')).toBe('Not set')
+  expect(term(card, 'Allowed origins')).toBe('None')
+  expect(term(card, 'Static token')).toBe('Not set')
+  expect(term(card, 'Web client')).toBe('Embedded')
+  expect(within(card).queryByText('OpenCode URL')).toBeNull()
+})
+
+it('renders only the allowlisted fields, as text: an extra secret key never reaches the DOM', async () => {
+  const sentinel = 'S3NT1NELs3cr3t'
+  stubApi([], {
+    config: json(200, { ...CONFIG, public_url: '<b>x</b>', token: sentinel, opencode_password: sentinel, env: { ANTHROPIC_API_KEY: sentinel } }),
+  })
+  show()
+  const card = nodeCard()
+  expect(await within(card).findByText('<b>x</b>')).toBeInTheDocument()
+  expect(card.querySelector('b')).toBeNull()
+  // the serialized DOM covers text and every attribute
+  expect(new XMLSerializer().serializeToString(document.body)).not.toContain(sentinel)
+})
+
+it('a config failure shows its error text and keeps the node identity', async () => {
+  stubApi([], { config: json(500, { error: { code: 'internal', message: 'config exploded' } }) })
+  show()
+  expect(await within(nodeCard()).findByRole('alert')).toHaveTextContent('config exploded')
+  expect(within(nodeCard()).getByText('node-abc')).toBeInTheDocument()
 })
 
 const devicesRegion = () => screen.getByRole('heading', { level: 3, name: 'Devices' }).parentElement as HTMLElement
@@ -243,7 +317,7 @@ it('Confirm sends one DELETE then refetches: the device is muted, last, and "Rev
   await u.click(btn(rowOf('device B'), 'Confirm'))
   expect(await screen.findByText(`Revoked ${local(revokedB)}`)).toBeInTheDocument()
   expect(screen.getByRole('status')).toHaveTextContent('Revoked.')
-  expect(calls.filter(([, url]) => url !== '/api/v1/node').slice(1)).toEqual([
+  expect(calls.filter(([, url]) => !url.startsWith('/api/v1/node')).slice(1)).toEqual([
     ['DELETE', '/api/v1/auth/devices/B'],
     ['GET', '/api/v1/auth/devices'],
   ])
@@ -296,6 +370,7 @@ it('a failed refetch after a revoke keeps the old list and shows the error text'
     vi.fn(async (url: string, init: RequestInit = {}) => {
       const method = init.method ?? 'GET'
       if (url === '/api/v1/node') return json(200, INFO)
+      if (url === '/api/v1/node/config') return json(200, CONFIG)
       if (url === '/api/v1/auth/devices' && method === 'GET')
         return deleted
           ? json(500, { error: { code: 'internal', message: 'list exploded' } })
