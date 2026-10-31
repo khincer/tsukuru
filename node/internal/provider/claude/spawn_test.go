@@ -245,7 +245,7 @@ func TestChildEnvDropsHostSessionVars(t *testing.T) {
 	for _, n := range hostSessionNames {
 		in = append(in, n+"=v", strings.ToLower(n)+"=v")
 	}
-	passes := []string{"CLAUDE_CONFIG_DIR=/c", "ANTHROPIC_API_KEY=k", "CLAUDE_CODE_OAUTH_TOKEN=t", "CLAUDE_CODE_USE_BEDROCK=1", "PATH=/bin", "HOME=/h"}
+	passes := []string{"CLAUDE_CONFIG_DIR=/c", "ANTHROPIC_API_KEY=k", "CLAUDE_CODE_USE_BEDROCK=1", "PATH=/bin", "HOME=/h"}
 	got := childEnv(append(in, passes...))
 	if !reflect.DeepEqual(got, passes) {
 		t.Fatalf("childEnv = %q, want only %q", got, passes)
@@ -269,6 +269,59 @@ func TestChildEnvDropsHostSessionVars(t *testing.T) {
 			t.Errorf("CLAUDE_CONFIG_DIR must pass: %v", names)
 		}
 	})
+}
+
+// The user settings that pass even inside a Claude host.
+var nestedKeeps = []string{"CLAUDE_CODE_USE_BEDROCK=1", "claude_code_use_vertex=1", "CLAUDE_CODE_USE_FOUNDRY=1",
+	"CLAUDE_CODE_SKIP_BEDROCK_AUTH=1", "Claude_Code_Skip_Vertex_Auth=1", "CLAUDE_CODE_MAX_OUTPUT_TOKENS=8000",
+	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "claude_code_disable_terminal_title=1",
+	"ANTHROPIC_API_KEY=k", "ANTHROPIC_BASE_URL=u", "anthropic_model=m", "CLAUDE_CONFIG_DIR=/c", "PATH=/bin"}
+
+// Host settings a Claude desktop host was seen passing (names only), plus the
+// extra names of the nested rule.
+var nestedDrops = []string{"CLAUDE_CODE_OAUTH_SCOPES=v", "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH=v",
+	"CLAUDE_CODE_ACCOUNT_UUID=v", "claude_code_user_email=v", "CLAUDE_CODE_EXECPATH=v", "CLAUDE_CODE_SIMPLE=v",
+	"CLAUDE_CODE_FUTURE_HOST_NAME=v", "CLAUDE_CODE_SKIP_AUTH=v", "CLAUDE_AGENT_SDK_VERSION=v",
+	"claude_agent_sdk_mcp_no_prefix=v", "CLAUDE_PID=v", "AI_AGENT=v", "Claude_Effort=v"}
+
+func TestChildEnvNestedDropsHostSettingsKeepsUserSettings(t *testing.T) {
+	in := append(append([]string{"ClaudeCode=1"}, nestedDrops...), nestedKeeps...)
+	if got := childEnv(in); !reflect.DeepEqual(got, nestedKeeps) {
+		t.Fatalf("nested childEnv = %q\nwant %q", got, nestedKeeps)
+	}
+	t.Run("the stub sees none of them", func(t *testing.T) {
+		t.Setenv("CLAUDECODE", "1")
+		t.Setenv("CLAUDE_CODE_FUTURE_HOST_NAME", envSecret)
+		t.Setenv("CLAUDE_AGENT_SDK_VERSION", envSecret)
+		t.Setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+		s, logPath := spawnStub(t, ccstub.Script{Steps: []ccstub.Step{ccstub.Exit(0)}})
+		waitExit(t, s)
+		names := readLog(t, logPath).EnvNames
+		for _, n := range names {
+			if u := strings.ToUpper(n); u == "CLAUDE_CODE_FUTURE_HOST_NAME" || u == "CLAUDE_AGENT_SDK_VERSION" {
+				t.Errorf("the child inherited host setting %s", n)
+			}
+		}
+		if indexOf(names, "CLAUDE_CODE_USE_BEDROCK") < 0 {
+			t.Errorf("CLAUDE_CODE_USE_BEDROCK must pass: %v", names)
+		}
+	})
+}
+
+func TestChildEnvNotNestedLeavesClaudeSettingsAlone(t *testing.T) {
+	// Without CLAUDECODE the Node runs from a terminal: only the TSUKURU_* names and
+	// the fixed host-session list (CLAUDE_PID among them) are dropped.
+	in := append(append([]string(nil), nestedDrops...), nestedKeeps...)
+	in = append(in, "CLAUDE_CODE_OAUTH_TOKEN=t")
+	var want []string
+	for _, kv := range in {
+		if !strings.EqualFold(kv, "CLAUDE_PID=v") {
+			want = append(want, kv)
+		}
+	}
+	if got := childEnv(in); !reflect.DeepEqual(got, want) {
+		t.Fatalf("childEnv = %q\nwant %q", got, want)
+	}
 }
 
 // TestStubActivatesThroughChildEnvFilter (n1): the stub's CCSTUB_* names are not TSUKURU_* and survive.
@@ -301,6 +354,8 @@ func TestChildEnvNamesAndValuesNeverLogged(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", envSecret)
 	t.Setenv("TSUKURU_TOKEN", envSecret)
 	t.Setenv("CLAUDE_CODE_SESSION_ID", envSecret)
+	t.Setenv("CLAUDECODE", "1") // nested: the prefix rule runs too
+	t.Setenv("CLAUDE_CODE_FUTURE_HOST_NAME", envSecret)
 	var errTexts []string
 
 	// A child that fails to start, one that exits non-zero, one whose write times out.
@@ -311,7 +366,7 @@ func TestChildEnvNamesAndValuesNeverLogged(t *testing.T) {
 	errTexts = append(errTexts, errString(s.sendUser(context.Background(), "p")))
 
 	all := logBuf.String() + strings.Join(errTexts, "\n")
-	for _, leak := range []string{envSecret, "ANTHROPIC_API_KEY", "TSUKURU_TOKEN", "CLAUDE_CODE_SESSION_ID", "no-such-claude"} {
+	for _, leak := range []string{envSecret, "ANTHROPIC_API_KEY", "TSUKURU_TOKEN", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_FUTURE_HOST_NAME", "no-such-claude"} {
 		if strings.Contains(all, leak) {
 			t.Errorf("%q leaked into a log line or error: %q", leak, all)
 		}
