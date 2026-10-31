@@ -153,15 +153,29 @@ func TestMessagesUnknownEntryAndPartSkippedOrOther(t *testing.T) {
 			text("kept")),
 	)
 	got := getMessages(t, s, 10)
-	want := []string{"other[]", "user[text:question]", "assistant[other:|other:|text:kept]"}
+	want := []string{"user[text:question]", "assistant[other:|other:|text:kept]"}
 	if !reflect.DeepEqual(shape(got), want) {
 		t.Fatalf("shape = %v\nwant    %v", shape(got), want)
 	}
 	if b, _ := json.Marshal(got); strings.Contains(string(b), "must-not-leak") {
 		t.Fatalf("an unknown part carries a payload: %s", b)
 	}
-	if got[0].Parts == nil {
-		t.Fatalf("a payload-less message has nil Parts; want an empty list")
+}
+
+func TestMessagesSystemEntriesSkippedAndUseNoLimitSlot(t *testing.T) {
+	// A system entry has nothing to show, so it is skipped (spec: "role other, no
+	// payload, or skipped") and never takes a slot of the newest-limit window.
+	s, _ := msgRoot(t,
+		userLine(t, "u1", 1, "first", nil),
+		typed(t, "system"),
+		asstLine(t, "m1", "a1", 2, text("answer")),
+		jsonLine(t, map[string]any{"type": "system", "sessionId": fxA, "uuid": "u-system-2", "subtype": "turn_duration"}),
+	)
+	if got := shape(getMessages(t, s, 10)); !reflect.DeepEqual(got, []string{"user[text:first]", "assistant[text:answer]"}) {
+		t.Fatalf("shape = %v; want the system entries skipped", got)
+	}
+	if got := shape(getMessages(t, s, 2)); !reflect.DeepEqual(got, []string{"user[text:first]", "assistant[text:answer]"}) {
+		t.Fatalf("window of 2 = %v; want both real messages, no slot used by a system entry", got)
 	}
 }
 
