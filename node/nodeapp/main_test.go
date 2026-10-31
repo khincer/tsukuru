@@ -1395,7 +1395,9 @@ func TestCIWorkflowPresent(t *testing.T) {
 			Cache        string `yaml:"cache"`
 			CacheDepPath string `yaml:"cache-dependency-path"`
 		} `yaml:"with"`
-		Run string `yaml:"run"`
+		Run string            `yaml:"run"`
+		Dir string            `yaml:"working-directory"`
+		Env map[string]string `yaml:"env"`
 	}
 	var wf struct {
 		Jobs map[string]struct {
@@ -1428,9 +1430,25 @@ func TestCIWorkflowPresent(t *testing.T) {
 			"npm run build",
 			"npm run test:dist",
 		}, false},
+		// The desktop app: web build -> embedded copy -> Go checks -> windowed production build. No -race (cgo).
+		"desktop-windows": {"windows-latest", "desktop", []string{"actions/checkout", "actions/setup-node", "actions/setup-go"}, []string{
+			"go vet ./...", "gofmt -l .", "go test -count=1 ./...", "go mod tidy -diff",
+			"go build -tags production -ldflags \"-H windowsgui\" ./...",
+			"npm ci", "npm run build", "build.ps1 -SkipWeb -SkipExe",
+		}, nil, false},
 	}
 	if len(wf.Jobs) != len(want) {
-		t.Fatalf("%d jobs, want exactly go-ubuntu, go-windows and web", len(wf.Jobs))
+		t.Fatalf("%d jobs, want exactly go-ubuntu, go-windows, web and desktop-windows", len(wf.Jobs))
+	}
+	if d, ok := wf.Jobs["desktop-windows"]; ok { // the web steps run in web/, the production build runs without cgo
+		for _, s := range d.Steps {
+			if strings.HasPrefix(s.Run, "npm ") && s.Dir != "web" {
+				t.Errorf("desktop-windows: %q runs in %q, want web", s.Run, s.Dir)
+			}
+			if strings.Contains(s.Run, "-tags production") && s.Env["CGO_ENABLED"] != "0" {
+				t.Errorf("desktop-windows: production build has CGO_ENABLED %q, want 0", s.Env["CGO_ENABLED"])
+			}
+		}
 	}
 	for name, w := range want {
 		job, ok := wf.Jobs[name]
