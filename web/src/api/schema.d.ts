@@ -235,6 +235,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/node/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The non-secret settings this Node was started with, read-only
+         * @description A fixed allowlist read from the environment of whoever started the Node; no request can change it. Never a dump of the environment: no token, password, credential or filesystem path is returned, and a secret appears at most as a boolean saying it is set.
+         */
+        get: operations["getNodeConfig"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ws": {
         parameters: {
             query?: never;
@@ -350,6 +370,29 @@ export interface components {
             /** Format: date-time */
             started_at: string;
             provider: components["schemas"]["ProviderInfo"];
+        };
+        /** @description The Node's effective configuration. Carries no secret, credential or filesystem path. */
+        NodeConfig: {
+            /** @description The loopback address the API is bound to */
+            listen_addr: string;
+            /** @description TSUKURU_PUBLIC_URL, the https origin a reverse proxy serves; null when unset */
+            public_url: string | null;
+            /** @description TSUKURU_ALLOWED_ORIGINS, the extra browser origins accepted */
+            allowed_origins: string[];
+            /** @description Whether TSUKURU_TOKEN is set; the token itself is never returned */
+            static_token: boolean;
+            /**
+             * @description Where the served web client comes from
+             * @enum {string}
+             */
+            web_client: "embedded" | "directory" | "none";
+            /**
+             * @description The Claude permission mode; null unless the provider is claude
+             * @enum {string|null}
+             */
+            claude_permission_mode: "default" | "acceptEdits" | null;
+            /** @description The OpenCode server as scheme://host only; null unless the provider is opencode */
+            opencode_url: string | null;
         };
         /** @description The agent provider this Node runs. Carries no credential, path or backend version. */
         ProviderInfo: {
@@ -999,6 +1042,29 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NodeInfo"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    getNodeConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The effective configuration */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeConfig"];
                 };
             };
             401: components["responses"]["Error"];

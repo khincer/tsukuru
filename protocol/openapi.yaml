@@ -254,6 +254,20 @@ paths:
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+  /api/v1/node/config:
+    get:
+      operationId: getNodeConfig
+      summary: The non-secret settings this Node was started with, read-only
+      description: >-
+        A fixed allowlist read from the environment of whoever started the Node; no request can change it.
+        Never a dump of the environment: no token, password, credential or filesystem path is returned,
+        and a secret appears at most as a boolean saying it is set.
+      security: [{bearer: []}]
+      responses:
+        '200': {description: The effective configuration, content: {application/json: {schema: {$ref: '#/components/schemas/NodeConfig'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
   /api/v1/ws:
     get:
       operationId: streamEvents
@@ -390,6 +404,19 @@ components:
         version: {type: string, minLength: 1}
         started_at: {type: string, format: date-time}
         provider: {$ref: '#/components/schemas/ProviderInfo'}
+    NodeConfig:
+      type: object
+      additionalProperties: false
+      description: The Node's effective configuration. Carries no secret, credential or filesystem path.
+      required: [listen_addr, public_url, allowed_origins, static_token, web_client, claude_permission_mode, opencode_url]
+      properties:
+        listen_addr: {type: string, minLength: 1, description: The loopback address the API is bound to}
+        public_url: {type: [string, 'null'], description: 'TSUKURU_PUBLIC_URL, the https origin a reverse proxy serves; null when unset'}
+        allowed_origins: {type: array, items: {type: string, minLength: 1}, description: 'TSUKURU_ALLOWED_ORIGINS, the extra browser origins accepted'}
+        static_token: {type: boolean, description: Whether TSUKURU_TOKEN is set; the token itself is never returned}
+        web_client: {type: string, enum: [embedded, directory, none], description: Where the served web client comes from}
+        claude_permission_mode: {type: [string, 'null'], enum: [default, acceptEdits, null], description: The Claude permission mode; null unless the provider is claude}
+        opencode_url: {type: [string, 'null'], description: 'The OpenCode server as scheme://host only; null unless the provider is opencode'}
     ProviderInfo:
       type: object
       additionalProperties: false

@@ -58,6 +58,8 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	h := newHandlers(c, svc, st, p)
 	m := newMux()
 	route(m, "GET", prefix+"/node", h.node)
+	nc := nodeConfigOf(c)
+	route(m, "GET", prefix+"/node/config", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, nc) })
 	route(m, "GET", prefix+"/ws", h.ws)
 	route(m, "GET", prefix+"/approvals", h.approvals)
 	route(m, "POST", prefix+"/approvals/{permission_id}/reply", h.reply)
@@ -98,6 +100,55 @@ func (h *handlers) node(w http.ResponseWriter, r *http.Request) {
 		"node_id": h.nodeID, "version": h.version, "started_at": h.started.UTC().Format(time.RFC3339),
 		"provider": map[string]any{"name": h.provider, "capabilities": h.p.Capabilities()},
 	})
+}
+
+// nodeConfig is what GET /node/config reports: a fixed allowlist of non-secret settings the
+// Node was started with, never a dump of the environment. A secret appears at most as a
+// boolean saying it is set. It is built once: configuration never changes while serving.
+type nodeConfig struct {
+	ListenAddr           string   `json:"listen_addr"`
+	PublicURL            *string  `json:"public_url"`
+	AllowedOrigins       []string `json:"allowed_origins"`
+	StaticToken          bool     `json:"static_token"`
+	WebClient            string   `json:"web_client"`
+	ClaudePermissionMode *string  `json:"claude_permission_mode"`
+	OpenCodeURL          *string  `json:"opencode_url"`
+}
+
+func nodeConfigOf(c Config) nodeConfig {
+	nc := nodeConfig{
+		ListenAddr: c.ListenAddr, AllowedOrigins: append([]string{}, c.ExtraOrigins...),
+		StaticToken: c.Token != "", WebClient: "none",
+	}
+	if c.PublicOrigin != "" {
+		nc.PublicURL = &c.PublicOrigin
+	}
+	if c.Web != nil {
+		nc.WebClient = "directory"
+		if c.WebEmbedded {
+			nc.WebClient = "embedded"
+		}
+	}
+	switch c.ProviderName {
+	case "claude":
+		if c.ClaudePermissionMode != "" {
+			nc.ClaudePermissionMode = &c.ClaudePermissionMode
+		}
+	case "opencode":
+		nc.OpenCodeURL = originOf(c.OpenCodeURL)
+	}
+	return nc
+}
+
+// originOf reduces an http(s) URL to scheme://host: userinfo, path, query and fragment can
+// carry a credential. Anything else is nil, never the raw value.
+func originOf(raw string) *string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil
+	}
+	o := u.Scheme + "://" + u.Host
+	return &o
 }
 
 // exchange trades the bootstrap code for a device credential. It decodes its own body (1 KiB, 400
