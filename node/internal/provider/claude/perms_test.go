@@ -427,9 +427,15 @@ func TestStatusBusyWhilePermissionPending(t *testing.T) {
 	if err := r.reply(s1, e.PermissionID, provider.Once); err != nil {
 		t.Fatal(err)
 	}
+	r.expect(s1 + busy) // the answer reopens the ended turn (late.go)
 	r.replied(s1, e.PermissionID)
+	if m := r.status(); m[s1] != "busy" {
+		t.Fatalf("status = %v after the reply, want busy until the reopened turn ends", m)
+	}
+	r.fake(s1).push(result("success", false))
+	r.expect(s1 + idle)
 	if m := r.status(); len(m) != 0 {
-		t.Fatalf("status = %v after the reply", m)
+		t.Fatalf("status = %v after the reopened turn's result", m)
 	}
 }
 
@@ -447,8 +453,9 @@ func TestIdleReapSkippedWithPendingPermission(t *testing.T) {
 			t.Fatal("reaped a child that has a pending permission")
 		}
 	})
-	t.Run("no timer while pending, one again after the reply", func(t *testing.T) {
+	t.Run("no timer while pending or reopened, one again after the reopened turn ends", func(t *testing.T) {
 		r := newRig(t)
+		r.a.lateWait = lateTestWait
 		r.busyTurn(s1)
 		e := r.asked(s1, "req_1", "Bash", ls)
 		r.fake(s1).push(result("success", false))
@@ -460,8 +467,15 @@ func TestIdleReapSkippedWithPendingPermission(t *testing.T) {
 		if err := r.reply(s1, e.PermissionID, provider.Once); err != nil {
 			t.Fatal(err)
 		}
+		if n := len(r.clk.pending(defaultIdleReap)); n != 0 {
+			t.Fatalf("%d idle timers while the answer's reopened turn runs, want 0", n)
+		}
+		r.expect(s1+busy, "permission.replied")
+		r.fake(s1).push(result("success", false))
+		r.expect(s1 + idle)
+		r.status()
 		if n := len(r.clk.pending(defaultIdleReap)); n != 1 {
-			t.Fatalf("%d idle timers after the last permission was answered, want 1", n)
+			t.Fatalf("%d idle timers after the reopened turn ended, want 1", n)
 		}
 	})
 }
