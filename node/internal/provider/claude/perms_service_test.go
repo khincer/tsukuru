@@ -238,8 +238,13 @@ func TestServiceRestartNonDurableNoFalseSuccessNoGhost(t *testing.T) {
 // A result that beats the answer ends the run (idle), but the command for the ask is created only
 // when the human answers, so no earlier idle can succeed it.
 func TestServiceResultWhileAskPendingDoesNotSucceedReplyCommand(t *testing.T) {
+	// The run's result beats the answer and the child reports nothing after it: the
+	// reopened turn ends at the late-wait bound, so the command FAILS (never a
+	// SUCCEEDED from an unrelated later turn) and the session does not stay busy.
 	r := newSvcRig(t, nil, askSteps(ccstub.Emit(ccstub.Result(s1, "early")),
 		ccstub.Expect(ccstub.ExpectControlResponse), ccstub.Hang()))
+	clk := &clock{}
+	r.a.afterFunc, r.a.lateWait = clk.afterFunc, lateTestWait // nothing fires on its own
 	r.serve()
 	r.prompt("go")
 	pid := r.askedIDs(1)[0]
@@ -254,6 +259,40 @@ func TestServiceResultWhileAskPendingDoesNotSucceedReplyCommand(t *testing.T) {
 	eventually(t, "the replied event was ingested", func() bool { return len(r.trail(cmd)) >= len(chainToExecuting) })
 	if got := r.trail(cmd); !reflect.DeepEqual(got, chainToExecuting) {
 		t.Fatalf("trail = %v, want %v and no SUCCEEDED", got, chainToExecuting)
+	}
+	if m, _ := r.a.SessionStatusMap(t.Context()); m[s1] != "busy" {
+		t.Fatalf("status = %v, want busy while the reopened turn waits", m)
+	}
+	clk.fire(t, lateTestWait)
+	r.waitTrailEnd(cmd, "FAILED")
+	tr := r.transitions(cmd)
+	if last := tr[len(tr)-1]; last["error_code"] != "provider_error" || last["error_message"] != lateMessage {
+		t.Fatalf("last row = %v, want FAILED provider_error with the fixed late-wait text", last)
+	}
+	if got := r.trail(cmd); !reflect.DeepEqual(got, append(append([]string(nil), chainToExecuting...), "FAILED")) {
+		t.Fatalf("trail = %v", got)
+	}
+	if m, _ := r.a.SessionStatusMap(t.Context()); len(m) != 0 {
+		t.Fatalf("status = %v after the bound, want idle", m)
+	}
+}
+
+func TestServiceLateReplyReopensTurnAndItsResultSucceeds(t *testing.T) {
+	// The run's result beats the answer; the answer reopens the turn, and the child's
+	// next result ends it the normal way.
+	r := newSvcRig(t, nil, askSteps(ccstub.Emit(ccstub.Result(s1, "early")),
+		ccstub.Expect(ccstub.ExpectControlResponse), ccstub.Emit(ccstub.Result(s1, "late"))))
+	r.serve()
+	r.prompt("go")
+	pid := r.askedIDs(1)[0]
+	eventually(t, "the early idle was ingested", func() bool { return r.count("provider.session.status", idleRow) == 1 })
+	cmd := r.approve(pid, provider.Once)
+	r.waitTrailEnd(cmd, "SUCCEEDED")
+	if got := r.trail(cmd); !reflect.DeepEqual(got, wantSuccess) {
+		t.Fatalf("trail = %v, want %v", got, wantSuccess)
+	}
+	if n := r.count("provider.session.status", idleRow); n != 2 {
+		t.Fatalf("%d idle rows, want 2 (the early result and the reopened turn's result)", n)
 	}
 }
 

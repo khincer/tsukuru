@@ -194,6 +194,8 @@ func (a *Adapter) ReplyPermission(ctx context.Context, sessionID, permissionID s
 		return provider.ErrAlreadyResolved
 	}
 	pm.answering = true
+	// Reopened before the write: the child's next result may follow the answer at once.
+	reopened, gen := a.reopenLocked(pm.p), pm.p.lateGen
 	a.mu.Unlock()
 
 	err := pm.p.s.answer(ctx, pm.requestID, decision{allow: r == provider.Once, input: pm.input})
@@ -201,6 +203,9 @@ func (a *Adapter) ReplyPermission(ctx context.Context, sessionID, permissionID s
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	pm.answering = false
+	if err != nil && reopened {
+		a.undoLateLocked(pm.p, gen)
+	}
 	switch {
 	case errors.Is(err, errPipeClosed): // the child is gone; its exit drops the ask
 		return provider.ErrAlreadyResolved

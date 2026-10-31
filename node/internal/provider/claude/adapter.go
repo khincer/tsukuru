@@ -52,6 +52,7 @@ type Config struct {
 	PermissionMode string        // "", "default" or "acceptEdits" (validated by buildArgv)
 	IdleReap       time.Duration // idle time before a child is reaped; 0 means defaultIdleReap
 	AbortGrace     time.Duration // wait for an interrupted turn before the tree is killed; 0 means defaultAbortGrace
+	LateWait       time.Duration // wait for the result of a turn a late answer reopened (late.go); 0 means defaultLateWait
 }
 
 // Lifecycle timings. The idle default and the exit grace were measured live
@@ -80,6 +81,9 @@ type proc struct {
 	aborting bool    // an interrupt was sent; the turn's end is expected (see abort.go)
 	abortGen uint64  // bumped when the abort ends: a stale watchdog callback is a no-op
 	watchdog stopper // kills the tree when the interrupted result does not come
+
+	late    stopper // set while a turn reopened by a late answer waits for its result (late.go)
+	lateGen uint64  // bumped when that turn ends: a stale bound callback is a no-op
 }
 
 // Adapter drives one Claude Code child per active session and delivers their
@@ -99,6 +103,7 @@ type Adapter struct {
 	exitGrace     time.Duration
 	shutdownGrace time.Duration
 	abortGrace    time.Duration
+	lateWait      time.Duration
 	afterFunc     func(time.Duration, func()) stopper
 
 	pump *pump
@@ -124,11 +129,16 @@ func New(cfg Config) *Adapter {
 	if abort <= 0 {
 		abort = defaultAbortGrace
 	}
+	late := cfg.LateWait
+	if late <= 0 {
+		late = defaultLateWait
+	}
 	a := &Adapter{
 		mode: cfg.PermissionMode, getenv: os.Getenv, lookPath: exec.LookPath,
 		newSession: newStdio, pump: newPump(), scan: newSessionScan(os.Getenv),
-		idleReap: idle, exitGrace: exitGrace, shutdownGrace: shutdownGrace, abortGrace: abort, afterFunc: realAfterFunc,
-		procs: map[string]*proc{}, errs: map[string]json.RawMessage{}, perms: map[string]*perm{},
+		idleReap: idle, exitGrace: exitGrace, shutdownGrace: shutdownGrace, abortGrace: abort, lateWait: late,
+		afterFunc: realAfterFunc,
+		procs:     map[string]*proc{}, errs: map[string]json.RawMessage{}, perms: map[string]*perm{},
 	}
 	// A session may start only where its transcript says it lives (sessions.go).
 	a.locate = func(ctx context.Context, sid string) (string, error) { return a.scan.locate(ctx, sid) }
@@ -318,6 +328,7 @@ func (a *Adapter) retireLocked(p *proc, message string) {
 
 // endTurnsLocked closes every run still in flight as a ProcessExited failure.
 func (a *Adapter) endTurnsLocked(p *proc, message string) {
+	a.endLateLocked(p)
 	if p.turns == 0 {
 		return
 	}
@@ -375,7 +386,11 @@ func (a *Adapter) claim(ctx context.Context, sid string) (*proc, error) {
 			}
 		}
 		a.disarmLocked(p)
-		if p.turns++; p.turns == 1 {
+		if p.late != nil {
+			// A turn reopened by a late answer is taken over: this prompt's result
+			// ends it, so it is not counted twice and the session is already busy.
+			a.endLateLocked(p)
+		} else if p.turns++; p.turns == 1 {
 			delete(a.errs, sid)
 			a.emit(status(sid, "busy"))
 		}
@@ -490,6 +505,7 @@ func (a *Adapter) finishLocked(p *proc, m Message) {
 		delete(a.errs, p.sid)
 	}
 	if p.turns == 0 {
+		a.endLateLocked(p)
 		a.emit(status(p.sid, "idle"))
 		a.armLocked(p)
 	}

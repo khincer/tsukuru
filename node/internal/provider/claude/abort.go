@@ -94,6 +94,7 @@ func (a *Adapter) abortedLocked(p *proc, graceful bool) {
 	}
 	p.retiring = true
 	a.disarmLocked(p)
+	a.endLateLocked(p)
 	a.dropAllLocked(p)
 	p.turns = 0
 	raw := errorRaw(abortedName, abortedMessage)
