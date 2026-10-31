@@ -53,18 +53,52 @@ var hostSessionVars = map[string]bool{
 	"CLAUDE_CODE_MESSAGING_TOKEN":  true,
 }
 
+// hostSettingVars are dropped, besides the CLAUDE_CODE_* and CLAUDE_AGENT_SDK_*
+// prefixes, when the Node itself runs inside a Claude host (see nestedDrop).
+var hostSettingVars = map[string]bool{"CLAUDE_PID": true, "AI_AGENT": true, "CLAUDE_EFFORT": true}
+
+// nestedKeep lists the CLAUDE_CODE_* user settings that pass even inside a host:
+// provider selection, auth skipping, output size and the DISABLE_* switches.
+func nestedKeep(name string) bool {
+	const skip = "CLAUDE_CODE_SKIP_"
+	switch name {
+	case "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_MAX_OUTPUT_TOKENS":
+		return true
+	}
+	return strings.HasPrefix(name, "CLAUDE_CODE_DISABLE_") ||
+		strings.HasPrefix(name, skip) && strings.HasSuffix(name[len(skip):], "_AUTH")
+}
+
+// nestedDrop reports whether an upper-case name is a host setting to drop when
+// the Node is nested. A host (the desktop app, an SDK agent) passes many such
+// names, and new ones appear, so inside a host the rule is by prefix.
+func nestedDrop(name string) bool {
+	if nestedKeep(name) {
+		return false
+	}
+	return hostSettingVars[name] || strings.HasPrefix(name, "CLAUDE_CODE_") || strings.HasPrefix(name, "CLAUDE_AGENT_SDK_")
+}
+
 // childEnv filters the environment handed to the agent binary (the version
-// probe and every session child). It drops every TSUKURU_* name (the Node's
-// token and passwords) and the host-session names above; everything else,
-// including CLAUDE_CONFIG_DIR and the login variables, passes. Names are
-// matched case-insensitively because Windows names are. Values are never
-// read, logged or returned anywhere else.
+// probe and every session child). It always drops every TSUKURU_* name (the
+// Node's token and passwords) and the host-session names above. When the Node
+// itself runs inside a Claude host (CLAUDECODE is present) it also drops the
+// host settings of nestedDrop; a Node started from a terminal keeps them, since
+// they are then the user's own. ANTHROPIC_* and CLAUDE_CONFIG_DIR always pass.
+// Names are matched case-insensitively because Windows names are. Values are
+// never read, logged or returned anywhere else.
 func childEnv(env []string) []string {
+	nested := false
+	for _, kv := range env {
+		if name, _, _ := strings.Cut(kv, "="); strings.EqualFold(name, "CLAUDECODE") {
+			nested = true
+		}
+	}
 	kept := make([]string, 0, len(env))
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
 		name = strings.ToUpper(name)
-		if strings.HasPrefix(name, "TSUKURU_") || hostSessionVars[name] {
+		if strings.HasPrefix(name, "TSUKURU_") || hostSessionVars[name] || nested && nestedDrop(name) {
 			continue
 		}
 		kept = append(kept, kv)
