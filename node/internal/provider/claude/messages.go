@@ -18,10 +18,11 @@ import (
 // mapped messages are kept, so memory is bounded by the window, not the file.
 //
 // Mapping (transcript schema verified live, see LC12):
-//   - user and assistant entries become messages of that role; system entries
-//     become role "other" with no parts; every other entry type (attachment,
-//     api-request*, file-history-snapshot, last-prompt, queue-operation, ...) is
-//     skipped, as are isMeta and isSidechain entries and malformed lines;
+//   - user and assistant entries become messages of that role; every other entry
+//     type (system, which has nothing to show, attachment, api-request*,
+//     file-history-snapshot, last-prompt, queue-operation, ...) is skipped and
+//     takes no slot of the window, as are isMeta and isSidechain entries and
+//     malformed lines;
 //   - text -> text part, thinking -> reasoning part (the signature is never
 //     carried), any other part type -> an "other" part with no payload;
 //   - images and base64 are dropped, never carried;
@@ -130,36 +131,22 @@ func newMessageRing(limit int) *messageRing {
 }
 
 func (r *messageRing) add(e lineEntry) {
-	var role string
-	switch e.Type {
-	case "user", "assistant":
-		if e.IsMeta || e.IsSidechain {
-			return
-		}
-		role = e.Type
-	case "system":
-		if e.IsMeta || e.IsSidechain {
-			return
-		}
-		role = "other"
-	default:
+	if e.Type != "user" && e.Type != "assistant" || e.IsMeta || e.IsSidechain {
 		return
 	}
+	role := e.Type
 
-	mapped := mappedContent{parts: []provider.Part{}}
-	if role != "other" {
-		mapped = mapContent(e.Message.Content)
-		// Results fill the part of an earlier tool_use before anything else; one
-		// whose tool_use left the window is dropped.
-		for _, res := range mapped.results {
-			if call := r.tools[res.id]; call != nil {
-				call.Status, call.Output = res.status, res.output
-				delete(r.tools, res.id)
-			}
+	mapped := mapContent(e.Message.Content)
+	// Results fill the part of an earlier tool_use before anything else; one
+	// whose tool_use left the window is dropped.
+	for _, res := range mapped.results {
+		if call := r.tools[res.id]; call != nil {
+			call.Status, call.Output = res.status, res.output
+			delete(r.tools, res.id)
 		}
-		if len(mapped.parts) == 0 {
-			return // a result-only entry is never a message
-		}
+	}
+	if len(mapped.parts) == 0 {
+		return // a result-only entry is never a message
 	}
 	mergeKey := ""
 	if role == "assistant" {
