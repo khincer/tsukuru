@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { json, stubFetch } from '../test/fetch'
 import { getId, getToken, setCredential, setToken } from '../token/token'
-import { connect, LINK_USED, NOT_REVOKED, pair, REJECTED, signOut } from './session'
+import { connect, LINK_USED, NOT_REVOKED, pair, pairUnlessHeld, REJECTED, signOut } from './session'
 
 const CRED = { id: 'd1', name: 'Browser', credential: 'K-SECRET' }
 const err = (status: number, code = 'x') => json(status, { error: { code, message: 'nope' } })
@@ -107,6 +107,70 @@ describe('connect', () => {
     expect(calls).toHaveLength(3)
     expect(calls.every((c) => c.url === '/api/v1/auth/exchange')).toBe(true)
     expect(empty()).toBe(true)
+  })
+})
+
+// D8: a window that already holds a login must not add a device every time a pair link is opened.
+describe('pairUnlessHeld', () => {
+  const ok = () => json(200, { as_of_seq: 0, sessions: [] })
+  const urls = (calls: Array<{ url: string }>) => calls.map((c) => c.url)
+
+  it('a working credential drops the code: one probe, no exchange, credential untouched', async () => {
+    setCredential({ credential: 'OLD', id: 'o1' })
+    const calls = stubFetch(ok())
+    expect(await pairUnlessHeld('C')).toBeNull()
+    expect(urls(calls)).toEqual(['/api/v1/sessions'])
+    expect(calls[0]?.method).toBe('GET')
+    expect(calls[0]?.headers.get('Authorization')).toBe('Bearer OLD')
+    expect([getToken(), getId()]).toEqual(['OLD', 'o1'])
+  })
+
+  it('a credential the Node rejects (401) falls back to exchanging the code', async () => {
+    setCredential({ credential: 'OLD', id: 'o1' })
+    const calls = stubFetch(err(401, 'unauthenticated'), json(201, CRED))
+    expect(await pairUnlessHeld('C')).toBeNull()
+    expect(urls(calls)).toEqual(['/api/v1/sessions', '/api/v1/auth/exchange'])
+    expect(JSON.parse(calls[1]?.body ?? '')).toEqual({ code: 'C' })
+    expect([getToken(), getId()]).toEqual(['K-SECRET', 'd1'])
+  })
+
+  it('no held credential exchanges the code with no probe', async () => {
+    const calls = stubFetch(json(201, CRED))
+    expect(await pairUnlessHeld('C')).toBeNull()
+    expect(urls(calls)).toEqual(['/api/v1/auth/exchange'])
+    expect(getToken()).toBe('K-SECRET')
+  })
+
+  it.each([
+    ['a network failure', () => new TypeError('boom')],
+    ['a 500', () => err(500)],
+    ['a 403', () => err(403)],
+  ])('%s on the probe keeps the code and exchanges it (never left unpaired)', async (_what, fail) => {
+    setCredential({ credential: 'OLD', id: 'o1' })
+    const calls = stubFetch(fail(), json(201, CRED))
+    expect(await pairUnlessHeld('C')).toBeNull()
+    expect(urls(calls)).toEqual(['/api/v1/sessions', '/api/v1/auth/exchange'])
+    expect(getToken()).toBe('K-SECRET')
+  })
+
+  it('a probe outage followed by a failed exchange keeps the held credential and says why', async () => {
+    setCredential({ credential: 'OLD', id: 'o1' })
+    stubFetch(new TypeError('boom'), err(401, 'invalid_code'))
+    expect(await pairUnlessHeld('C')).toBe(LINK_USED)
+    expect([getToken(), getId()]).toEqual(['OLD', 'o1'])
+  })
+
+  it('never logs, and no notice carries the code or a credential', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) =>
+      vi.spyOn(console, m).mockImplementation(() => {}),
+    )
+    setCredential({ credential: 'OLD-SECRET', id: 'o1' })
+    stubFetch(new TypeError('boom'), new TypeError('boom'))
+    const msg = await pairUnlessHeld('CODE-SECRET')
+    expect(msg).toBe('Cannot reach the Node.')
+    expect(msg).not.toMatch(/CODE-SECRET|OLD-SECRET/)
+    expect(spies.every((s) => s.mock.calls.length === 0)).toBe(true)
+    vi.restoreAllMocks()
   })
 })
 
