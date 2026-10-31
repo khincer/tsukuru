@@ -107,6 +107,16 @@ func openWeb(dir string) (*os.Root, error) {
 	return root, nil
 }
 
+// checkWebFS holds an embedder's FS to the same contract as the directory: a regular
+// index.html, or there is no client to serve.
+func checkWebFS(f fs.FS) error {
+	fi, err := fs.Stat(f, "index.html")
+	if err != nil || !fi.Mode().IsRegular() {
+		return errors.New("web FS has no index.html")
+	}
+	return nil
+}
+
 // webFS is the built client, or nil when TSUKURU_WEB_DIR is unset.
 func webFS(r *os.Root) fs.FS {
 	if r == nil {
@@ -192,6 +202,17 @@ func keepLease(ctx context.Context, beat func(context.Context) error, every time
 type Options struct {
 	Stderr io.Writer // required: the log and the open/pair lines
 	Stdin  io.Reader // carries the `pair` re-mint lines
+
+	// Web, when non-nil, is the built client; TSUKURU_WEB_DIR is then not read. It needs a
+	// regular index.html, or Run returns 2.
+	Web fs.FS
+	// OnReady is called once, after the server is serving, with the loopback base URL and the
+	// current pairing code. It must not block. Nil is allowed.
+	OnReady func(base, code string)
+	// Quiet keeps the pairing code out of Stderr: no pair line at startup, none on a re-mint.
+	Quiet bool
+	// Version is what /node reports; empty means the build's default, "dev".
+	Version string
 }
 
 // Run is the Node. It returns 0 after a clean shutdown, 2 for a configuration
@@ -199,7 +220,14 @@ type Options struct {
 // (nothing was recovered or printed), and 1 for any runtime failure, including a lease
 // lost while running. Cancelling ctx is the shutdown signal.
 func Run(ctx context.Context, o Options) int {
+	if o.Stderr == nil { // nowhere to log a refusal to: refuse before anything else
+		return 2
+	}
 	stderr, stdin := o.Stderr, o.Stdin
+	nodeVersion := o.Version
+	if nodeVersion == "" {
+		nodeVersion = version
+	}
 	startedAt := time.Now()
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	refuse := func(err error) int { log.Error("config", "err", err); return 2 }
@@ -226,14 +254,24 @@ func Run(ctx context.Context, o Options) int {
 	if err != nil {
 		return refuse(err)
 	}
-	// The web dir is refused here, before the store exists and before anything binds.
-	web, err := openWeb(config.WebDir())
-	if err != nil {
-		return refuse(err)
-	}
-	if web != nil {
-		defer web.Close()
-		fmt.Fprintln(stderr, "tsukuru: web: serving", web.Name())
+	// The web tree is refused here, before the store exists and before anything binds. An
+	// embedder's FS wins and TSUKURU_WEB_DIR is then not read at all.
+	var webTree fs.FS
+	if o.Web != nil {
+		if err := checkWebFS(o.Web); err != nil {
+			return refuse(err)
+		}
+		webTree = o.Web
+	} else {
+		web, err := openWeb(config.WebDir())
+		if err != nil {
+			return refuse(err)
+		}
+		if web != nil {
+			defer web.Close()
+			fmt.Fprintln(stderr, "tsukuru: web: serving", web.Name())
+		}
+		webTree = webFS(web)
 	}
 	// An unknown provider name is refused here, before the store opens: it used to run OpenCode.
 	providerName, err := config.CheckProvider()
@@ -355,8 +393,8 @@ func Run(ctx context.Context, o Options) int {
 	// 5. Serve. The Port is the one actually bound: Host and Origin are checked against it.
 	runErr := make(chan error, 1)
 	go func() { runErr <- svc.Run(root, ch) }()
-	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, PublicOrigin: public, Web: webFS(web), Log: log,
-		NodeID: nodeID, Version: version, StartedAt: startedAt, ProviderName: providerName, Creds: creds}, svc, st, p)
+	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, PublicOrigin: public, Web: webTree, Log: log,
+		NodeID: nodeID, Version: nodeVersion, StartedAt: startedAt, ProviderName: providerName, Creds: creds}, svc, st, p)
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
@@ -370,8 +408,17 @@ func Run(ctx context.Context, o Options) int {
 		pairBase = public
 		fmt.Fprintln(stderr, "tsukuru: open "+pairBase+"/")
 	}
-	printPair(stderr, pairBase, creds.Code()) // the only place the code is ever printed
-	go pairLoop(root, stdin, creds, svc, pairBase, stderr)
+	if !o.Quiet {
+		printPair(stderr, pairBase, creds.Code()) // the only place the code is ever printed
+	}
+	if stdin != nil {
+		go pairLoop(root, stdin, creds, svc, pairBase, stderr, o.Quiet)
+	}
+	// The one other way the code leaves the Node: handed to the embedder, with the loopback
+	// base (never the public URL), once the server is serving.
+	if o.OnReady != nil {
+		o.OnReady("http://"+l.Addr().String(), creds.Code())
+	}
 
 	code, runDone := 0, false
 	select {
@@ -437,7 +484,7 @@ func printPair(w io.Writer, base, code string) {
 // Every other line is silent. EOF or ctx.Done ends the loop only: the Node keeps
 // serving and its exit code never depends on stdin. AddSecret precedes printPair, so
 // the new code is scrub-listed before it reaches stderr.
-func pairLoop(ctx context.Context, stdin io.Reader, creds *api.Creds, svc *commands.Service, base string, stderr io.Writer) {
+func pairLoop(ctx context.Context, stdin io.Reader, creds *api.Creds, svc *commands.Service, base string, stderr io.Writer, quiet bool) {
 	sc := bufio.NewScanner(stdin)
 	for sc.Scan() {
 		select {
@@ -450,6 +497,8 @@ func pairLoop(ctx context.Context, stdin io.Reader, creds *api.Creds, svc *comma
 		}
 		code := creds.Mint()
 		svc.AddSecret(code)
-		printPair(stderr, base, code)
+		if !quiet {
+			printPair(stderr, base, code)
+		}
 	}
 }
