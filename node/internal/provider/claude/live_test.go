@@ -176,11 +176,19 @@ func TestLiveSendPromptAndReadTranscript(t *testing.T) {
 	}
 }
 
+// The live commands write a file, because Claude Code asks only for commands that
+// change something: a read-only one such as echo runs without an ask, and a
+// standalone sleep is blocked before the permission step.
+const (
+	liveApproveCommand = "touch tsukuru-live-ok.txt"
+	liveAbortCommand   = "touch tsukuru-live-abort.txt"
+)
+
 // Approve one Bash call: the ask arrives as a permission card, once lets the
 // command run, and the turn finishes.
 func TestLiveApproveBash(t *testing.T) {
 	r := newLiveRig(t)
-	r.send(t, "Run exactly this Bash command, then stop: echo tsukuru-live-ok")
+	r.send(t, "Run exactly this Bash command, then stop: "+liveApproveCommand)
 	asked := r.await(t, "the Bash permission to be asked", ofType(provider.PermissionAsked))
 	var raw struct {
 		Action    *string  `json:"action"`
@@ -202,10 +210,11 @@ func TestLiveApproveBash(t *testing.T) {
 }
 
 // Abort a turn held on a permission: the ask is withdrawn, the turn ends with the
-// aborted error and idle, and a prompt afterwards still works.
+// aborted error and idle, and a prompt afterwards still works. The command never
+// runs, since the abort lands while its ask is pending.
 func TestLiveAbortTurn(t *testing.T) {
 	r := newLiveRig(t)
-	r.send(t, "Run exactly this Bash command, then stop: sleep 60")
+	r.send(t, "Run exactly this Bash command, then stop: "+liveAbortCommand)
 	asked := r.await(t, "the Bash permission to be asked", ofType(provider.PermissionAsked))
 	if err := r.a.Abort(liveCtx(t), r.sid); err != nil {
 		t.Fatal("live: Abort failed")
