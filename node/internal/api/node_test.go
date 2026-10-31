@@ -115,6 +115,25 @@ func TestNodeInfoIncludesProvider(t *testing.T) {
 	}
 }
 
+// S3.2: GET /node reports the usage flag of the live provider, on and off, schema-valid either way
+func TestNodeReportsUsageCapability(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		g, _ := nodeRig(t)
+		g.f.SetCapabilities(provider.Capabilities{Transcripts: true, Usage: on})
+		rec := g.call("GET", "/node", "")
+		g.want(rec, 200, "NodeInfo")
+		var body struct {
+			Provider struct {
+				Caps map[string]bool `json:"capabilities"`
+			} `json:"provider"`
+		}
+		decode(t, rec, &body)
+		if got, ok := body.Provider.Caps["usage"]; !ok || got != on {
+			t.Errorf("usage = %v (present %v), want %v", got, ok, on)
+		}
+	}
+}
+
 func TestNodeInfoReportsOverriddenCapabilities(t *testing.T) {
 	g, _ := nodeRig(t)
 	g.f.SetCapabilities(provider.Capabilities{PermissionsDurable: false, Transcripts: true})
@@ -135,15 +154,17 @@ func TestNodeInfoMissingProviderFailsResponseValidation(t *testing.T) {
 	if schematest.Valid(t, "NodeInfo", []byte(`{`+base+`}`)) == nil {
 		t.Error("NodeInfo accepted a body without provider")
 	}
-	full := `{` + base + `,"provider":{"name":"fake","capabilities":{"start_session":false,"always_reply":false,"permissions_durable":true,"transcripts":true,"queued_prompts":true}}}`
+	const caps = `"start_session":false,"always_reply":false,"permissions_durable":true,"transcripts":true,"queued_prompts":true`
+	full := `{` + base + `,"provider":{"name":"fake","capabilities":{` + caps + `,"usage":true}}}`
 	if err := schematest.Valid(t, "NodeInfo", []byte(full)); err != nil {
 		t.Errorf("a complete NodeInfo was refused: %v", err)
 	}
 	for name, bad := range map[string]string{
 		"missing capability": `{` + base + `,"provider":{"name":"fake","capabilities":{"start_session":false}}}`,
-		"extra capability":   `{` + base + `,"provider":{"name":"fake","capabilities":{"start_session":false,"always_reply":false,"permissions_durable":true,"transcripts":true,"queued_prompts":true,"x":true}}}`,
-		"extra provider key": `{` + base + `,"provider":{"name":"fake","version":"1","capabilities":{"start_session":false,"always_reply":false,"permissions_durable":true,"transcripts":true,"queued_prompts":true}}}`,
-		"empty name":         `{` + base + `,"provider":{"name":"","capabilities":{"start_session":false,"always_reply":false,"permissions_durable":true,"transcripts":true,"queued_prompts":true}}}`,
+		"missing usage":      `{` + base + `,"provider":{"name":"fake","capabilities":{` + caps + `}}}`,
+		"extra capability":   `{` + base + `,"provider":{"name":"fake","capabilities":{` + caps + `,"usage":true,"x":true}}}`,
+		"extra provider key": `{` + base + `,"provider":{"name":"fake","version":"1","capabilities":{` + caps + `,"usage":true}}}`,
+		"empty name":         `{` + base + `,"provider":{"name":"","capabilities":{` + caps + `,"usage":true}}}`,
 	} {
 		if schematest.Valid(t, "NodeInfo", []byte(bad)) == nil {
 			t.Errorf("%s: NodeInfo accepted it", name)

@@ -158,6 +158,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{session_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What the provider reports a session has consumed, read through
+         * @description A read-through: the node asks the provider on every request and stores nothing, so it appends nothing to the event log. The body never carries prompt, transcript or tool text. A provider that cannot report usage answers 200 with supported false (the provider is not asked, and the session is not checked). A known session with no data yet answers supported true and no usage. A session the provider does not know is 404. Any other provider failure is 502 with a fixed message, never the provider text. This route never answers 500.
+         */
+        get: operations["getSessionUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{session_id}/prompt": {
         parameters: {
             query?: never;
@@ -412,8 +432,8 @@ export interface components {
             transcripts: boolean;
             /** @description A prompt sent to a busy session is queued, not refused */
             queued_prompts: boolean;
-            /** @description Usage returns provider-reported consumption. Not yet in required: the next slice makes it required with the web fixtures */
-            usage?: boolean;
+            /** @description Usage returns provider-reported consumption */
+            usage: boolean;
         };
         GitChangedFile: {
             /** @description Repository-root-relative. Never absolute: the response must not publish the operator's directory layout */
@@ -507,6 +527,28 @@ export interface components {
             messages: components["schemas"]["Message"][];
             /** @description True when older messages exist or a part of a message was cut */
             truncated: boolean;
+        };
+        SessionUsage: {
+            /** @description False when the provider cannot report usage */
+            supported: boolean;
+            usage?: components["schemas"]["Usage"];
+        };
+        /** @description What the provider reports a session has consumed, as reported and not a bill. A token or cost field is absent when the provider did not report it; a reported 0 is present and is never the same as absent. */
+        Usage: {
+            /**
+             * @description Whether the provider reported a session total or the sum of its messages
+             * @enum {string}
+             */
+            source: "session_total" | "message_sum";
+            input_tokens?: number;
+            output_tokens?: number;
+            reasoning_tokens?: number;
+            cache_read_tokens?: number;
+            cache_write_tokens?: number;
+            /** @description The provider-reported cost in US dollars */
+            cost_usd?: number;
+            /** @description True when the cost is a lower bound because some model costs were unknown */
+            partial: boolean;
         };
         Message: {
             id: string;
@@ -921,6 +963,32 @@ export interface operations {
                 };
             };
             400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+        };
+    };
+    getSessionUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The usage the provider reports */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionUsage"];
+                };
+            };
             401: components["responses"]["Error"];
             403: components["responses"]["Error"];
             404: components["responses"]["Error"];
