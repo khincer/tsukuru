@@ -54,6 +54,10 @@ type Shell struct {
 	// Quit ends the app with the given process exit code. Serve calls it once,
 	// and only after Run has returned.
 	Quit func(exit int)
+	// Alert shows one modal error dialog. Nil shows nothing.
+	Alert func(title, text string)
+	// WebView2 reports whether the WebView2 runtime is installed. Nil counts as missing.
+	WebView2 func() bool
 
 	mu      sync.Mutex
 	win     Window
@@ -115,12 +119,17 @@ func (s *Shell) Serve(ctx context.Context, w Window) int {
 	s.mu.Unlock()
 
 	exit, err := s.Start(ctx, w)
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrPortBusy):
+		exit = ExitPortBusy
+	case err != nil:
 		exit = 1
 	}
 	s.mu.Lock()
 	s.done = true
+	closing := s.closing
 	s.mu.Unlock()
+	s.alertFor(exit, closing)
 	if s.Quit != nil {
 		s.Quit(exit)
 	}
