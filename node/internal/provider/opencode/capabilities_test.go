@@ -31,7 +31,7 @@ func TestCapabilitiesQueuedPromptsV2True(t *testing.T) {
 	if _, err := a.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	want := provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true}
+	want := provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true, Usage: true}
 	if got := a.Capabilities(); got != want {
 		t.Fatalf("Capabilities() after v2 Connect = %+v, want %+v", got, want)
 	}
