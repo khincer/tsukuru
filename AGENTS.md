@@ -12,12 +12,17 @@ approve the operations that need a decision.
 
 ## Layout
 
-- `node/` — Go 1.27 backend (module `tsukuru/node`). `cmd/tsukuru` is the entrypoint;
-  `internal/` holds `api`, `commands`, `config`, `events`, `provider`.
+- `node/` — Go 1.27 backend (module `tsukuru/node`). `cmd/tsukuru` is a thin entrypoint
+  over `nodeapp` (the public Node run loop an embedding app calls); `internal/` holds
+  `api`, `commands`, `config`, `events`, `provider`.
+- `desktop/` — Windows desktop app (module `tsukuru/desktop`, Wails v3.0.0 pinned, the Node
+  linked through `replace ../node`). `internal/shell` holds every decision and imports no
+  Wails; `internal/webdist` embeds a gitignored copy of `web/dist`. Wails never enters
+  `node/go.mod`.
 - `web/` — React 19 + Vite 8 + TypeScript client.
 - `protocol/openapi.yaml` — source of truth for the HTTP contract.
   `web/src/api/schema.d.ts` is generated from it; never hand-edit.
-- `.github/workflows/ci.yml` — CI (Go on ubuntu + windows; a `web` job is planned).
+- `.github/workflows/ci.yml` — CI: `go-ubuntu`, `go-windows`, `web`, `desktop-windows`.
 - `design.md` — product design system.
 
 ## Commands
@@ -35,6 +40,17 @@ Web (`workdir: web`):
 - test: `npm test` (Vitest + jsdom)
 - build: `npm run build`; built-output check: `npm run test:dist`
 - after any API change: `npm run gen:types` then `git diff --exit-code -- src/api/schema.d.ts`
+
+Desktop (`workdir: desktop`, Windows only):
+
+- refresh the embedded client: `./build.ps1 -SkipExe` (`-SkipWeb` reuses an existing
+  `web/dist`); `./build.ps1` also builds the exe
+- test: `go test -count=1 ./...` with the embedded copy, or `go test -count=1 -tags stubweb ./...`
+  without a web build
+- vet / fmt: `go vet ./...` (also with `-tags stubweb`); `gofmt -l .` must print nothing;
+  `go mod tidy -diff` clean
+- build: `$env:CGO_ENABLED='0'; go build -tags production -ldflags "-H windowsgui" ./...`
+- never launch the window from an agent; tests use fakes and never show a real dialog
 
 ## Conventions
 
