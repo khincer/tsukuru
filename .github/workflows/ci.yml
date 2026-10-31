@@ -37,3 +37,23 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm run test:dist
+  desktop-windows:
+    runs-on: windows-latest
+    defaults: {run: {working-directory: desktop}}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: {node-version: 24, cache: npm, cache-dependency-path: web/package-lock.json}
+      - uses: actions/setup-go@v7
+        with: {go-version-file: desktop/go.mod, cache-dependency-path: desktop/go.sum}
+      - run: npm ci
+        working-directory: web
+      - run: npm run build
+        working-directory: web
+      - run: ./build.ps1 -SkipWeb -SkipExe # copies web/dist into the embedded path
+      - run: if (gofmt -l .) { exit 1 }
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - run: go mod tidy -diff
+      - run: go build -tags production -ldflags "-H windowsgui" ./...
+        env: {CGO_ENABLED: "0"} # the shell needs no cgo; the window host is WebView2
