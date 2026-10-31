@@ -1211,6 +1211,8 @@ it('command rows add no request beyond the snapshot and approvals reads', async 
   for (const c of calls) expect(['/api/v1/sessions', '/api/v1/approvals?state=pending']).toContain(c.url)
 })
 
+const NODE_CONFIG = { listen_addr: '127.0.0.1:7878', public_url: null, allowed_origins: [], static_token: false, web_client: 'none', claude_permission_mode: null, opencode_url: null }
+
 it('renders Settings while the sessions snapshot is still pending, with no Loading gate', async () => {
   const sessionsGate = gate() // never opened: the sessions read stays in flight for the whole test
   // Child effects fetch before Shell's reload, so answer by URL, not by queue order.
@@ -1220,6 +1222,7 @@ it('renders Settings while the sessions snapshot is still pending, with no Loadi
     vi.fn(async (url: string) => {
       calls.push(url)
       if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true } } })
+      if (url === '/api/v1/node/config') return json(200, NODE_CONFIG)
       if (url === '/api/v1/auth/devices')
         return json(200, [
           { id: 'd1', name: 'laptop', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: true },
@@ -1257,6 +1260,7 @@ function stubSettingsApp(del: Response | Promise<Response>) {
       if (method === 'DELETE') return del
       if (url === '/api/v1/auth/devices') return json(200, devices)
       if (url === '/api/v1/node') return json(200, { node_id: 'node-abc', version: '0.4.2', started_at: '2026-01-01T00:00:00Z', provider: { name: 'fake', capabilities: { start_session: false, always_reply: false, permissions_durable: true, transcripts: true, queued_prompts: true } } })
+      if (url === '/api/v1/node/config') return json(200, NODE_CONFIG)
       if (url === '/api/v1/sessions') return sessionsRes(0)
       return approvalsRes(0)
     }),

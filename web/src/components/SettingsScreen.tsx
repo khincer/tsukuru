@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, type Device, type NodeInfo } from '../api/client'
+import { api, type Device, type NodeConfig, type NodeInfo } from '../api/client'
 import { errorText } from './ui'
 
 // Local date and time: the time-only clock in SessionScreen is wrong for a device paired days ago.
@@ -11,6 +11,39 @@ function when(ts: string): string {
 // How the UI names a provider. A name with no entry is shown as the Node sent it, as text.
 const PROVIDER_LABELS: Record<string, string> = { claude: 'Claude', opencode: 'OpenCode', fake: 'Fake' }
 const providerLabel = (name: string): string => PROVIDER_LABELS[name] ?? name
+
+const WEB_LABELS: Record<string, string> = { embedded: 'Embedded', directory: 'Directory', none: 'None' }
+
+// The effective configuration, field by field: only these named fields are ever read, so a key
+// the Node did not document is never rendered. Provider-specific rows appear only when set.
+function ConfigRows({ config }: { config: NodeConfig }) {
+  return (
+    <>
+      <dt>Listen address</dt>
+      <dd>{config.listen_addr}</dd>
+      <dt>Public URL</dt>
+      <dd>{config.public_url ?? 'Not set'}</dd>
+      <dt>Allowed origins</dt>
+      <dd>{config.allowed_origins.length > 0 ? config.allowed_origins.join(', ') : 'None'}</dd>
+      <dt>Static token</dt>
+      <dd>{config.static_token ? 'Set' : 'Not set'}</dd>
+      <dt>Web client</dt>
+      <dd>{WEB_LABELS[config.web_client] ?? config.web_client}</dd>
+      {config.claude_permission_mode ? (
+        <>
+          <dt>Permission mode</dt>
+          <dd>{config.claude_permission_mode}</dd>
+        </>
+      ) : null}
+      {config.opencode_url ? (
+        <>
+          <dt>OpenCode URL</dt>
+          <dd>{config.opencode_url}</dd>
+        </>
+      ) : null}
+    </>
+  )
+}
 
 // Screen-local state on purpose: devices and node info are not in the event stream, so nothing here
 // is lifted into the Shell. The Shell's "a screen must never take its own second snapshot" rule is
@@ -35,6 +68,23 @@ export function SettingsScreen({
       })
       .catch((reason: unknown) => {
         if (!stale) setNodeError(errorText(reason))
+      })
+    return () => {
+      stale = true
+    }
+  }, [])
+
+  const [config, setConfig] = useState<NodeConfig | null>(null)
+  const [configError, setConfigError] = useState<string | null>(null)
+  useEffect(() => {
+    let stale = false
+    api
+      .nodeConfig()
+      .then((next) => {
+        if (!stale) setConfig(next)
+      })
+      .catch((reason: unknown) => {
+        if (!stale) setConfigError(errorText(reason))
       })
     return () => {
       stale = true
@@ -186,7 +236,13 @@ export function SettingsScreen({
             <dd>{providerLabel(node.provider.name)}</dd>
             <dt>Started</dt>
             <dd>{node.started_at}</dd>
+            {config ? <ConfigRows config={config} /> : null}
           </dl>
+        ) : null}
+        {configError ? (
+          <p className="notice" role="alert">
+            {configError}
+          </p>
         ) : null}
       </section>
     </div>
