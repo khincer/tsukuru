@@ -551,10 +551,12 @@ OpenCode adapter (1.x and 2.x), the Claude Code adapter and the fake exist.
   Claude Code: `>= 2.1.310, < 3.0.0`, verified live on 2.1.312 (the user-run live test behind
   `TSUKURU_CLAUDE_LIVE=1` passed on 2026-10-30). Verify: pass with warnings, 0 critical; CI
   green on Linux and Windows. README documents the provider, its auth note and its caveats.
-  Follow-ups: ~~skip system transcript entries instead of empty `other` rows~~ (done on
-  `fix/p5-followups`); close the reply command when the session goes idle with a permission
-  still pending (open: its terminal outcome needs a user decision); the child-environment
-  filter drops a fixed list of host-session names (open).
+  Follow-ups, all done on `fix/p5-followups`: system transcript entries are skipped instead
+  of empty `other` rows; an answer to an ask whose run already ended reopens the turn, which
+  its next result ends, or a fixed error and idle after the late wait (default 300 s, the
+  idle reap); inside a Claude host (`CLAUDECODE` set) the child environment also drops the
+  `CLAUDE_CODE_*` and `CLAUDE_AGENT_SDK_*` host settings, keeping a short list of user
+  settings.
 
 ### Phase 6 — advanced
 
