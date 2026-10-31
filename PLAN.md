@@ -498,7 +498,7 @@ done — see slice 12; `session.error` remains open.
 | 2 | ~~`p2-pairing-codes`~~ | shipped (see Done, PRs #28–#30) | — |
 | 3 | ~~`p2-remote-docs-smoke`~~ | shipped (see Done, PR #31) | — |
 | 4 | ~~`p2-reconnect-nudge`~~ | shipped (see Done, PR #33) | — |
-| 5 | `p2-embed-web` (optional) | `go:embed` of the web build for a single binary, falling back to `TSUKURU_WEB_DIR` in dev; the build must fail hard when `dist/index.html` is missing | only if single-binary distribution is wanted |
+| 5 | ~~`p2-embed-web`~~ | struck (user, 2026-10-30): folded into the Wails desktop shell (Phase 3 row 6), which embeds the web build; the plain Node keeps `TSUKURU_WEB_DIR` for dev and remote use | — |
 
 Decided on 2026-10-20 (user, from the `p2-remote-rest` exploration):
 - Remote command execution needs no change: it already works through `tailscale serve`.
@@ -522,12 +522,15 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 | 4b | ~~`p3-opencode-v2-gate`~~ | shipped (see Done, PR #47): OpenCode 2.x refused with a clear error | — |
 | 5 | `p3-transcripts` | slices 1–6 shipped (see Done, PRs #49–#55); slice 7, the OpenCode 1.x mapping, is pending | slice 7 needs a live OpenCode **1.x** shape check (user-owned) |
 | 5b | ~~`p5-opencode-v2`~~ | shipped (see Done, PRs #58–#71): OpenCode 2.x adapter on `/api/*` alongside 1.x; archived | — |
-| 6 | `p3-native-pwa` or `p3-native-shell` | only if a native shell is wanted | depends on the user's shell decision |
+| 6 | `p3-native-shell` | the **Wails** desktop shell (user, 2026-10-30): keep the React client and the Node's HTTP/WebSocket API (no Wails bindings for app data, so remote web and mobile share one protocol); one Go binary runs the Node in-process and shows the embedded web build in a native window; absorbs `p2-embed-web` | open at its explore: Wails v2 or v3; the Node's Host/Origin and CSP allowlists must accept the webview origin |
+| 7 | `p3-usage` | usage (tokens, cost per session) read from what each provider exposes, read-only; no local estimating; a small change (user, 2026-10-30) | the exact provider fields are unverified; check them at its explore |
+| 8 | `p3-effective-config` | the deferred effective-config endpoint ships read-only; configuration stays read-only from the client and comes from the env vars of whoever starts the Node (user, 2026-10-30) | no remote path may change how the Node runs or weaken its security settings |
 
-Decisions still with the user: native shell yes or no and which (PWA, Tauri, Electron);
-`p2-embed-web`; approval policies in Phase 3 or Phase 6; usage observed locally now or wait for
-provider data; transcripts read through the Node or stored in the log; config read-only or
-writable; committing the `design.md` edits (unlocks the bento overview).
+Decided on 2026-10-30 (user): approval policies (auto-approve or deny rules) go to Phase 6 with
+automation and budgets; every decision stays human until then.
+
+Decisions still with the user: transcripts read through the Node or stored in the log;
+committing the `design.md` edits (not finished yet; unlocks the bento overview).
 
 ### Phase 4 — mobile
 
@@ -548,9 +551,10 @@ OpenCode adapter (1.x and 2.x), the Claude Code adapter and the fake exist.
   Claude Code: `>= 2.1.310, < 3.0.0`, verified live on 2.1.312 (the user-run live test behind
   `TSUKURU_CLAUDE_LIVE=1` passed on 2026-10-30). Verify: pass with warnings, 0 critical; CI
   green on Linux and Windows. README documents the provider, its auth note and its caveats.
-  Follow-ups: skip system transcript entries instead of empty `other` rows; close the reply
-  command when the session goes idle with a permission still pending; the child-environment
-  filter drops a fixed list of host-session names.
+  Follow-ups: ~~skip system transcript entries instead of empty `other` rows~~ (done on
+  `fix/p5-followups`); close the reply command when the session goes idle with a permission
+  still pending (open: its terminal outcome needs a user decision); the child-environment
+  filter drops a fixed list of host-session names (open).
 
 ### Phase 6 — advanced
 
