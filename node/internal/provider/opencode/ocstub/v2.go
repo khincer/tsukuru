@@ -25,28 +25,30 @@ type V2 struct {
 
 	mu      sync.Mutex // guards everything below
 	seq     int
-	ids     []string          // session ids GET /api/session lists, in first-seen order
-	pending map[string]string // permission id -> session id
-	active  map[string]bool   // sessions GET /api/session/active lists
-	failAct int               // status GET /api/session/active answers with, 0 = none
-	reqs    []string          // "METHOD path" of every request, in arrival order
-	bodies  []string          // "POST path?query body" of every POST, in arrival order
-	clash   map[string]bool   // sessions whose prompt answers 409 ConflictError
-	history map[string]int    // seeded message count per session; absent = the two-message default
-	outcome map[string]string // outcome of the default history's idle message; absent = succeeded
-	errs    map[string]string // error of that idle message, "" = none
-	runs    map[string]int    // runs Finish ended per session; the n-th makes a new idle message id
+	ids     []string               // session ids GET /api/session lists, in first-seen order
+	pending map[string]string      // permission id -> session id
+	active  map[string]bool        // sessions GET /api/session/active lists
+	failAct int                    // status GET /api/session/active answers with, 0 = none
+	reqs    []string               // "METHOD path" of every request, in arrival order
+	bodies  []string               // "POST path?query body" of every POST, in arrival order
+	clash   map[string]bool        // sessions whose prompt answers 409 ConflictError
+	history map[string]int         // seeded message count per session; absent = the two-message default
+	outcome map[string]string      // outcome of the default history's idle message; absent = succeeded
+	usage   map[string]seededUsage // cost and tokens per session; absent = zeros
+	errs    map[string]string      // error of that idle message, "" = none
+	runs    map[string]int         // runs Finish ended per session; the n-th makes a new idle message id
 	subs    map[chan string]struct{}
 }
 
 // NewV2 starts a v2 stub. An empty password disables auth.
 func NewV2(password string) *V2 {
-	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, outcome: map[string]string{}, errs: map[string]string{}, runs: map[string]int{}, clash: map[string]bool{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
+	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, outcome: map[string]string{}, usage: map[string]seededUsage{}, errs: map[string]string{}, runs: map[string]int{}, clash: map[string]bool{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/info", s.info)
 	api.HandleFunc("GET /api/session", s.listSessions)
 	api.HandleFunc("POST /api/session", s.createSession)
 	api.HandleFunc("GET /api/session/active", s.listActive)
+	api.HandleFunc("GET /api/session/{id}", s.getSession)
 	api.HandleFunc("GET /api/permission/request", s.listPermissions)
 	api.HandleFunc("GET /api/session/{id}/permission", s.sessionPermissions)
 	api.HandleFunc("GET /api/session/{id}/message", s.messages)
@@ -126,10 +128,26 @@ func (s *V2) info(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"version": "2.0.29", "pid": 1, "urls": []string{s.srv.URL}, "paths": map[string]string{"tmp": "/tmp"}})
 }
 
-// session is the Session.Info the stub serves for id.
-func session(id string) map[string]any {
-	return map[string]any{"id": id, "projectID": "prj_stub", "title": "Session " + id, "cost": 0,
-		"tokens":   map[string]any{"input": 0, "output": 0, "reasoning": 0, "cache": map[string]int{"read": 0, "write": 0}},
+// SeedUsage sets the cost and tokens the session reports (Session.Info.cost and .tokens);
+// without it they are all zero.
+func (s *V2) SeedUsage(sid string, cost float64, input, output, reasoning, cacheRead, cacheWrite int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.know(sid)
+	s.usage[sid] = seededUsage{cost, input, output, reasoning, cacheRead, cacheWrite}
+}
+
+// seededUsage is the cost and token totals SeedUsage records.
+type seededUsage struct {
+	cost                                            float64
+	input, output, reasoning, cacheRead, cacheWrite int
+}
+
+// session is the Session.Info the stub serves for id (mu held).
+func (s *V2) session(id string) map[string]any {
+	u := s.usage[id]
+	return map[string]any{"id": id, "projectID": "prj_stub", "title": "Session " + id, "cost": u.cost,
+		"tokens":   map[string]any{"input": u.input, "output": u.output, "reasoning": u.reasoning, "cache": map[string]int{"read": u.cacheRead, "write": u.cacheWrite}},
 		"time":     map[string]int{"created": 1, "updated": 2},
 		"location": map[string]string{"directory": "/stub"}}
 }
@@ -138,10 +156,25 @@ func (s *V2) listSessions(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	out := []map[string]any{}
 	for _, id := range s.ids {
-		out = append(out, session(id))
+		out = append(out, s.session(id))
 	}
 	s.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"data": out, "cursor": map[string]any{}})
+}
+
+// getSession answers GET /api/session/{id} (session.get): the Session.Info of a listed session,
+// 404 SessionNotFoundError otherwise.
+func (s *V2) getSession(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	s.mu.Lock()
+	known := slices.Contains(s.ids, sid)
+	info := s.session(sid)
+	s.mu.Unlock()
+	if !known {
+		sessionNotFound(w, sid)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"data": info})
 }
 
 func (s *V2) createSession(w http.ResponseWriter, r *http.Request) {
@@ -151,8 +184,9 @@ func (s *V2) createSession(w http.ResponseWriter, r *http.Request) {
 	s.seq++
 	id := "ses_" + strconv.Itoa(s.seq)
 	s.know(id)
+	info := s.session(id)
 	s.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"data": session(id)})
+	writeJSON(w, 200, map[string]any{"data": info})
 }
 
 func (s *V2) listActive(w http.ResponseWriter, r *http.Request) {

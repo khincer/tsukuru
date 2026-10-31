@@ -9,22 +9,44 @@ import (
 	"tsukuru/node/internal/provider/claude"
 	"tsukuru/node/internal/provider/fake"
 	"tsukuru/node/internal/provider/opencode"
+	"tsukuru/node/internal/provider/opencode/ocstub"
 )
 
-// TestCapabilitiesUsageTable pins which providers claim usage. The OpenCode and Claude
-// rows turn true in their own slices; until then their Usage is a stub.
+// connected returns an OpenCode adapter that has probed the given stub URL.
+func connected(t *testing.T, url string) *opencode.Adapter {
+	t.Helper()
+	a, err := opencode.New(opencode.NewConfig(url, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if _, err := a.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// TestCapabilitiesUsageTable pins which providers claim usage. The Claude row turns true in
+// its own slice; until then its Usage is a stub. OpenCode claims it only on a 2.x server, and
+// only once Connect has probed the version.
 func TestCapabilitiesUsageTable(t *testing.T) {
 	oc, err := opencode.New(opencode.NewConfig("http://127.0.0.1:1", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
+	v2stub, v1stub := ocstub.NewV2(""), ocstub.New("")
+	defer v2stub.Close()
+	defer v1stub.Close()
 	cases := []struct {
 		name string
 		p    provider.Provider
 		want bool
 	}{
 		{"fake", fake.New(), true},
-		{"opencode", oc, false},
+		{"opencode before Connect", oc, false},
+		{"opencode v2", connected(t, v2stub.URL()), true},
+		{"opencode v1", connected(t, v1stub.URL()), false},
 		{"claude", claude.New(claude.Config{}), false},
 	}
 	for _, c := range cases {

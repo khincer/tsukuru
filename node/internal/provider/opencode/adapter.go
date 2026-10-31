@@ -71,16 +71,18 @@ type Adapter struct {
 	started bool
 	be      backend // v1 until Connect selects; always read through backend()
 	queued  bool    // Capabilities.QueuedPrompts; set by Connect after the version probe
+	usage   bool    // Capabilities.Usage; set by Connect after the version probe
 }
 
 // Capabilities reports what this adapter supports, without any I/O. Permissions are
 // durable (OpenCode keeps them across a Node restart) and transcripts are real; neither
-// session creation nor an "always" reply is offered. QueuedPrompts is final once Connect
-// has returned: true on a 2.x server, false on 1.x (unverified, kept conservative).
+// session creation nor an "always" reply is offered. QueuedPrompts and Usage are final once
+// Connect has returned: true on a 2.x server, false on 1.x (QueuedPrompts unverified, kept
+// conservative; Usage has no 1.x source).
 func (a *Adapter) Capabilities() provider.Capabilities {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: a.queued}
+	return provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: a.queued, Usage: a.usage}
 }
 
 // New validates the URL: no userinfo, http(s) only, and plain http only to loopback.
@@ -164,6 +166,7 @@ func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 	a.be = be
 	_, a.runs = be.(v2)
 	a.queued = a.runs
+	a.usage = a.runs
 	a.mu.Unlock()
 	return a.start(ctx)
 }
@@ -696,9 +699,10 @@ func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, erro
 	return a.backend().createSession(ctx, rules)
 }
 
-// Usage is unsupported until the OpenCode usage slice lands; it makes no request.
-func (a *Adapter) Usage(context.Context, string) (*provider.Usage, error) {
-	return nil, errors.ErrUnsupported
+// Usage reads the session's provider-reported totals through the backend: OpenCode 2.x
+// answers them, 1.x (and an adapter not yet connected) is ErrUnsupported without a request.
+func (a *Adapter) Usage(ctx context.Context, sid string) (*provider.Usage, error) {
+	return a.backend().usage(ctx, sid)
 }
 
 var _ provider.Provider = (*Adapter)(nil)
