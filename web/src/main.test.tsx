@@ -112,3 +112,49 @@ it('ignores a legacy #token= fragment: nothing stored, nothing sent, the prompt 
   expect(localStorage.length + sessionStorage.length).toBe(0)
   expect(screen.getByLabelText(PROMPT)).toBeInTheDocument()
 })
+
+// D8: a window that already holds a working login keeps it. The fragment is stripped first in every
+// branch; only the probe decides whether the code is ever sent.
+const HELD = { credential: 'OLD-SECRET', id: 'o0' }
+
+it('with a working credential the code is dropped: stripped first, never exchanged (D8)', async () => {
+  setCredential(HELD)
+  const calls = await boot('#code=abc', snap(), snap(), approvals())
+
+  expect(h.order).toEqual(['replace', 'render'])
+  expect(calls.some((c) => c.url === '/api/v1/auth/exchange')).toBe(false)
+  expect(calls[0]?.url).toBe('/api/v1/sessions')
+  expect(calls[0]?.headers.get('Authorization')).toBe('Bearer OLD-SECRET')
+  expect(calls[0]?.hash).toBe('')
+  expect(location.href).not.toContain('abc')
+  expect(localStorage.getItem('tsukuru.credential')).toBe(JSON.stringify(HELD))
+})
+
+it('a held credential the Node rejects falls back to the exchange, fragment already gone (D8)', async () => {
+  setCredential(HELD)
+  const calls = await boot(
+    '#code=abc',
+    json(401, { error: { code: 'unauthenticated', message: 'no' } }),
+    json(201, CRED),
+    snap(),
+    approvals(),
+  )
+
+  expect(h.order).toEqual(['replace', 'render'])
+  expect(calls.slice(0, 2).map((c) => c.url)).toEqual(['/api/v1/sessions', '/api/v1/auth/exchange'])
+  expect(calls.slice(0, 2).map((c) => c.hash)).toEqual(['', ''])
+  expect(JSON.parse(calls[1]?.body ?? '')).toEqual({ code: 'abc' })
+  expect(location.href).not.toContain('abc')
+  expect(localStorage.getItem('tsukuru.credential')).toBe(
+    JSON.stringify({ credential: 'K-SECRET', id: 'd1' }),
+  )
+})
+
+it('a probe outage still exchanges the code and leaks neither it nor a credential (D8)', async () => {
+  setCredential(HELD)
+  const calls = await boot('#code=abc', new TypeError('down'), json(201, CRED), snap(), approvals())
+
+  expect(calls[1]?.url).toBe('/api/v1/auth/exchange')
+  expect(location.href).not.toContain('abc')
+  expect(document.body.textContent).not.toMatch(/abc|OLD-SECRET|K-SECRET/)
+})

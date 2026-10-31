@@ -1,5 +1,5 @@
 import { api, ApiError } from '../api/client'
-import { clearToken, getId, setCredential, setToken } from '../token/token'
+import { clearToken, getId, getToken, setCredential, setToken } from '../token/token'
 import { errorText } from './ui'
 
 // Notices carry no request data: a code, credential or token is never interpolated into a sentence.
@@ -24,6 +24,23 @@ async function exchange(code: string): Promise<string | null> {
 }
 
 export const pair = exchange
+
+// A window that already holds a login must not add a device each time a pair link is opened (the
+// desktop shell opens one on every launch). One side-effect-free authenticated read says whether the
+// held login still works: 2xx drops the code. Anything else (401, an outage, a 5xx) exchanges it as
+// before, so a failed probe can cost one extra device but never leaves the user unpaired. A 401 also
+// clears the dead credential (client.ts), and a failed exchange still keeps whatever login is held.
+export async function pairUnlessHeld(code: string): Promise<string | null> {
+  if (getToken() !== null) {
+    try {
+      await api.sessions()
+      return null
+    } catch {
+      // not proven good: fall through and use the code
+    }
+  }
+  return exchange(code)
+}
 
 // A pasted link only exchanges. A bare value that the exchange 401s may be a TSUKURU_TOKEN: verify it with one call.
 export async function connect(input: string): Promise<string | null> {
