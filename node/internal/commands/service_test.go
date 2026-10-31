@@ -1721,7 +1721,7 @@ func TestRecoveryOnlyTouchesDispatchedCommands(t *testing.T) {
 	}
 }
 
-// afterRecoveryCommit is the per-command seam cmd/tsukuru stops a run at, so it must run
+// afterRecoveryCommit is the per-command seam nodeapp stops a run at, so it must run
 // exactly once per recovery that commits — not per step, not per run — and never for a
 // run that recovered nothing. Without "once per command" there is no "between two commits"
 // for a test to stand on.

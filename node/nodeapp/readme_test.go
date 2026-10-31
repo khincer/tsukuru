@@ -1,4 +1,4 @@
-package main
+package nodeapp
 
 import (
 	"os"
@@ -10,7 +10,7 @@ import (
 // accepts, what it reads and what it cannot promise. Each phrase below is a claim of the spec
 // (D11 auth note, LC13 caveats) or a setting a user must be able to find.
 func TestReadmeDocumentsClaudeRangesAndAuthNote(t *testing.T) {
-	raw, err := os.ReadFile("../../../README.md")
+	raw, err := os.ReadFile("../../README.md")
 	if err != nil {
 		t.Fatal(err)
 	}
