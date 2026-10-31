@@ -33,6 +33,7 @@ func (w *fakeWindow) rec(s string)      { w.mu.Lock(); w.calls = append(w.calls,
 func (w *fakeWindow) SetURL(u string)   { w.rec("url:" + u) }
 func (w *fakeWindow) Show()             { w.rec("show") }
 func (w *fakeWindow) Focus()            { w.rec("focus") }
+func (w *fakeWindow) Restore()          { w.rec("restore") }
 func (w *fakeWindow) SetTitle(t string) { w.rec("title:" + t) }
 func (w *fakeWindow) log() []string {
 	w.mu.Lock()
