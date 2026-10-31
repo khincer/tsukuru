@@ -158,7 +158,7 @@ func TestSecondCloseWhileDrainingIsCancelled(t *testing.T) {
 }
 
 // DS-5.S1 order + DS-5.S2: Quit comes only after Run returned, with exit 0.
-// (The fixed-text dialogs arrive with U2c; Serve has no dialog hook yet.)
+// (No dialog after a user close: see TestUserCloseNeverShowsADialog.)
 func TestRunZeroAfterCloseExitsZeroNoDialog(t *testing.T) {
 	r := newDrainRig(0)
 	r.start(t)
@@ -278,10 +278,15 @@ func TestLeaseHeldByNonShellNodeUsesLeaseDialogNotFocus(t *testing.T) {
 	s := New()
 	s.Probe = func(string) error { return nil }
 	s.Run = func(context.Context, nodeapp.Options) int { return 3 }
+	al := newAlerts(&events{})
+	s.Alert = al.alert
 	got := make(chan int, 1)
 	s.Quit = func(e int) { got <- e }
 	if exit := s.Serve(context.Background(), w); exit != 3 {
 		t.Errorf("Serve = %d, want 3", exit)
+	}
+	if shown := al.shown(); len(shown) != 1 || shown[0] != wantLease {
+		t.Errorf("dialogs = %q, want the lease text once", shown)
 	}
 	for _, c := range w.log() {
 		if c == "focus" || c == "restore" {
