@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { StrictMode } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError } from '../api/client'
-import { json } from '../test/fetch'
+import { json, stubUsage } from '../test/fetch'
 import {
   approvalsFor,
   boot,
@@ -1301,4 +1301,16 @@ it('while the current device is being revoked, every Revoke and the bar Sign out
   expect(screen.getByRole('button', { name: /sign out/i })).toBeDisabled()
   await openGate(() => revoke.open())
   await screen.findByLabelText(PROMPT)
+})
+
+it('the sessions list never reads usage: the line lives in the session header only', async () => {
+  boot(snap(0, [one(), one({ id: 's2', title: 'billing work' })]), approvalsRes(0))
+  const usageCalls = stubUsage()
+  history.replaceState(null, '', '/#/projects/p1')
+  render(<App />)
+
+  expect(await screen.findByText('i18n work')).toBeInTheDocument()
+  expect(screen.getByText('billing work')).toBeInTheDocument()
+  await act(async () => {})
+  expect(usageCalls).toHaveLength(0)
 })
