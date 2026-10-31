@@ -10,8 +10,10 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 
 	"tsukuru/desktop/internal/webdist"
@@ -27,11 +29,18 @@ const AddrEnv = "TSUKURU_ADDR"
 // ErrPortBusy reports that Addr is already in use.
 var ErrPortBusy = errors.New("shell: port is busy")
 
+// ClosingTitle is the fixed window title shown while the Node drains.
+const ClosingTitle = "Tsukuru - closing, waiting for agents to stop"
+
+// SingleInstanceID identifies the desktop app to the single-instance lock.
+const SingleInstanceID = "dev.tsukuru.desktop"
+
 // Window is the part of the native window the shell drives.
 type Window interface {
 	SetURL(url string)
 	Show()
 	Focus()
+	Restore()
 	SetTitle(title string)
 }
 
@@ -42,6 +51,80 @@ type Shell struct {
 	Web     fs.FS
 	Sink    io.Writer
 	Version string
+	// Quit ends the app with the given process exit code. Serve calls it once,
+	// and only after Run has returned.
+	Quit func(exit int)
+
+	mu      sync.Mutex
+	win     Window
+	cancel  context.CancelFunc
+	closing bool // the first close was seen; the Node is draining
+	done    bool // Run returned; closes are our own Quit
+}
+
+// DenyAll answers 403 to every request and never calls next. It is the
+// outermost layer of Wails' asset server, which hosts the runtime bridge.
+func DenyAll(http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	})
+}
+
+// OnClose reports whether the window close must be vetoed. The first close
+// cancels the Node's context and shows ClosingTitle; the window stays open
+// until Run returns and Serve quits. A close that arrives when no Node is
+// running (before Serve, or after Run returned) is allowed.
+func (s *Shell) OnClose() bool {
+	s.mu.Lock()
+	if s.cancel == nil || s.done {
+		s.mu.Unlock()
+		return false
+	}
+	first := !s.closing
+	s.closing = true
+	cancel, win := s.cancel, s.win
+	s.mu.Unlock()
+	if first {
+		cancel()
+		win.SetTitle(ClosingTitle)
+	}
+	return true
+}
+
+// OnSecondInstance runs in the first instance when another launch is refused:
+// it brings the window back. It never starts or touches the Node.
+func (s *Shell) OnSecondInstance() {
+	s.mu.Lock()
+	win := s.win
+	s.mu.Unlock()
+	if win == nil {
+		return
+	}
+	win.Restore()
+	win.Focus()
+}
+
+// Serve is Start plus the lifecycle: it keeps w for OnClose and
+// OnSecondInstance, and calls Quit with the exit code once Run has returned.
+// A probe failure counts as exit 1.
+func (s *Shell) Serve(ctx context.Context, w Window) int {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s.mu.Lock()
+	s.win, s.cancel = w, cancel
+	s.mu.Unlock()
+
+	exit, err := s.Start(ctx, w)
+	if err != nil {
+		exit = 1
+	}
+	s.mu.Lock()
+	s.done = true
+	s.mu.Unlock()
+	if s.Quit != nil {
+		s.Quit(exit)
+	}
+	return exit
 }
 
 // New returns a Shell wired to the real Node, the real probe and the embedded client.
