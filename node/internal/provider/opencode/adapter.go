@@ -696,6 +696,11 @@ func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, erro
 	return a.backend().createSession(ctx, rules)
 }
 
+// Usage is unsupported until the OpenCode usage slice lands; it makes no request.
+func (a *Adapter) Usage(context.Context, string) (*provider.Usage, error) {
+	return nil, errors.ErrUnsupported
+}
+
 var _ provider.Provider = (*Adapter)(nil)
 
 // tracker turns raw frames into deduped provider events. It is owned by a

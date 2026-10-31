@@ -84,6 +84,23 @@ type Session struct {
 	Updated   int64  `json:"updated"`
 }
 
+// Usage is what a provider reports a session has consumed. A field the provider did not
+// report is nil and absent from the JSON: a reported 0 is a value, and nothing is ever
+// defaulted to 0. CostUSD is always the provider's own figure, never computed here.
+type Usage struct {
+	// Source is "session_total" (a provider-kept running total) or "message_sum" (the sum
+	// of per-message figures).
+	Source           string   `json:"source"`
+	InputTokens      *int64   `json:"input_tokens,omitempty"`
+	OutputTokens     *int64   `json:"output_tokens,omitempty"`
+	ReasoningTokens  *int64   `json:"reasoning_tokens,omitempty"`
+	CacheReadTokens  *int64   `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens *int64   `json:"cache_write_tokens,omitempty"`
+	CostUSD          *float64 `json:"cost_usd,omitempty"`
+	// Partial: the cost is a lower bound because the provider could not price every model.
+	Partial bool `json:"partial"`
+}
+
 // Capabilities says what a provider can do. It is serializable (GET /node reports it)
 // and needs no I/O to read. StartSession, AlwaysReply, PermissionsDurable and
 // Transcripts are constant from construction: a wrong PermissionsDurable would select
@@ -101,6 +118,9 @@ type Capabilities struct {
 	Transcripts bool `json:"transcripts"`
 	// QueuedPrompts: a prompt sent to a busy session is queued rather than refused.
 	QueuedPrompts bool `json:"queued_prompts"`
+	// Usage: Usage returns provider-reported consumption. Like QueuedPrompts it is final
+	// once Connect has returned.
+	Usage bool `json:"usage"`
 }
 
 type Provider interface {
@@ -139,4 +159,10 @@ type Provider interface {
 	// empty slice, since clamping a caller's limit is the API's job. Content is
 	// returned as the provider holds it: scrubbing and capping happen above.
 	Messages(ctx context.Context, sessionID string, limit int) ([]Message, error)
+
+	// Usage returns what the provider reports the session has consumed. An unknown
+	// session returns ErrSessionNotFound (wrapped); a known session with nothing to
+	// report returns nil, nil. A provider without the capability returns
+	// errors.ErrUnsupported (wrapped).
+	Usage(ctx context.Context, sessionID string) (*Usage, error)
 }
