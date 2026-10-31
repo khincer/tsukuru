@@ -275,7 +275,7 @@ func TestChildEnvDropsHostSessionVars(t *testing.T) {
 var nestedKeeps = []string{"CLAUDE_CODE_USE_BEDROCK=1", "claude_code_use_vertex=1", "CLAUDE_CODE_USE_FOUNDRY=1",
 	"CLAUDE_CODE_SKIP_BEDROCK_AUTH=1", "Claude_Code_Skip_Vertex_Auth=1", "CLAUDE_CODE_MAX_OUTPUT_TOKENS=8000",
 	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "claude_code_disable_terminal_title=1",
-	"ANTHROPIC_API_KEY=k", "ANTHROPIC_BASE_URL=u", "anthropic_model=m", "CLAUDE_CONFIG_DIR=/c", "PATH=/bin"}
+	"CLAUDE_CODE_OAUTH_TOKEN=t", "ANTHROPIC_API_KEY=k", "ANTHROPIC_BASE_URL=u", "anthropic_model=m", "CLAUDE_CONFIG_DIR=/c", "PATH=/bin"}
 
 // Host settings a Claude desktop host was seen passing (names only), plus the
 // extra names of the nested rule.
@@ -312,7 +312,6 @@ func TestChildEnvNotNestedLeavesClaudeSettingsAlone(t *testing.T) {
 	// Without CLAUDECODE the Node runs from a terminal: only the TSUKURU_* names and
 	// the fixed host-session list (CLAUDE_PID among them) are dropped.
 	in := append(append([]string(nil), nestedDrops...), nestedKeeps...)
-	in = append(in, "CLAUDE_CODE_OAUTH_TOKEN=t")
 	var want []string
 	for _, kv := range in {
 		if !strings.EqualFold(kv, "CLAUDE_PID=v") {
