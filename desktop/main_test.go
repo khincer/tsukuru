@@ -1,0 +1,115 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+
+	"tsukuru/desktop/internal/shell"
+	"tsukuru/node/nodeapp"
+)
+
+type recWindow struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (w *recWindow) rec(s string)      { w.mu.Lock(); w.calls = append(w.calls, s); w.mu.Unlock() }
+func (w *recWindow) SetURL(u string)   { w.rec("url") }
+func (w *recWindow) Show()             { w.rec("show") }
+func (w *recWindow) Focus()            { w.rec("focus") }
+func (w *recWindow) Restore()          { w.rec("restore") }
+func (w *recWindow) SetTitle(t string) { w.rec("title") }
+func (w *recWindow) log() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return strings.Join(w.calls, "|")
+}
+
+// NC-1.S4 / A5 / A-S2: Wails is only a window host. The app options carry no
+// services (no JS binding), no asset handler, and a middleware that refuses
+// every request the asset server could otherwise answer.
+func TestWailsAppOptionsExposeNoServicesNoAssetsNoBinding(t *testing.T) {
+	o := appOptions(shell.New())
+	if len(o.Services) != 0 {
+		t.Errorf("Services = %d, want none", len(o.Services))
+	}
+	if o.Assets.Handler != nil {
+		t.Error("Assets.Handler must be nil: Wails serves no content")
+	}
+	if o.Assets.Middleware == nil {
+		t.Fatal("Assets.Middleware must be the deny-all layer")
+	}
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("next reached") })
+	for _, target := range []string{"/", "/wails/runtime?object=2&method=2"} {
+		rec := httptest.NewRecorder()
+		o.Assets.Middleware(next).ServeHTTP(rec, httptest.NewRequest("POST", "http://wails.localhost"+target, nil))
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("middleware %s = %d, want 403", target, rec.Code)
+		}
+	}
+	if o.Logger == nil {
+		t.Error("Logger must be set so Wails never falls back to a stderr logger")
+	}
+}
+
+// DS-3: the options name the single-instance lock, a second launch exits
+// quietly, and the callback brings the first window back.
+func TestAppOptionsSingleInstanceFocusesTheFirstWindow(t *testing.T) {
+	sh := shell.New()
+	o := appOptions(sh)
+	si := o.SingleInstance
+	if si == nil || si.UniqueID != shell.SingleInstanceID || si.ExitCode != 0 {
+		t.Fatalf("SingleInstance = %+v, want UniqueID %q and exit 0", si, shell.SingleInstanceID)
+	}
+	if si.OnSecondInstanceLaunch == nil {
+		t.Fatal("OnSecondInstanceLaunch must be set")
+	}
+
+	w := &recWindow{}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	sh.Probe = func(string) error { return nil }
+	sh.Run = func(ctx context.Context, _ nodeapp.Options) int {
+		close(started)
+		<-release
+		return 0
+	}
+	done := make(chan int, 1)
+	go func() { done <- sh.Serve(context.Background(), w) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run never started")
+	}
+	// The arguments of the second launch may carry anything: they are ignored.
+	si.OnSecondInstanceLaunch(application.SecondInstanceData{Args: []string{"--secret=ZXCV5678"}})
+	if got := w.log(); got != "restore|focus" {
+		t.Errorf("window calls = %q, want restore|focus", got)
+	}
+	close(release)
+	<-done
+}
+
+// The window starts hidden with no URL and a neutral title: the one
+// navigation (with the pairing fragment) happens from OnReady only.
+func TestWindowOptionsStartHiddenWithoutURL(t *testing.T) {
+	o := windowOptions()
+	if !o.Hidden {
+		t.Error("the window must start hidden until the Node is ready")
+	}
+	if o.URL != "" {
+		t.Errorf("URL = %q, want empty (OnReady navigates once)", o.URL)
+	}
+	if o.Title == "" || strings.Contains(o.Title, "://") {
+		t.Errorf("Title = %q, want a plain product title", o.Title)
+	}
+}
