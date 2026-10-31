@@ -25,8 +25,11 @@ const maxCount = 1 << 53
 // hasUnknownModelCost. A limit: two processes writing one session at the same time are
 // unverified and may show less than was spent.
 //
-// A session whose transcript has no usable cost-state is a known session with no data
-// (nil, nil). Only these keys are decoded, no message content, so none can reach the result
+// Without a usable cost-state, the assistant message.usage objects are summed instead
+// (source message_sum, no cost, never partial): one entry per message.id, a later line
+// replacing an earlier one; sidechain entries count; a usage without an id counts once per
+// line. A transcript with neither is a known session with no data (nil, nil). Only these
+// keys are decoded, no message content, so none can reach the result
 // or an error. Every field degrades alone: a wrong-typed, negative, fractional or over-2^53
 // value is absent, never zero. The session must be a UUID with a transcript (else
 // ErrSessionNotFound, before any file is opened); errors use fixed text.
@@ -52,6 +55,7 @@ func (s *sessionScan) usage(ctx context.Context, sid string) (*provider.Usage, e
 	defer f.Close()
 
 	var newest *costStateLine
+	var sum messageSum
 	d := newDecoder(io.NewSectionReader(f, 0, math.MaxInt64), DefaultMaxLine)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -65,15 +69,93 @@ func (s *sessionScan) usage(ctx context.Context, sid string) (*provider.Usage, e
 			return nil, errTranscript
 		}
 		var e costStateLine
-		if over || json.Unmarshal(line, &e) != nil || e.Type != "cost-state" {
+		if over || json.Unmarshal(line, &e) != nil {
 			continue
 		}
-		newest = &e
+		switch e.Type {
+		case "cost-state":
+			newest = &e
+		case "assistant":
+			sum.add(e.Message)
+		}
 	}
-	if newest == nil {
-		return nil, nil
+	if newest != nil {
+		if u := newest.usage(); u != nil {
+			return u, nil
+		}
 	}
-	return newest.usage(), nil
+	return sum.usage(), nil
+}
+
+// messageSum folds assistant message.usage: one entry per message.id (a later line replaces
+// an earlier one, since lines sharing an id repeat the same usage); a usage object without a
+// usable id is kept once per line and never merged.
+type messageSum struct {
+	byID  map[string]*provider.Usage
+	loose []*provider.Usage
+}
+
+func (m *messageSum) add(raw json.RawMessage) {
+	var msg assistantMessage
+	if json.Unmarshal(raw, &msg) != nil {
+		return
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(msg.Usage, &keys) != nil {
+		return
+	}
+	u := &provider.Usage{}
+	add(&u.InputTokens, keys["input_tokens"])
+	add(&u.OutputTokens, keys["output_tokens"])
+	add(&u.CacheReadTokens, keys["cache_read_input_tokens"])
+	add(&u.CacheWriteTokens, keys["cache_creation_input_tokens"])
+	var details map[string]json.RawMessage
+	if json.Unmarshal(keys["output_tokens_details"], &details) == nil {
+		add(&u.ReasoningTokens, details["thinking_tokens"])
+	}
+	var id string
+	if json.Unmarshal(msg.ID, &id) != nil || id == "" {
+		m.loose = append(m.loose, u)
+		return
+	}
+	if m.byID == nil {
+		m.byID = map[string]*provider.Usage{}
+	}
+	m.byID[id] = u
+}
+
+// usage is the message_sum result (no cost), or nil when no message reported a token count.
+func (m *messageSum) usage() *provider.Usage {
+	total := &provider.Usage{Source: "message_sum"}
+	fold := func(u *provider.Usage) {
+		plus(&total.InputTokens, u.InputTokens)
+		plus(&total.OutputTokens, u.OutputTokens)
+		plus(&total.ReasoningTokens, u.ReasoningTokens)
+		plus(&total.CacheReadTokens, u.CacheReadTokens)
+		plus(&total.CacheWriteTokens, u.CacheWriteTokens)
+	}
+	for _, u := range m.byID {
+		fold(u)
+	}
+	for _, u := range m.loose {
+		fold(u)
+	}
+	if total.InputTokens == nil && total.OutputTokens == nil && total.ReasoningTokens == nil &&
+		total.CacheReadTokens == nil && total.CacheWriteTokens == nil {
+		return nil
+	}
+	return total
+}
+
+// plus adds src to *dst when src is present, creating *dst on the first one.
+func plus(dst **int64, src *int64) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		*dst = new(int64)
+	}
+	**dst += *src
 }
 
 // costStateLine is the part of a cost-state entry that is read. The fields stay raw so that
@@ -83,6 +165,13 @@ type costStateLine struct {
 	Cost    json.RawMessage `json:"totalCostUSD"`
 	Unknown json.RawMessage `json:"hasUnknownModelCost"`
 	Models  json.RawMessage `json:"modelUsage"`
+	Message json.RawMessage `json:"message"`
+}
+
+// assistantMessage is the part of an assistant message that is read: its id and usage.
+type assistantMessage struct {
+	ID    json.RawMessage `json:"id"`
+	Usage json.RawMessage `json:"usage"`
 }
 
 // usage maps the entry, or nil when it reports nothing at all.
