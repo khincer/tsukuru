@@ -407,7 +407,27 @@ func run(ctx context.Context, stderr io.Writer, stdin io.Reader) int {
 	if !runDone {
 		<-runErr
 	}
+	// The provider closes its stream once its own processes are gone (Claude ends each
+	// child with a grace). Wait for that within the same budget, draining what it still
+	// sends: nothing reads the stream any more.
+	if !drained(sctx, ch) {
+		log.Warn("provider did not stop", "within", shutdownTimeout)
+	}
 	return code
+}
+
+// drained reads ch until it is closed (true) or ctx ends first (false).
+func drained(ctx context.Context, ch <-chan provider.Event) bool {
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return true
+			}
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 // printPair prints the one pair line, the shape startup and a re-mint share.
