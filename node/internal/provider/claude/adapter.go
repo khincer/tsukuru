@@ -158,7 +158,7 @@ func newStdio(cfg spawnConfig) (ccSession, error) {
 // Capabilities are constant: permissions die with the child, transcripts are on
 // disk, and a prompt sent to a busy child is queued (live check L6).
 func (a *Adapter) Capabilities() provider.Capabilities {
-	return provider.Capabilities{Transcripts: true, QueuedPrompts: true}
+	return provider.Capabilities{Transcripts: true, QueuedPrompts: true, Usage: true}
 }
 
 // Connect resolves the binary (refusing a .cmd/.bat shim) and gates its version
@@ -572,9 +572,9 @@ func (a *Adapter) Messages(ctx context.Context, sid string, limit int) ([]provid
 	return a.scan.messages(ctx, sid, limit)
 }
 
-// Usage is unsupported until the Claude usage slice lands; it reads nothing.
-func (a *Adapter) Usage(context.Context, string) (*provider.Usage, error) {
-	return nil, errors.ErrUnsupported
+// Usage reports a session's usage from its transcript (see usage.go).
+func (a *Adapter) Usage(ctx context.Context, sid string) (*provider.Usage, error) {
+	return a.scan.usage(ctx, sid)
 }
 
 var _ provider.Provider = (*Adapter)(nil)

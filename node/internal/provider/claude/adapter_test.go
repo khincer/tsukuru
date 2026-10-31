@@ -484,7 +484,7 @@ func TestPumpNeverBlocksSendPromptWhenOutUndrained(t *testing.T) {
 }
 
 func TestClaudeCapabilitiesConstant(t *testing.T) {
-	want := provider.Capabilities{Transcripts: true, QueuedPrompts: true}
+	want := provider.Capabilities{Transcripts: true, QueuedPrompts: true, Usage: true}
 	for name, a := range map[string]*Adapter{"before Connect": New(Config{}), "after start": newRig(t).a} {
 		if got := a.Capabilities(); got != want {
 			t.Fatalf("%s: %+v, want %+v", name, got, want)
