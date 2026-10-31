@@ -27,7 +27,9 @@ func TestReadmeDocumentsClaudeRangesAndAuthNote(t *testing.T) {
 		"label":            `"Claude"`,
 		"auth: own cli":    "locally installed, logged-in Claude Code CLI",
 		"auth: own use":    "on your own machine, for your own use",
-		"auth: third part": "third-party products may not offer claude.ai login",
+		"auth: third part": "Anthropic does not allow third-party products to offer claude.ai login",
+		"auth: no login":   "never asks for, passes or stores a login",
+		"auth: terms":      "check Anthropic's current terms",
 		"auth: no bare":    "never passes `--bare`",
 		"auth: no creds":   "never reads or stores Claude credential files",
 		"allow rules": "allow rules were not observed to auto-approve under the stdio permission prompt; " +
@@ -39,5 +41,9 @@ func TestReadmeDocumentsClaudeRangesAndAuthNote(t *testing.T) {
 		if !strings.Contains(readme, want) {
 			t.Errorf("README.md lacks the %s: %q", name, want)
 		}
+	}
+	// The rule is stated plainly, not softened.
+	if strings.Contains(readme, "may not offer claude.ai login") {
+		t.Errorf("README.md still softens the claude.ai login rule to \"may not\"")
 	}
 }

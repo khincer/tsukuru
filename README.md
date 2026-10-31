@@ -49,9 +49,10 @@ variable is set). A missing or wrong password is reported as a 401 that names bo
 `TSUKURU_PROVIDER=claude` drives Claude Code instead of OpenCode. The Node drives your
 own locally installed, logged-in Claude Code CLI, on your own machine, for your own use:
 it starts `claude` itself, one process per active session, and talks to it over its
-stream-json protocol. As found in Claude Code's documentation, third-party products may not
-offer claude.ai login, so Tsukuru never asks for one: it never passes `--bare` (which would
-skip your login) and never reads or stores Claude credential files. It only reads the session transcripts under
+stream-json protocol. Anthropic does not allow third-party products to offer claude.ai
+login. Tsukuru only drives your own locally installed, logged-in CLI and never asks for,
+passes or stores a login: it never passes `--bare` (which would skip your login) and never
+reads or stores Claude credential files. It only reads the session transcripts under
 `<config>/projects/*/*.jsonl`. The client labels the provider "Claude". No legal conclusion
 is drawn here; check Anthropic's current terms for your use.
 
