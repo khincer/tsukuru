@@ -99,6 +99,9 @@ func TestOcstubV2SchemaConformance(t *testing.T) {
 	check("resp.permissions", get("/api/permission/request"))
 	check("resp.sessionPermissions", get("/api/session/ses_1/permission"))
 	check("resp.messages", get("/api/session/ses_1/message?limit=5&order=desc"))
+	check("resp.session", get("/api/session/ses_1"))
+	s.SeedUsage("ses_1", 0.42, 1000, 200, 50, 300, 40)
+	check("resp.session", get("/api/session/ses_1"))
 
 	// Request bodies the adapter will send are valid, and the stub accepts them.
 	reqCreate := `{"permissions":[{"action":"bash","resource":"*","effect":"allow"}]}`
@@ -133,10 +136,50 @@ func TestOcstubV2SchemaConformance(t *testing.T) {
 		t.Fatalf("unknown session: %d %s", code, out)
 	}
 	check("SessionNotFoundErrorEncoded", out)
+	if code, out, _ = doAt(t, s.srv.URL, "GET", "/api/session/nope", "", ""); code != 404 {
+		t.Fatalf("unknown session detail: %d %s", code, out)
+	}
+	check("SessionNotFoundErrorEncoded", out)
 	if code, out = post("/api/session/ses_1/permission/gone/reply", `{"decision":"once"}`); code != 404 {
 		t.Fatalf("unknown permission: %d %s", code, out)
 	}
 	check("PermissionNotFoundErrorEncoded", out)
+}
+
+// GET /api/session/{id} answers the Session.Info of a known session: zeros by default, the
+// SeedUsage values when seeded; an unknown session is 404 SessionNotFoundError.
+func TestV2StubSessionDetailServesSeededUsage(t *testing.T) {
+	s := NewV2("")
+	defer s.Close()
+	s.AddSession("ses_1")
+	s.AddSession("ses_2")
+	s.SeedUsage("ses_1", 0.42, 1000, 200, 50, 300, 40)
+	read := func(sid string) (code int, info struct {
+		Data struct {
+			ID     string
+			Cost   float64
+			Tokens struct {
+				Input, Output, Reasoning int
+				Cache                    struct{ Read, Write int }
+			}
+		}
+	}) {
+		t.Helper()
+		code, body, _ := doAt(t, s.srv.URL, "GET", "/api/session/"+sid, "", "")
+		json.Unmarshal([]byte(body), &info)
+		return code, info
+	}
+	code, got := read("ses_1")
+	if code != 200 || got.Data.ID != "ses_1" || got.Data.Cost != 0.42 || got.Data.Tokens.Input != 1000 || got.Data.Tokens.Output != 200 ||
+		got.Data.Tokens.Reasoning != 50 || got.Data.Tokens.Cache.Read != 300 || got.Data.Tokens.Cache.Write != 40 {
+		t.Errorf("seeded session: %d %+v", code, got)
+	}
+	if code, got = read("ses_2"); code != 200 || got.Data.Cost != 0 || got.Data.Tokens.Input != 0 {
+		t.Errorf("unseeded session: %d %+v, want zeros", code, got)
+	}
+	if code, _ = read("ses_none"); code != 404 {
+		t.Errorf("unknown session: %d, want 404", code)
+	}
 }
 
 // The event route speaks the live envelope: server.connected first, then whatever Emit and
