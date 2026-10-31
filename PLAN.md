@@ -30,7 +30,7 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 | `tsukuru-architecture-plan` (slice 1) | protocol schema, append-only event store, command state machine, provider contract, fake provider, acceptance loop | archived |
 | `p0-opencode-adapter` (slice 2) | real OpenCode HTTP/SSE adapter, reconnect + resync, httptest stub, mutex-serialised `Service` | archived |
 | `p0-node-api` (slice 3a) | REST + WebSocket API, Host/Origin/token security baseline, runnable `cmd/tsukuru`, CI workflow | archived |
-| `p0-web-ui` (slice 3b) | token handling, typed API client, reducer, WS stream, screens, approvals/prompt/abort, static serving + CSP, CI `web` job, README | **code merged, SDD not closed** (see Housekeeping) |
+| `p0-web-ui` (slice 3b) | token handling, typed API client, reducer, WS stream, screens, approvals/prompt/abort, static serving + CSP, CI `web` job, README | archived (2026-10-30) |
 
 ### Phase 1, slice 4 — `p1-atomic-recovery` (shipped, PRs #1–#4)
 
@@ -445,10 +445,10 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 
 ## Housekeeping (do first, small)
 
-1. **Close `p0-web-ui` in SDD.** The code merged but there is no verify report or archive
-   report, and the tasks ledger (`sdd/p0-web-ui/tasks`) is stale. Run verify against the
-   spec, then archive. The runtime ledger still holds one interrupted attempt for
-   `p0-web-ui`.
+1. ~~Close `p0-web-ui` in SDD~~ — done 2026-10-30: the interrupted ledger attempt was reset
+   (user-approved), verify passed with warnings on current `main` (eight p0 requirements are
+   superseded by later changes), and the change is archived. A manual browser pass against the
+   `fake` provider (the `ses_demo` flow, the Vite proxy, the CSP console check) stays user-owned.
 2. ~~Sync local `main`~~ — done.
 3. ~~Phantom modified files~~ — resolved. The contents were byte-identical to `HEAD`;
    git only held stale index metadata, and `git add -u` cleared it.
@@ -537,20 +537,20 @@ notifications (APNs/FCM) are introduced here, not earlier. Desktop stays before 
 ### Phase 5 — more providers
 
 Claude Code, behind the capability-based `Provider` interface. Codex is omitted for now
-(user decision, 2026-10-30); the rest of the plan is unchanged. The
-interface is provisional until the Claude Code adapter exists (its approval mechanism
-differs); expect one revision. Today the OpenCode adapter, the fake and (locally) the Claude Code
-adapter exist.
+(user decision, 2026-10-30); the rest of the plan is unchanged. The `Provider` interface got
+its one revision with the Claude Code adapter (capabilities, non-durable recovery). Today the
+OpenCode adapter (1.x and 2.x), the Claude Code adapter and the fake exist.
 
-- `p5-claude-code` (in progress): the Claude Code adapter landed locally through PR 18 of 19, as
-  stacked local commits that are not pushed (no per-slice CI by choice; a batch push and CI run
-  come later). `TSUKURU_PROVIDER=claude` now selects it, with `TSUKURU_CLAUDE_BIN` and
-  `TSUKURU_CLAUDE_PERMISSION_MODE` (`default` or `acceptEdits`), and the Settings screen labels
-  it "Claude". The provider is Windows-only (a Job Object owns the process tree). Supported
-  Claude Code: `>= 2.1.310, < 3.0.0`, verified live on 2.1.312. Still pending: SL (PR 19), the
-  user-run live test behind `TSUKURU_CLAUDE_LIVE=1`; then verify, the batch push with CI
-  (the Linux run of the Node is unproven until then), and archive. README documents the
-  provider, its auth note and its caveats.
+- ~~`p5-claude-code`~~ — shipped and archived (PRs #73–#82, then #83 with slices 9–19 kept as
+  separate commits). `TSUKURU_PROVIDER=claude` selects it, with `TSUKURU_CLAUDE_BIN` and
+  `TSUKURU_CLAUDE_PERMISSION_MODE` (`default` or `acceptEdits`); the Settings screen labels it
+  "Claude". The provider is Windows-only (a Job Object owns the process tree). Supported
+  Claude Code: `>= 2.1.310, < 3.0.0`, verified live on 2.1.312 (the user-run live test behind
+  `TSUKURU_CLAUDE_LIVE=1` passed on 2026-10-30). Verify: pass with warnings, 0 critical; CI
+  green on Linux and Windows. README documents the provider, its auth note and its caveats.
+  Follow-ups: skip system transcript entries instead of empty `other` rows; close the reply
+  command when the session goes idle with a permission still pending; the child-environment
+  filter drops a fixed list of host-session names.
 
 ### Phase 6 — advanced
 
@@ -588,7 +588,7 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p1-idempotency` | #715 |
 | `p1-projects` | `sdd/p1-projects/archive-report` (verify #721) |
 | `p1-resync-errors` | proposal #791, spec #792, design #793, tasks #794, verify #796 |
-| `p0-web-ui` | none yet (proposal #612, spec #613, design #614, tasks #615) |
+| `p0-web-ui` | #1293 (verify #640) |
 | `p2-public-origin` | #983 |
 | `p2-pairing-codes` | #1005 (verify #1004) |
 | `p2-reconnect-nudge` | #1014 (explore #1007, verify #1013) |
@@ -598,3 +598,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p3-opencode-v2-gate` | #1105 (live check #1093, verify #1104) |
 | `p3-transcripts` | not archived yet, slice 7 pending (tasks #1120, verify #1123) |
 | `p5-opencode-v2` | #1165 (verify #1164) |
+| `p5-claude-code` | #1289 (livecheck #1185, verify #1287) |
