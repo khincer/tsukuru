@@ -101,6 +101,32 @@ and needs the dev origin allowlisted: it refuses an Origin that is neither loopb
 nor listed. The Vite page has no pairing fragment to exchange, so paste the printed
 pair link into the prompt.
 
+## Desktop app (Windows 11)
+
+`desktop/` is a native window (Wails v3, WebView2) that runs the Node in-process and shows
+the embedded web client. It is Windows 11 only for now and needs the Microsoft Edge WebView2
+Runtime; without it the app says so in a dialog and exits.
+
+```powershell
+cd desktop
+pwsh ./build.ps1      # builds web/, copies web/dist into the embedded path, builds tsukuru-desktop.exe
+```
+
+- The Node listens on the fixed address `127.0.0.1:7878`. If that port is taken, a dialog
+  says so and the app exits.
+- One window at a time: starting it again focuses the first one.
+- Closing the window drains the Node first (up to 35 seconds for agents to stop), then exits.
+- It pairs itself: no code is printed or shown. A login the client already holds is kept.
+- It shares the Node's database and lease, so it cannot run next to a plain `tsukuru` Node
+  on the same database. The second one shows a dialog and exits.
+- **Known gap:** Wails v3.0.0 has no hook to block navigation away from the client on
+  Windows. The shell denies every request to Wails' own asset server (so its JS bridge is
+  unreachable), and the client renders text only with no outside links. Revisit when Wails
+  adds a navigation hook.
+- Follow-ups: tray, notifications and an installer. CI builds and tests it on
+  `windows-latest`, but that job has not run yet (Actions is blocked by a billing issue);
+  the checks so far are local, and the window itself was not checked by hand.
+
 ## Remote access over Tailscale
 
 The Node only ever binds loopback. To reach it from another device on your tailnet,
