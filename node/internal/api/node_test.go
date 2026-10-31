@@ -103,10 +103,10 @@ func TestNodeInfoIncludesProvider(t *testing.T) {
 	if err := json.Unmarshal(body.Provider["capabilities"], &caps); err != nil {
 		t.Fatalf("capabilities: %v", err)
 	}
-	// the fake's defaults: durable permissions, transcripts and queued prompts
-	want := map[string]bool{"start_session": false, "always_reply": false, "permissions_durable": true, "transcripts": true, "queued_prompts": true}
+	// the fake's defaults: durable permissions, transcripts, queued prompts and usage
+	want := map[string]bool{"start_session": false, "always_reply": false, "permissions_durable": true, "transcripts": true, "queued_prompts": true, "usage": true}
 	if len(caps) != len(want) {
-		t.Fatalf("capabilities = %v, want exactly five booleans", caps)
+		t.Fatalf("capabilities = %v, want exactly six booleans", caps)
 	}
 	for k, v := range want {
 		if got, ok := caps[k]; !ok || got != v {

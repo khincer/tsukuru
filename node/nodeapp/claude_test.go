@@ -90,7 +90,7 @@ func TestRunClaudeSelectedReportsNonDurableOnNode(t *testing.T) {
 	caps, _ := p["capabilities"].(map[string]any)
 	want := map[string]any{
 		"start_session": false, "always_reply": false, "permissions_durable": false,
-		"transcripts": true, "queued_prompts": true,
+		"transcripts": true, "queued_prompts": true, "usage": false,
 	}
 	if p["name"] != "claude" || len(caps) != len(want) {
 		t.Fatalf("provider = %v", m["provider"])

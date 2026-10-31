@@ -412,6 +412,8 @@ export interface components {
             transcripts: boolean;
             /** @description A prompt sent to a busy session is queued, not refused */
             queued_prompts: boolean;
+            /** @description Usage returns provider-reported consumption. Not yet in required: the next slice makes it required with the web fixtures */
+            usage?: boolean;
         };
         GitChangedFile: {
             /** @description Repository-root-relative. Never absolute: the response must not publish the operator's directory layout */

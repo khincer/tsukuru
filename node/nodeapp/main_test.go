@@ -1961,7 +1961,7 @@ func TestRunNodeReportsTheProviderName(t *testing.T) {
 	m := nodeInfo(t, start(t, nil))
 	p, _ := m["provider"].(map[string]any)
 	caps, _ := p["capabilities"].(map[string]any)
-	if p["name"] != "fake" || len(caps) != 5 || caps["permissions_durable"] != true {
+	if p["name"] != "fake" || len(caps) != 6 || caps["usage"] != true || caps["permissions_durable"] != true {
 		t.Errorf("provider = %v", m["provider"])
 	}
 }

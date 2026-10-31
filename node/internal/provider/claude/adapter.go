@@ -572,4 +572,9 @@ func (a *Adapter) Messages(ctx context.Context, sid string, limit int) ([]provid
 	return a.scan.messages(ctx, sid, limit)
 }
 
+// Usage is unsupported until the Claude usage slice lands; it reads nothing.
+func (a *Adapter) Usage(context.Context, string) (*provider.Usage, error) {
+	return nil, errors.ErrUnsupported
+}
+
 var _ provider.Provider = (*Adapter)(nil)

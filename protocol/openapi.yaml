@@ -436,6 +436,7 @@ components:
         permissions_durable: {type: boolean, description: Pending permissions survive a Node restart}
         transcripts: {type: boolean, description: Messages returns real history}
         queued_prompts: {type: boolean, description: "A prompt sent to a busy session is queued, not refused"}
+        usage: {type: boolean, description: "Usage returns provider-reported consumption. Not yet in required: the next slice makes it required with the web fixtures"}
     GitChangedFile:
       type: object
       additionalProperties: false
