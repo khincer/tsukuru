@@ -117,6 +117,9 @@ pwsh ./build.ps1      # builds web/, copies web/dist into the embedded path, bui
 - One window at a time: starting it again focuses the first one.
 - Closing the window drains the Node first (up to 35 seconds for agents to stop), then exits.
 - It pairs itself: no code is printed or shown. A login the client already holds is kept.
+- The Node's log goes to `%LOCALAPPDATA%\Tsukuru\logs\tsukuru.log`. Past 5 MiB it rotates
+  to `tsukuru.log.1`, keeping three old files. It never holds the pairing code or a
+  credential. If the file cannot be opened, the app starts anyway with no log.
 - It shares the Node's database and lease, so it cannot run next to a plain `tsukuru` Node
   on the same database. The second one shows a dialog and exits.
 - **Known gap:** Wails v3.0.0 has no hook to block navigation away from the client on

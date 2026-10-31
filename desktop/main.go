@@ -19,6 +19,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 
+	"tsukuru/desktop/internal/logfile"
 	"tsukuru/desktop/internal/shell"
 )
 
@@ -65,11 +66,13 @@ func (a window) Focus()               { a.w.Focus() }
 func (a window) Restore()             { a.w.Restore() }
 func (a window) SetTitle(t string)    { a.w.SetTitle(t) }
 
-// wire connects the real dialog and the real WebView2 detection to the shell.
-// The headless core never shows a dialog on its own.
+// wire connects the real dialog, the real WebView2 detection and the real log
+// file to the shell. The headless core never shows a dialog or writes a file on
+// its own. The log opens in Serve, so a refused second launch never touches it.
 func wire(sh *shell.Shell) {
 	sh.Alert = alert
 	sh.WebView2 = webview2Installed
+	sh.OpenLog = logfile.OpenDefault
 }
 
 func main() {

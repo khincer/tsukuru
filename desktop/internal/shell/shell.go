@@ -51,6 +51,10 @@ type Shell struct {
 	Web     fs.FS
 	Sink    io.Writer
 	Version string
+	// OpenLog opens the file the Node logs to for one Run; it is closed when Run
+	// returns. Nil, or an error, leaves the Node on Sink: a log is never a reason
+	// not to start. Quiet keeps the pairing code out of it either way.
+	OpenLog func() (io.WriteCloser, error)
 	// Quit ends the app with the given process exit code. Serve calls it once,
 	// and only after Run has returned.
 	Quit func(exit int)
@@ -173,8 +177,15 @@ func (s *Shell) Start(ctx context.Context, w Window) (int, error) {
 	if err := s.Probe(Addr); err != nil {
 		return 0, err
 	}
+	sink := s.Sink
+	if s.OpenLog != nil {
+		if f, err := s.OpenLog(); err == nil {
+			defer f.Close()
+			sink = f
+		}
+	}
 	exit := s.Run(ctx, nodeapp.Options{
-		Stderr:  s.Sink,
+		Stderr:  sink,
 		Stdin:   nil,
 		Web:     s.Web,
 		Quiet:   true,

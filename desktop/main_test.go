@@ -6,6 +6,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -97,6 +99,25 @@ func TestAppOptionsSingleInstanceFocusesTheFirstWindow(t *testing.T) {
 	}
 	close(release)
 	<-done
+}
+
+// wire gives the shell the real log file: %LocalAppData%\Tsukuru\logs\tsukuru.log.
+func TestWireOpensTheLogUnderLocalAppData(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("LocalAppData", base)
+	sh := shell.New()
+	wire(sh)
+	if sh.OpenLog == nil {
+		t.Fatal("wire leaves OpenLog nil: the Node's log is discarded")
+	}
+	f, err := sh.OpenLog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := os.Stat(filepath.Join(base, "Tsukuru", "logs", "tsukuru.log")); err != nil {
+		t.Errorf("no log file under local app data: %v", err)
+	}
 }
 
 // The window starts hidden with no URL and a neutral title: the one
