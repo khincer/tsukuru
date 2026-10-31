@@ -502,8 +502,77 @@ func TestFakeMessagesReturnsCopy(t *testing.T) {
 	}
 }
 
+func usageOf(in int64, cost float64) *provider.Usage {
+	return &provider.Usage{Source: "session_total", InputTokens: &in, CostUSD: &cost}
+}
+
+func TestFakeUsageReturnsSeeded(t *testing.T) {
+	f := New()
+	if !f.Capabilities().Usage {
+		t.Fatal("the fake must report the usage capability by default")
+	}
+	f.SeedUsage("s1", usageOf(7, 0.25))
+	got, err := f.Usage(context.Background(), "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Source != "session_total" || *got.InputTokens != 7 || *got.CostUSD != 0.25 {
+		t.Fatalf("Usage = %+v, want the seeded value", got)
+	}
+	got.Source = "mutated"
+	*got.InputTokens = 99
+	again, _ := f.Usage(context.Background(), "s1")
+	if again.Source != "session_total" || *again.InputTokens != 7 {
+		t.Errorf("the fake changed through a returned value: %+v", again)
+	}
+}
+
+func TestFakeUsageUnknownSession(t *testing.T) {
+	f := New()
+	got, err := f.Usage(context.Background(), "nope")
+	if got != nil || !errors.Is(err, provider.ErrSessionNotFound) {
+		t.Fatalf("Usage = %+v, %v; want nil and ErrSessionNotFound", got, err)
+	}
+}
+
+func TestFakeUsageCancelledCtx(t *testing.T) {
+	f := New()
+	f.SeedUsage("s1", usageOf(1, 1))
+	f.UsageErr = errors.New("boom")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err := f.Usage(ctx, "s1")
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Usage = %+v, %v; want nil and context.Canceled (it wins over UsageErr)", got, err)
+	}
+}
+
+func TestFakeUsageUnseededIsNilNil(t *testing.T) {
+	f := New()
+	f.SetMessages("s1", msgs("a")) // a known session with no usage seeded
+	got, err := f.Usage(context.Background(), "s1")
+	if got != nil || err != nil {
+		t.Fatalf("Usage = %+v, %v; want nil, nil (known session, no data)", got, err)
+	}
+	f.SeedUsage("s2", nil) // seeding nil lists the session without data
+	if got, err = f.Usage(context.Background(), "s2"); got != nil || err != nil {
+		t.Fatalf("Usage after SeedUsage(nil) = %+v, %v; want nil, nil", got, err)
+	}
+}
+
+func TestFakeUsageErr(t *testing.T) {
+	f := New()
+	f.SeedUsage("s1", usageOf(1, 1))
+	want := errors.New("provider down")
+	f.UsageErr = want
+	got, err := f.Usage(context.Background(), "s1")
+	if got != nil || !errors.Is(err, want) {
+		t.Fatalf("Usage = %+v, %v; want nil and UsageErr", got, err)
+	}
+}
+
 func TestFakeCapabilitiesDefaults(t *testing.T) {
-	want := provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true}
+	want := provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true, Usage: true}
 	if got := New().Capabilities(); got != want {
 		t.Fatalf("Capabilities() = %+v, want %+v", got, want)
 	}
@@ -514,7 +583,7 @@ func TestFakeCapabilitiesOverride(t *testing.T) {
 	c := f.Capabilities()
 	c.PermissionsDurable = false
 	f.SetCapabilities(c)
-	want := provider.Capabilities{Transcripts: true, QueuedPrompts: true}
+	want := provider.Capabilities{Transcripts: true, QueuedPrompts: true, Usage: true}
 	if got := f.Capabilities(); got != want {
 		t.Fatalf("Capabilities() = %+v, want %+v", got, want)
 	}

@@ -35,8 +35,10 @@ type Fake struct {
 	SessionErrorsErr error
 	// MessagesErr, when set, makes Messages fail (after the ctx check).
 	MessagesErr error
+	// UsageErr, when set, makes Usage fail (after the ctx check).
+	UsageErr error
 
-	mu       sync.Mutex // guards Calls, pending, replied, closed, ch, sessions, status, prompts and msgs
+	mu       sync.Mutex // guards Calls, pending, replied, closed, ch, sessions, status, prompts, msgs and usage
 	ch       chan provider.Event
 	pending  map[string]string // permission id -> session id
 	replied  map[string]bool
@@ -46,13 +48,15 @@ type Fake struct {
 	errs     map[string]json.RawMessage // session id -> error of its newest run, from session.error events
 	prompts  int
 	msgs     map[string][]provider.Message // session id -> transcript, oldest first
+	usage    map[string]*provider.Usage    // session id -> seeded usage (nil value: known, no data)
 	caps     provider.Capabilities         // set by New; SetCapabilities overrides it
 }
 
 func New() *Fake {
 	f := &Fake{ch: make(chan provider.Event, 64), pending: map[string]string{}, replied: map[string]bool{},
 		status: map[string]string{}, errs: map[string]json.RawMessage{}, msgs: map[string][]provider.Message{},
-		caps: provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true}}
+		usage: map[string]*provider.Usage{},
+		caps:  provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true, Usage: true}}
 	f.OnReply = func(c Call) ([]provider.Event, error) {
 		return []provider.Event{
 			{Type: provider.PermissionReplied, SessionID: c.SessionID, PermissionID: c.PermissionID},
@@ -68,8 +72,8 @@ func New() *Fake {
 	return f
 }
 
-// Capabilities reports the fake's capabilities: durable permissions, transcripts and
-// queued prompts, and neither StartSession nor AlwaysReply, unless a test overrode them.
+// Capabilities reports the fake's capabilities: durable permissions, transcripts,
+// queued prompts and usage, and neither StartSession nor AlwaysReply, unless a test overrode them.
 func (f *Fake) Capabilities() provider.Capabilities {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -339,6 +343,55 @@ func cloneMessages(ms []provider.Message) []provider.Message {
 		out[i] = m
 	}
 	return out
+}
+
+// SeedUsage seeds the usage of sid and lists the session; a nil u makes it a known
+// session with no data. The value is deep-copied.
+func (f *Fake) SeedUsage(sid string, u *provider.Usage) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.see(sid)
+	f.usage[sid] = cloneUsage(u)
+}
+
+// Usage returns a copy of the seeded usage. A session that is neither seeded nor
+// otherwise known is ErrSessionNotFound; a known one with no usage is nil, nil. A
+// cancelled ctx wins over UsageErr.
+func (f *Fake) Usage(ctx context.Context, sid string) (*provider.Usage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.UsageErr != nil {
+		return nil, f.UsageErr
+	}
+	if u, ok := f.usage[sid]; ok {
+		return cloneUsage(u), nil
+	}
+	if _, ok := f.msgs[sid]; ok {
+		return nil, nil
+	}
+	return nil, provider.ErrSessionNotFound
+}
+
+// cloneUsage deep-copies u (nil stays nil) so neither side can change the other's pointers.
+func cloneUsage(u *provider.Usage) *provider.Usage {
+	if u == nil {
+		return nil
+	}
+	c := *u
+	for _, p := range []**int64{&c.InputTokens, &c.OutputTokens, &c.ReasoningTokens, &c.CacheReadTokens, &c.CacheWriteTokens} {
+		if *p != nil {
+			v := **p
+			*p = &v
+		}
+	}
+	if c.CostUSD != nil {
+		v := *c.CostUSD
+		c.CostUSD = &v
+	}
+	return &c
 }
 
 var _ provider.Provider = (*Fake)(nil)
