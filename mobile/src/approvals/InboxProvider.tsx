@@ -22,6 +22,8 @@ export type Inbox = {
   statuses: Readonly<Record<string, string>>;
   // false until the first approvals snapshot lands, so "empty" is never confused with "not yet"
   loaded: boolean;
+  // the same for the sessions snapshot, which lands on its own
+  sessionsLoaded: boolean;
   loadFailed: boolean;
   status: StreamStatus;
   // permission ids whose reply command has ended
@@ -55,6 +57,7 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
   const [log, dispatch] = useReducer(reducer, initialState);
   const [epoch, setEpoch] = useState(0);
   const [loaded, setLoaded] = useState(false);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [settled, setSettled] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -70,6 +73,7 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
     const resetAll = () => {
       dispatch({ type: "reset" });
       setLoaded(false);
+      setSessionsLoaded(false);
       setEpoch((e) => e + 1); // the stream resumes from its last seq, so only a new epoch reopens it at 0
     };
     const approvals = coalesce(async () => {
@@ -90,6 +94,7 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
         const res = await client.sessions();
         if (isReset(res.as_of_seq, at)) return resetAll();
         dispatch({ type: "sessions", res });
+        setSessionsLoaded(true);
       } catch {
         // group headings fall back to the session id; the approvals themselves are unaffected
       }
@@ -117,6 +122,7 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
     () => {
       dispatch({ type: "reset" });
       setLoaded(false);
+      setSessionsLoaded(false);
       void loaders.approvals();
       void loaders.sessions();
     },
@@ -132,12 +138,13 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
       sessions: log.sessions,
       statuses,
       loaded,
+      sessionsLoaded,
       loadFailed,
       status,
       settled,
       refetch: loaders.refetch,
     }),
-    [log.approvals, log.sessions, statuses, loaded, loadFailed, status, settled, loaders],
+    [log.approvals, log.sessions, statuses, loaded, sessionsLoaded, loadFailed, status, settled, loaders],
   );
   return <InboxContext.Provider value={value}>{p.children}</InboxContext.Provider>;
 }

@@ -10,10 +10,10 @@ import { StatusBadge } from "../../../sessions/StatusBadge";
 export default function SessionScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const { state } = useSession();
-  const { sessions, statuses, loaded } = useInbox();
+  const { sessions, statuses, sessionsLoaded } = useInbox();
   const session = sessions.find((s) => s.id === id);
   if (state.status !== "paired") return null;
-  if (!session) return <Text style={styles.pad}>{loaded ? "Session not found." : "Loading session..."}</Text>;
+  if (!session) return <Text style={styles.pad}>{sessionsLoaded ? "Session not found." : "Loading session..."}</Text>;
   return (
     <ScrollView>
       <View style={styles.pad}>

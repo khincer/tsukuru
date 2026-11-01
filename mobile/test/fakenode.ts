@@ -24,12 +24,17 @@ export function fakeNode() {
   const world = {
     sessions: [] as unknown[],
     approvals: [] as unknown[],
+    // when set, the sessions snapshot waits for it
+    sessionsGate: null as Promise<void> | null,
     control: async (): Promise<Response> => new Response(null, { status: 202 }),
   };
   const fetchImpl = jest.fn(async (url: string, init: RequestInit = {}) => {
     calls.push({ url, method: init.method ?? "GET", headers: (init.headers ?? {}) as Record<string, string>, body: init.body as string });
     if (url.endsWith("/approvals?state=pending")) return json(200, { as_of_seq: 1, approvals: world.approvals });
-    if (url.endsWith("/sessions")) return json(200, { as_of_seq: 1, sessions: world.sessions });
+    if (url.endsWith("/sessions")) {
+      await world.sessionsGate;
+      return json(200, { as_of_seq: 1, sessions: world.sessions });
+    }
     if (url.endsWith("/prompt") || url.endsWith("/abort")) return world.control();
     throw new Error("unexpected " + url);
   });

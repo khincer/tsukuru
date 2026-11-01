@@ -23,7 +23,7 @@ const Row = memo(function Row(p: { session: Session; status: string; pending: nu
 });
 
 export default function Sessions() {
-  const { sessions, statuses, approvals, loaded } = useInbox();
+  const { sessions, statuses, approvals, sessionsLoaded } = useInbox();
   const pending = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const a of approvals) counts[a.session_id] = (counts[a.session_id] ?? 0) + 1;
@@ -35,7 +35,7 @@ export default function Sessions() {
       data={sessions}
       keyExtractor={(s) => s.id}
       renderItem={({ item }) => <Row session={item} status={statuses[item.id] ?? item.status} pending={pending[item.id] ?? 0} />}
-      ListEmptyComponent={<Text style={styles.status}>{loaded ? "No sessions yet." : "Loading sessions..."}</Text>}
+      ListEmptyComponent={<Text style={styles.status}>{sessionsLoaded ? "No sessions yet." : "Loading sessions..."}</Text>}
     />
   );
 }

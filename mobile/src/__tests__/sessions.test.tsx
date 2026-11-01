@@ -70,6 +70,21 @@ it("shows fixed empty text only after the first snapshot", async () => {
   expect(await screen.findByText("No sessions yet.")).toBeTruthy();
 });
 
+it("never shows the empty text before the sessions snapshot lands, even once approvals have", async () => {
+  const n = fakeNode();
+  let release = () => {};
+  n.world.sessionsGate = new Promise<void>((r) => (release = r));
+  n.world.sessions = [sessionOf("s1", "billing work")];
+  await open("/sessions", n);
+  await waitFor(() => expect(n.sent("/approvals?state=pending")).toHaveLength(1));
+  await act(async () => {}); // let the approvals snapshot settle
+
+  expect(screen.getByText("Loading sessions...")).toBeTruthy();
+  expect(screen.queryByText("No sessions yet.")).toBeNull();
+  await act(async () => release());
+  expect(await screen.findByText("billing work")).toBeTruthy();
+});
+
 it("is reachable from home", async () => {
   await open("/", fakeNode(), false);
   await fireEvent.press(await screen.findByText("Sessions"));
