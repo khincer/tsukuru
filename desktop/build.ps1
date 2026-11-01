@@ -33,6 +33,10 @@ if ($SkipExe) { return }
 
 Push-Location $root
 try {
+    # Icon resource: go-winres is pinned by the tool directive in go.mod. The
+    # generated .syso is gitignored and picked up by go build.
+    go run github.com/tc-hib/go-winres make --in winres/winres.json --arch amd64
+    if ($LASTEXITCODE -ne 0) { throw "go-winres failed" }
     # production: Wails' debug logger writes to stderr otherwise.
     $env:CGO_ENABLED = '0'
     go build -tags production -ldflags '-H windowsgui' -o tsukuru-desktop.exe .

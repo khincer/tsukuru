@@ -115,15 +115,30 @@ pwsh ./build.ps1      # builds web/, copies web/dist into the embedded path, bui
 - The Node listens on the fixed address `127.0.0.1:7878`. If that port is taken, a dialog
   says so and the app exits.
 - One window at a time: starting it again focuses the first one.
-- Closing the window drains the Node first (up to 35 seconds for agents to stop), then exits.
+- Closing the window hides it to the tray; the Node keeps running and port 7878 stays served.
+  Left-click the tray icon, or choose Open, to bring it back (starting the app again does
+  the same). Quit in the tray menu drains the Node first (up to 35 seconds for agents to
+  stop), then exits. If the tray cannot be created, closing the window drains and exits.
+- A Windows toast says "An agent is waiting for your approval" (or "N approvals waiting"),
+  at most one per ~10 seconds, and only while the window is not visible and focused. Clicking
+  it opens the approvals screen. The text is fixed: no titles, paths or codes. The first time
+  the window hides to the tray, one notice says the app is still running there.
+- Toasts register per user, with no installer, under `HKCU\Software\Classes\AppUserModelId\Tsukuru`
+  (a `CustomActivator` GUID) and `HKCU\Software\Classes\CLSID\{that GUID}\LocalServer32` (the
+  exe path). Moving the exe leaves a stale `LocalServer32` until the app runs again from the
+  new place. To remove them, delete those two keys; the first-hide marker is
+  `%LOCALAPPDATA%\Tsukuru\first-hide`.
 - It pairs itself: no code is printed or shown. A login the client already holds is kept.
+- The Node's log goes to `%LOCALAPPDATA%\Tsukuru\logs\tsukuru.log`. Past 5 MiB it rotates
+  to `tsukuru.log.1`, keeping three old files. It never holds the pairing code or a
+  credential. If the file cannot be opened, the app starts anyway with no log.
 - It shares the Node's database and lease, so it cannot run next to a plain `tsukuru` Node
   on the same database. The second one shows a dialog and exits.
 - **Known gap:** Wails v3.0.0 has no hook to block navigation away from the client on
   Windows. The shell denies every request to Wails' own asset server (so its JS bridge is
   unreachable), and the client renders text only with no outside links. Revisit when Wails
   adds a navigation hook.
-- Follow-ups: tray, notifications and an installer. CI builds and tests it on
+- Follow-ups: an installer. The tray and toasts are built; their manual checks on Windows 11 are pending. CI builds and tests it on
   `windows-latest`, but that job has not run yet (Actions is blocked by a billing issue);
   the checks so far are local, and the window itself was not checked by hand.
 

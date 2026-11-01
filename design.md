@@ -12,6 +12,7 @@ The interface should not look like a typical AI dashboard, crypto terminal, or f
 * observation over noise
 * precision over visual effects
 * warmth without becoming playful
+* asymmetry over uniformity
 
 The Japanese influence should be **atmospheric rather than literal**. Avoid relying on obvious cultural symbols, kanji decoration, anime aesthetics, rising suns, samurai imagery, or ornamental patterns.
 
@@ -166,7 +167,8 @@ Use weight and spacing before adding additional colors.
 
 ## 6. Grid and Layout
 
-The interface should use a strict alignment system.
+Desktop is a **bento grid**: a set of regions of genuinely different size, each holding one thing,
+laid out on a strict 4px rhythm. The grid compresses travel. It never compresses space.
 
 Recommended base spacing unit:
 
@@ -184,38 +186,118 @@ Desktop content should normally sit inside a centered container with generous ma
 
 Avoid making every screen full-width simply because the viewport allows it.
 
+### 6.1 Bento is a flow, not a template
+
+This is the most important rule in the document. A bento layout turns generic the moment its cells
+are placed by hand.
+
+**Do not** author `grid-template-areas`. Do not hand-tune each cell's column span per breakpoint. Do
+not appoint a permanent "big one on the left".
+
+**Do** let each cell declare how much track it needs from what it holds, and let the track resolve
+placement:
+
+```css
+.grid { display: grid; gap: 24px; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); }
+.cell--wide { grid-column: span 2; }
+.cell--tall { grid-row: span 2; }
+```
+
+The asymmetry should fall out of the content. A cell holding six sessions is wide because it has six
+sessions. A cell holding one number is narrow. If a cell's size is a decision a designer made rather
+than something the content implies, the layout is a template wearing a grid.
+
+### 6.2 Asymmetry has to be earned
+
+Every bento screen needs at least one region meaningfully larger than the others, and it must be the
+screen's reason for existing. Uniform cells are a card wall with extra steps.
+
+```text
+What is the operator here to see?   → that region is the large one
+What merely needs to be present?    → those regions are the small ones
+```
+
+### 6.3 Collapse is part of the design
+
+A grid that only exists above 1200px is a desktop toy. Every grid has a documented one-column
+collapse, and the collapse order is the §20 priority order — not DOM order. Approvals come first,
+because on a phone they are the point.
+
+### 6.4 Bento is not everywhere
+
+Bento is a layout for **overviews**: places where several independent facts are true at once and the
+operator is scanning rather than reading.
+
+It is wrong wherever one thing outranks the rest:
+
+* the **session screen** — the approval outranks the chronicle, so it does not get a turn in the
+  grid. See §12.
+* the **chronicle** — an hour of activity is a run of lines, not a set of cells. See §14.
+* the **token gate** — one field, one column, never a grid.
+
+Refusing bento where it would flatten a decision is what keeps the system honest. A design language
+applied everywhere is decoration.
+
+### 6.5 What bento is allowed to replace
+
+Bento replaces the *scroll* between independent facts. It does not replace the space that separates
+concepts (§2), the border that marks a boundary, or the row rule that separates items inside a cell.
+
+If a change removes `gap: 24px` in order to fit more on screen, it has confused compression with
+density.
+
 ## 7. Surfaces
 
-Avoid excessive card usage.
-
-A surface should exist because it represents a meaningful boundary.
-
-Preferred hierarchy:
+Three tiers. The bento grid makes this hierarchy load-bearing, because a grid will happily give equal
+weight to things that are not equally important.
 
 ```text
-Canvas
-  └── Section
-       └── Content group
-            └── Row / item
+Canvas     the page, warm neutral, no boundary
+  └── Region    a meaningful boundary: border + surface, generous padding
+       └── Cell    only where a region splits into independent facts
+            └── Rule / row / entry    the atoms, separated by rules and space
 ```
 
-rather than:
+**Regions** are the primary unit. Most screens need one or two, and will not need a cell at all.
 
-```text
-Canvas
-  └── Card
-       └── Card
-            └── Card
-                 └── Card
-```
+**Cells** are born only when a region holds genuinely independent facts that want different weights.
+A cell earns its existence by finishing this sentence:
 
-Use borders, spacing, and typography to establish hierarchy before shadows.
+> This is a cell because ______.
+
+If the answer is "there was room", it is not a cell. It is filler.
+
+### 7.1 Cells stay quiet
+
+A cell is a boundary, not a lift. It obeys the same rules as everything else on the page:
+
+* no shadow used as elevation
+* the same `--border`, `--surface`, and radius as any other surface
+* no per-cell accent
+* padding from the 4px rhythm, never a per-card number
+
+Cells that need to be special are regions, not cells.
+
+### 7.2 The decision keeps its own boundary
+
+Exactly one thing on any screen may be visually louder than the grid around it, and it is the thing
+that needs a human. On the session screen that is the approval. It gets a border, a surface, and
+generous space, and it never becomes one cell among equals. See §12.
+
+### 7.3 One accent, one job
+
+The accent marks the operator's attention — a working agent, an approval waiting. Exactly two things
+earn it. Everything else is `--muted` or `--subtle`.
+
+A cell may not bring its own colour.
 
 ### Shadows
 
-Use very subtle shadows only when elevation is necessary.
+Use very subtle shadows only when elevation is genuinely necessary, which is almost never.
 
-The product should feel more like a well-designed notebook or desk than a floating SaaS dashboard.
+The product should feel more like a well-designed notebook or desk than a floating SaaS dashboard. A
+shadow under every cell is the loudest available way to say "generic dashboard", and it is the one
+thing that would undo the rest of this section.
 
 ## 8. Navigation
 
@@ -264,14 +346,32 @@ CHAMPIONS DRAW
 3 agents · 1 waiting · 2 working
 ```
 
-Then show:
+Then compose the overview as a bento grid (§6). Each cell is named by what it holds, and whatever
+needs attention gets the space:
 
-1. active plans
+```text
+┌────────────────────────────────┬───────────────┐
+│                                │  ATTENTION    │
+│  AGENTS                        │  1 waiting    │
+│  the working set               ├───────────────┤
+│                                │  PLAN         │
+│                                │  7 / 10       │
+├────────────────────────────────┴───────────────┤
+│  RECENT ACTIVITY                               │
+└────────────────────────────────────────────────┘
+```
+
+Build the cells in this order:
+
+1. things requiring attention
 2. agents
-3. things requiring attention
+3. active plans
 4. recent activity
 5. git changes
 6. usage
+
+The operator should read the shape of the grid before reading a single word. If the cells come out
+uniform, the layout has failed regardless of how it looks.
 
 ## 10. Agent Cards
 
@@ -349,6 +449,14 @@ Show:
 * affected files/environment when available
 * risk level
 
+### 12.1 The approval is never a cell
+
+On the session screen the approval is the reason the screen exists. It gets a boundary of its own
+and it sits beside the chronicle, not inside the grid with it.
+
+An approval rendered as one cell among equals has already told the operator it is a status update.
+It is not a status update; it is the only thing on the page asking for a human.
+
 ## 13. Plans
 
 Plans should be visualized as a calm progression rather than a project-management board.
@@ -390,6 +498,15 @@ Each entry should be compact and timestamped.
 Use grouping by time rather than oversized activity cards.
 
 The user should be able to scan an hour of activity quickly.
+
+### 14.1 The chronicle is never bento
+
+Activity is a sequence, not a set of facts. Entries are rows separated by rules, and no amount of
+screen width changes that.
+
+The instant an entry becomes a cell, the eye starts looking for the next box instead of reading down.
+That is the opposite of scanning an hour of work. Where bento applies to an overview screen, the
+recent-activity cell holds the top of this chronicle — never the whole of it.
 
 ## 15. Summaries
 
@@ -518,6 +635,15 @@ Prioritize:
 
 The user should be able to understand their entire agent environment in less than 30 seconds.
 
+### 20.1 Collapse order is the priority order
+
+Every bento grid collapses to one column, and the order it collapses in is this list — not DOM
+order. This is why §6.3 treats collapse as part of the layout rather than as a fallback breakpoint.
+
+On the session screen the approval moves above the chronicle on collapse, even though the chronicle
+is the longer element and sits first in the DOM. The operator should never scroll to find the thing
+that is waiting for them.
+
 ## 21. Desktop Philosophy
 
 Desktop is where the user investigates.
@@ -634,13 +760,18 @@ The mark should work at favicon/app-icon scale.
 * use warm neutrals
 * make system state obvious
 * prefer borders over heavy shadows
-* create calm dashboards
+* let cell size fall out of content, never out of a template
+* give every bento screen one honestly large region
 * make approvals feel deliberate
 * treat summaries as first-class content
 
 ### Don't
 
-* build a generic SaaS card wall
+* hand-place cells with `grid-template-areas`
+* let cells come out uniform because the grid made them that way
+* fill a cell with a number that does not answer a question
+* give the approval or the chronicle a turn in the grid
+* shadow every cell
 * use neon AI aesthetics
 * overuse gradients
 * animate everything

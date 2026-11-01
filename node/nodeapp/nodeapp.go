@@ -213,6 +213,13 @@ type Options struct {
 	Quiet bool
 	// Version is what /node reports; empty means the build's default, "dev".
 	Version string
+	// OnApprovalAsked and OnApprovalResolved hear, in order, each permission the provider asks
+	// for and each one replied or settled, once the event is durably in the log. They carry
+	// identifiers only. They fire for live events only: nothing found in the database at
+	// startup, and nothing the startup reconcile expires, ever reaches them. They run on one
+	// goroutine of their own, so a slow hook delays later hooks but never the Node; a panic
+	// in one is contained. Nil is allowed.
+	OnApprovalAsked, OnApprovalResolved func(sessionID, permissionID string)
 }
 
 // Run is the Node. It returns 0 after a clean shutdown, 2 for a configuration
@@ -402,6 +409,9 @@ func Run(ctx context.Context, o Options) int {
 
 	// 5. Serve. The Port is the one actually bound: Host and Origin are checked against it.
 	runErr := make(chan error, 1)
+	// Installed only now, after recovery and the reconcile: what they replayed or expired can
+	// never reach an embedder's hook, and nothing ingests before Run starts.
+	svc.OnApproval = startApprovalQueue(root, o.OnApprovalAsked, o.OnApprovalResolved)
 	go func() { runErr <- svc.Run(root, ch) }()
 	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, PublicOrigin: public, Web: webTree, Log: log,
 		NodeID: nodeID, Version: nodeVersion, StartedAt: startedAt, ProviderName: providerName, Creds: creds,

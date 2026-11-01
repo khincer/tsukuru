@@ -46,6 +46,11 @@ var (
 // is written); Abort keeps it so a Prompt queued behind it cannot reach the provider
 // first. Narrowing Abort's hold is possible but changes that ordering.
 type Service struct {
+	// OnApproval, when set, hears each live approval ask and resolve once its row is
+	// committed. It runs with mu held, so it must return at once; it must be set before the
+	// Service ingests anything and never changed after. It carries identifiers only.
+	OnApproval func(ApprovalEvent)
+
 	// ProviderTimeout bounds each provider call made under mu; zero means 30s. Its clock
 	// starts once mu is held, so waiting for the lock never eats it, and it covers only
 	// the call: the bookkeeping after a failure runs on the caller's ctx, not on the
@@ -83,6 +88,37 @@ type Service struct {
 	// next approval is expired, so a test can stop ReconcileApprovals at that exact boundary.
 	// It is nil in production.
 	afterReconcileAppend func()
+}
+
+// ApprovalEvent is what OnApproval hears: a permission asked (Asked) or resolved, by session
+// and permission id. A resolve is a live replied, or a command that settled the permission
+// (SUCCEEDED, or REJECTED because the provider already had it resolved). FAILED, CANCELLED
+// and node.abort leave the card retryable (Store.Pending), so they resolve nothing. Replayed
+// and reconciled state never reaches the hook.
+type ApprovalEvent struct {
+	Asked        bool
+	SessionID    string
+	PermissionID string
+}
+
+// notifyApproval calls OnApproval, if set. mu is held.
+func (s *Service) notifyApproval(asked bool, session, permission string) {
+	if s.OnApproval != nil && permission != "" {
+		s.OnApproval(ApprovalEvent{Asked: asked, SessionID: session, PermissionID: permission})
+	}
+}
+
+// notifySettled reports a permission a command settled without a replied row of its own. A
+// permission whose replied row is already in the log was reported when that row was ingested,
+// so it is not reported twice. mu is held; the Store read is outside any transaction.
+func (s *Service) notifySettled(ctx context.Context, session, permission string) {
+	if s.OnApproval == nil || permission == "" {
+		return
+	}
+	if _, seen, err := s.store.FindByPermission(ctx, "provider.permission.replied", permission); err != nil || seen {
+		return
+	}
+	s.notifyApproval(false, session, permission)
 }
 
 func New(s *events.Store, p provider.Provider, clock func() time.Time) *Service {
@@ -204,8 +240,11 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		s.secretsMu.RLock()
 		p.Raw = scrub(p.Raw, s.Secrets)
 		s.secretsMu.RUnlock()
-		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p)
-		return err
+		if _, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p); err != nil {
+			return err
+		}
+		s.notifyApproval(true, ev.SessionID, ev.PermissionID)
+		return nil
 	}
 	// The open commands are resolved before the transaction opens: the store holds one
 	// connection, so a Store read inside it would deadlock.
@@ -214,8 +253,11 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		return err
 	}
 	if len(cs) == 0 { // no command to keep atomic with
-		_, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p)
-		return err
+		if _, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p); err != nil {
+			return err
+		}
+		s.notifyReplied(ev)
+		return nil
 	}
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
@@ -231,7 +273,25 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 			return err
 		}
 	}
-	return s.store.Commit(tx)
+	if err := s.store.Commit(tx); err != nil {
+		return err
+	}
+	s.notifyReplied(ev)
+	if ev.Type != provider.PermissionReplied { // a replied cannot succeed a command
+		for _, c := range cs {
+			if c.State == Succeeded {
+				s.notifySettled(ctx, c.session, c.PermissionID)
+			}
+		}
+	}
+	return nil
+}
+
+// notifyReplied reports a live replied row as the permission's resolve. mu is held.
+func (s *Service) notifyReplied(ev provider.Event) {
+	if ev.Type == provider.PermissionReplied {
+		s.notifyApproval(false, ev.SessionID, ev.PermissionID)
+	}
 }
 
 // advance writes the transitions ev causes for c; it writes nothing when ev moves no
@@ -812,7 +872,11 @@ func (s *Service) ApproveKeyed(ctx context.Context, key, permissionID string, r 
 	}
 	if err := s.callProvider(ctx, func(cc context.Context) error { return s.prov.ReplyPermission(cc, c.session, permissionID, r) }); err != nil {
 		if errors.Is(err, provider.ErrAlreadyResolved) {
-			return c.CommandID, false, s.step(ctx, nil, c, Rejected, c.lastSeq, func(p *payload) { p.Reason = "already_resolved" })
+			if err := s.step(ctx, nil, c, Rejected, c.lastSeq, func(p *payload) { p.Reason = "already_resolved" }); err != nil {
+				return c.CommandID, false, err
+			}
+			s.notifySettled(ctx, c.session, permissionID)
+			return c.CommandID, false, nil
 		}
 		return c.CommandID, false, s.step(ctx, nil, c, Failed, c.lastSeq, fail("provider_error", err.Error()))
 	}

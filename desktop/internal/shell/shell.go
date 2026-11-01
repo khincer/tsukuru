@@ -42,6 +42,10 @@ type Window interface {
 	Focus()
 	Restore()
 	SetTitle(title string)
+	Hide()
+	Visible() bool
+	Focused() bool
+	Minimised() bool
 }
 
 // Shell holds the seams the adapter and the tests replace.
@@ -51,6 +55,10 @@ type Shell struct {
 	Web     fs.FS
 	Sink    io.Writer
 	Version string
+	// OpenLog opens the file the Node logs to for one Run; it is closed when Run
+	// returns. Nil, or an error, leaves the Node on Sink: a log is never a reason
+	// not to start. Quiet keeps the pairing code out of it either way.
+	OpenLog func() (io.WriteCloser, error)
 	// Quit ends the app with the given process exit code. Serve calls it once,
 	// and only after Run has returned.
 	Quit func(exit int)
@@ -58,12 +66,27 @@ type Shell struct {
 	Alert func(title, text string)
 	// WebView2 reports whether the WebView2 runtime is installed. Nil counts as missing.
 	WebView2 func() bool
+	// Marker remembers that the first-hide notice was shown. Nil means it cannot
+	// be remembered: the notice then shows once per run.
+	Marker Marker
+	// Log receives fixed, payload-free messages. Nil logs nothing.
+	Log func(msg string)
+	// Clock drives the approvals toast rate limit. Nil uses real time.
+	Clock Clock
 
 	mu      sync.Mutex
 	win     Window
 	cancel  context.CancelFunc
-	closing bool // the first close was seen; the Node is draining
+	closing bool // the drain started; every close is vetoed
 	done    bool // Run returned; closes are our own Quit
+
+	tray     bool     // the tray exists: close hides instead of draining
+	hidden   bool     // the window was hidden to the tray; the shell tracks it itself
+	noticed  bool     // the first-hide notice was handled in this run
+	notifier Notifier // nil sends nothing
+	icons    func() (light, dark []byte)
+	base     string // the Node's base URL once ready; never holds the code
+	apv      approvals
 }
 
 // DenyAll answers 403 to every request and never calls next. It is the
@@ -74,39 +97,59 @@ func DenyAll(http.Handler) http.Handler {
 	})
 }
 
-// OnClose reports whether the window close must be vetoed. The first close
-// cancels the Node's context and shows ClosingTitle; the window stays open
-// until Run returns and Serve quits. A close that arrives when no Node is
-// running (before Serve, or after Run returned) is allowed.
+// OnClose reports whether the window close must be vetoed. In tray mode a
+// close hides the window and the Node keeps running. Without a tray, the first
+// close starts the drain (see beginDrain). A close during the drain is vetoed
+// and does nothing else; one that arrives when no Node is running (before
+// Serve, or after Run returned) is allowed.
+//
+// Window calls happen after the lock is released: they run on the main thread,
+// where the tray and menu handlers also run (D9).
 func (s *Shell) OnClose() bool {
 	s.mu.Lock()
 	if s.cancel == nil || s.done {
 		s.mu.Unlock()
 		return false
 	}
-	first := !s.closing
-	s.closing = true
-	cancel, win := s.cancel, s.win
+	if s.closing {
+		s.mu.Unlock()
+		return true
+	}
+	tray := s.tray
 	s.mu.Unlock()
-	if first {
-		cancel()
-		win.SetTitle(ClosingTitle)
+	if tray {
+		s.hideToTray()
+	} else {
+		s.beginDrain()
 	}
 	return true
 }
 
-// OnSecondInstance runs in the first instance when another launch is refused:
-// it brings the window back. It never starts or touches the Node.
-func (s *Shell) OnSecondInstance() {
+// beginDrain starts the shutdown once: it cancels the Node's context, shows the
+// window if it was hidden and sets ClosingTitle. The window stays open until
+// Run returns and Serve quits.
+func (s *Shell) beginDrain() {
 	s.mu.Lock()
-	win := s.win
-	s.mu.Unlock()
-	if win == nil {
+	if s.closing || s.done || s.cancel == nil {
+		s.mu.Unlock()
 		return
 	}
-	win.Restore()
-	win.Focus()
+	s.closing = true
+	wasHidden := s.hidden
+	s.hidden = false
+	cancel, win := s.cancel, s.win
+	s.mu.Unlock()
+	s.stopToasts()
+	cancel()
+	if wasHidden {
+		win.Show()
+	}
+	win.SetTitle(ClosingTitle)
 }
+
+// OnSecondInstance runs in the first instance when another launch is refused:
+// it brings the window back. It never starts or touches the Node.
+func (s *Shell) OnSecondInstance() { s.ShowWindow() }
 
 // Serve is Start plus the lifecycle: it keeps w for OnClose and
 // OnSecondInstance, and calls Quit with the exit code once Run has returned.
@@ -129,6 +172,7 @@ func (s *Shell) Serve(ctx context.Context, w Window) int {
 	s.done = true
 	closing := s.closing
 	s.mu.Unlock()
+	s.stopToasts()
 	s.alertFor(exit, closing)
 	if s.Quit != nil {
 		s.Quit(exit)
@@ -173,13 +217,25 @@ func (s *Shell) Start(ctx context.Context, w Window) (int, error) {
 	if err := s.Probe(Addr); err != nil {
 		return 0, err
 	}
+	sink := s.Sink
+	if s.OpenLog != nil {
+		if f, err := s.OpenLog(); err == nil {
+			defer f.Close()
+			sink = f
+		}
+	}
 	exit := s.Run(ctx, nodeapp.Options{
-		Stderr:  s.Sink,
-		Stdin:   nil,
-		Web:     s.Web,
-		Quiet:   true,
-		Version: s.Version,
+		Stderr:             sink,
+		Stdin:              nil,
+		Web:                s.Web,
+		Quiet:              true,
+		Version:            s.Version,
+		OnApprovalAsked:    s.OnApprovalAsked,
+		OnApprovalResolved: s.OnApprovalResolved,
 		OnReady: func(base, code string) {
+			s.mu.Lock()
+			s.base = base
+			s.mu.Unlock()
 			w.SetURL(BuildURL(base, code))
 			w.Show()
 		},

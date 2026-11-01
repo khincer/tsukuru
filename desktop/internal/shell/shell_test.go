@@ -27,9 +27,25 @@ const secretCode = "ZXCV5678"
 type fakeWindow struct {
 	mu    sync.Mutex
 	calls []string
+	// onCall runs before every call is recorded; tests use it to prove the
+	// shell holds no lock of its own while it drives the window (D9).
+	onCall func()
+	// What Visible, Focused and Minimised report.
+	visible, focused, minimised bool
 }
 
-func (w *fakeWindow) rec(s string)      { w.mu.Lock(); w.calls = append(w.calls, s); w.mu.Unlock() }
+func (w *fakeWindow) rec(s string) {
+	if w.onCall != nil {
+		w.onCall()
+	}
+	w.mu.Lock()
+	w.calls = append(w.calls, s)
+	w.mu.Unlock()
+}
+func (w *fakeWindow) Hide()             { w.rec("hide") }
+func (w *fakeWindow) Visible() bool     { return w.visible }
+func (w *fakeWindow) Focused() bool     { return w.focused }
+func (w *fakeWindow) Minimised() bool   { return w.minimised }
 func (w *fakeWindow) SetURL(u string)   { w.rec("url:" + u) }
 func (w *fakeWindow) Show()             { w.rec("show") }
 func (w *fakeWindow) Focus()            { w.rec("focus") }

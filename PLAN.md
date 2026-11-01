@@ -522,15 +522,18 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 | 4b | ~~`p3-opencode-v2-gate`~~ | shipped (see Done, PR #47): OpenCode 2.x refused with a clear error | — |
 | 5 | `p3-transcripts` | slices 1–6 shipped (see Done, PRs #49–#55); slice 7, the OpenCode 1.x mapping, is pending | slice 7 needs a live OpenCode **1.x** shape check (user-owned) |
 | 5b | ~~`p5-opencode-v2`~~ | shipped (see Done, PRs #58–#71): OpenCode 2.x adapter on `/api/*` alongside 1.x; archived | — |
-| 6 | `p3-native-shell` | the **Wails** desktop shell (user, 2026-10-30): keep the React client and the Node's HTTP/WebSocket API (no Wails bindings for app data, so remote web and mobile share one protocol); one Go binary runs the Node in-process and shows the embedded web build in a native window; absorbs `p2-embed-web` | built and archived (Wails v3.0.0; PR1 `nodeapp`, PR2a shell, PR2b dialogs, PR2c web re-pair guard and CI); the manual window checks were waived by the user and the `desktop-windows` CI job is unverified because GitHub Actions is blocked by an account billing issue; follow-ups: tray, notifications, installer, navigation blocking when Wails adds a hook |
+| 6 | `p3-native-shell` | the **Wails** desktop shell (user, 2026-10-30): keep the React client and the Node's HTTP/WebSocket API (no Wails bindings for app data, so remote web and mobile share one protocol); one Go binary runs the Node in-process and shows the embedded web build in a native window; absorbs `p2-embed-web` | built and archived (Wails v3.0.0; PR1 `nodeapp`, PR2a shell, PR2b dialogs, PR2c web re-pair guard and CI); the manual window checks were waived by the user and the `desktop-windows` CI job is unverified because GitHub Actions is blocked by an account billing issue; follow-ups: tray and approval toasts (built on `feat/desktop-tray`, manual Windows 11 checks pending), installer, navigation blocking when Wails adds a hook |
 | 7 | `p3-usage` | usage (tokens, cost per session) read from what each provider exposes, read-only; no local estimating (user, 2026-10-30) | built and archived: `GET /api/v1/sessions/{id}/usage` read-through and one muted line in the session header (split in/out/cache, provider-reported cost, "(partial)" when Claude cannot price a model); OpenCode 2.x from the session record, OpenCode 1.x off, Claude from the newest transcript `cost-state` with a deduplicated `message.usage` fallback; open user checks: one live OpenCode cost against its UI (USD unit), concurrent Claude writers |
 | 8 | `p3-effective-config` | the deferred effective-config endpoint ships read-only; configuration stays read-only from the client and comes from the env vars of whoever starts the Node (user, 2026-10-30) | built: `GET /api/v1/node/config` returns a fixed allowlist of 7 non-secret fields (a static token only as set/unset, the OpenCode URL reduced to its origin, no file paths), shown in Settings; a sentinel-secret test covers the body and the log |
 
 Decided on 2026-10-30 (user): approval policies (auto-approve or deny rules) go to Phase 6 with
 automation and budgets; every decision stays human until then.
 
-Decisions still with the user: transcripts read through the Node or stored in the log;
-committing the `design.md` edits (not finished yet; unlocks the bento overview).
+Decisions still with the user: transcripts read through the Node or stored in the log.
+
+The `design.md` bento rules are committed (§6–§7, §9, §12.1, §14.1, §20.1 on `feat/desktop-tray`),
+which unlocks the bento overview. On the same branch the desktop shell now keeps the Node's log in
+a rotating file under local app data; the tray and approval toasts are built (hide to tray, Quit drains, one fixed-text toast per ~10 s while the window is not focused); the manual Windows 11 checks are pending.
 
 ### Phase 4 — mobile
 
