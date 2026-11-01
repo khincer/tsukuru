@@ -109,13 +109,22 @@ func (s *Shell) stopToasts() {
 
 // deliver sends one toast for the approvals open now, unless none are open, the
 // policy stopped, or the user is looking at the window. A skipped toast does not
-// spend the rate limit.
+// spend the rate limit. The gap is checked again here: an ask that decided to
+// send while a deferred toast was going out waits for the next window instead.
 func (s *Shell) deliver() {
 	a := &s.apv
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
 
+	clk := s.clock()
 	a.mu.Lock()
+	if wait := a.lastSent.Add(ToastGap).Sub(clk.Now()); a.sent && wait > 0 && !a.stopped {
+		if a.stopTmr == nil {
+			a.stopTmr = clk.AfterFunc(wait, s.deferred)
+		}
+		a.mu.Unlock()
+		return
+	}
 	n, stopped := len(a.open), a.stopped
 	a.mu.Unlock()
 

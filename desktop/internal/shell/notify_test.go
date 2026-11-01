@@ -244,6 +244,63 @@ func TestToastRateLimitAndCoalescing(t *testing.T) {
 	})
 }
 
+// visibleHook is a fakeWindow that runs once the first time deliver asks
+// whether it is visible, inside the send.
+type visibleHook struct {
+	*fakeWindow
+	mu   sync.Mutex
+	once func()
+}
+
+func (w *visibleHook) Visible() bool {
+	w.mu.Lock()
+	f := w.once
+	w.once = nil
+	w.mu.Unlock()
+	if f != nil {
+		f()
+	}
+	return w.fakeWindow.Visible()
+}
+
+// AN-3: an ask that lands while the deferred toast is being sent (its timer
+// already cleared, lastSent not yet moved) waits out the gap instead of
+// sending a second toast at once.
+func TestAskDuringDeferredSendWaitsOutTheGap(t *testing.T) {
+	r := newNotifyRig(t)
+	r.ask("a")
+	r.wantBody(t, oneText)
+	r.ask("b")
+
+	done := make(chan struct{})
+	r.s.win = &visibleHook{fakeWindow: r.w, once: func() {
+		go func() { r.ask("c"); close(done) }()
+		// Return only once the ask has taken its decision.
+		for {
+			r.s.apv.mu.Lock()
+			_, in := r.s.apv.open["c"]
+			r.s.apv.mu.Unlock()
+			if in {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}}
+	r.clock.Advance(10 * time.Second)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the late ask never returned")
+	}
+	r.wantBody(t, twoText)
+	if r.clock.pending() != 1 {
+		t.Fatalf("armed timers = %d, want 1 for the late ask", r.clock.pending())
+	}
+	r.clock.Advance(10 * time.Second)
+	r.wantBody(t, "3 approvals waiting")
+	r.noLockViolation(t)
+}
+
 // AN-4.S1-S5: only approvals still open count, and resolve is forgiving.
 func TestToastCountsOnlyOpenApprovals(t *testing.T) {
 	t.Run("resolved before the deferred toast fires sends nothing", func(t *testing.T) {
