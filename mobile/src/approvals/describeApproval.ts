@@ -75,6 +75,8 @@ export function describeApproval(approval: Approval): ApprovalFacts {
   return { action, reason, targets: [...new Set(targets)], risk, markers: matched.length ? matched : touched };
 }
 
+export const SENT_TEXT = "Sent, awaiting the result.";
+
 export interface ReplyNote {
   tone: "info" | "error";
   text: string;
@@ -89,5 +91,5 @@ export function replyNote(state: CommandState, reason?: string): ReplyNote {
   if (state === "FAILED") {
     return { tone: "error", text: reason ? `The reply failed: ${reason}.` : "The reply failed." };
   }
-  return { tone: "info", text: "Sent, awaiting the result." };
+  return { tone: "info", text: SENT_TEXT };
 }
