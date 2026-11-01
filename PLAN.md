@@ -464,8 +464,18 @@ A direct change, no SDD record. Each commit is green on its own.
   two are per-session reads. Checked live against the fake provider at 800 px and 375 px.
 - Desktop (`6d08d22`): the icons are the §25 mark — a node, a thread that turns down, and a cursor
   — on the persimmon tile, supersampled 8×8; the ICO carries 16–256 px.
-- Still open: the installer (no packaging toolchain on the dev machine; the choice is the user's),
-  and navigation blocking (Wails v3.0.0 has no public `NavigationStarting` hook to cancel with —
+- Desktop installer (user chose Inno Setup, installed with winget, 2026-11-01):
+  `desktop/installer/tsukuru.iss`, built by `build.ps1 -Installer [-Version x.y.z]` into
+  `desktop/dist/tsukuru-setup.exe`. Per user (`PrivilegesRequired=lowest`, HKCU only, no UAC),
+  Start menu entry, optional desktop shortcut. `AppMutex` is the Wails single-instance mutex
+  (`wails-app-dev.tsukuru.desktop-sim`) with `CloseApplications=no`, so a running app is never
+  killed mid-drain. Uninstall removes the toast `AppUserModelId` and `CLSID` keys and keeps
+  `%LOCALAPPDATA%\Tsukuru`. `installer_test.go` pins those rules. Checked live: silent install
+  and uninstall into a scratch directory; with the mutex held, setup and uninstall both exit 1
+  and touch nothing; uninstall deletes both toast keys (the machine's own keys were exported and
+  restored). CI installs Inno Setup with choco and builds the installer; that step has not run
+  yet (nothing pushed). Not done: code signing, so SmartScreen will warn on first run.
+- Still open: navigation blocking (Wails v3.0.0 has no public `NavigationStarting` hook to cancel with —
   rechecked on 2026-11-01). Not done: Retry and an open Confirm can both be accented (a visual
   call for the user, not a defect).
 - Web (sign-out race): a 401 that empties the store while this device's revoke is in flight (its
@@ -556,7 +566,7 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 | 4b | ~~`p3-opencode-v2-gate`~~ | shipped (see Done, PR #47): OpenCode 2.x refused with a clear error | — |
 | 5 | `p3-transcripts` | slices 1–6 shipped (see Done, PRs #49–#55); slice 7, the OpenCode 1.x mapping, is pending | slice 7 needs a live OpenCode **1.x** shape check (user-owned) |
 | 5b | ~~`p5-opencode-v2`~~ | shipped (see Done, PRs #58–#71): OpenCode 2.x adapter on `/api/*` alongside 1.x; archived | — |
-| 6 | `p3-native-shell` | the **Wails** desktop shell (user, 2026-10-30): keep the React client and the Node's HTTP/WebSocket API (no Wails bindings for app data, so remote web and mobile share one protocol); one Go binary runs the Node in-process and shows the embedded web build in a native window; absorbs `p2-embed-web` | built and archived (Wails v3.0.0; PR1 `nodeapp`, PR2a shell, PR2b dialogs, PR2c web re-pair guard and CI); the manual window checks were waived by the user; GitHub Actions runs again and the `desktop-windows` job passed on PR #100; tray and approval toasts shipped (`p3-desktop-tray`, PR #100, manual Windows 11 checks passed); icon artwork done on `p3-followups`; still open: installer, navigation blocking when Wails adds a hook |
+| 6 | `p3-native-shell` | the **Wails** desktop shell (user, 2026-10-30): keep the React client and the Node's HTTP/WebSocket API (no Wails bindings for app data, so remote web and mobile share one protocol); one Go binary runs the Node in-process and shows the embedded web build in a native window; absorbs `p2-embed-web` | built and archived (Wails v3.0.0; PR1 `nodeapp`, PR2a shell, PR2b dialogs, PR2c web re-pair guard and CI); the manual window checks were waived by the user; GitHub Actions runs again and the `desktop-windows` job passed on PR #100; tray and approval toasts shipped (`p3-desktop-tray`, PR #100, manual Windows 11 checks passed); icon artwork and the Inno Setup installer done on `p3-followups`; still open: navigation blocking when Wails adds a hook, code signing |
 | 7 | `p3-usage` | usage (tokens, cost per session) read from what each provider exposes, read-only; no local estimating (user, 2026-10-30) | built and archived: `GET /api/v1/sessions/{id}/usage` read-through and one muted line in the session header (split in/out/cache, provider-reported cost, "(partial)" when Claude cannot price a model); OpenCode 2.x from the session record, OpenCode 1.x off, Claude from the newest transcript `cost-state` with a deduplicated `message.usage` fallback; open user checks: one live OpenCode cost against its UI (USD unit), concurrent Claude writers |
 | 8 | `p3-effective-config` | the deferred effective-config endpoint ships read-only; configuration stays read-only from the client and comes from the env vars of whoever starts the Node (user, 2026-10-30) | built: `GET /api/v1/node/config` returns a fixed allowlist of 7 non-secret fields (a static token only as set/unset, the OpenCode URL reduced to its origin, no file paths), shown in Settings; a sentinel-secret test covers the body and the log |
 
