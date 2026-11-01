@@ -587,6 +587,40 @@ are done on `p3-followups`.
 Attention-and-control client: approvals inbox, prompt, cancel, status. Push
 notifications (APNs/FCM) are introduced here, not earlier. Desktop stays before mobile.
 
+`p4-mobile` (SDD, built and verified on 2026-11-01, not pushed). User decisions: a native Expo
+app, not a PWA; push through the Expo Push Service, so the Node holds no Apple or Google keys;
+delivered as chained PRs on the tracker branch `feat/p4-mobile`, which merges into `main` as one
+squash.
+
+- Node (`p4/n1`, `p4/n2a`, `p4/n2a2`, `p4/n2b`): migration 007 stores one Expo push token per
+  device credential; `PUT`/`DELETE /api/v1/auth/push-token` (204; the static token gets 403
+  `credential_required`; a malformed token gets a 400 that never echoes it); revoking a device
+  deletes its token in the same transaction; `Device.push` says whether one is registered, never
+  the token. `node/internal/push` holds the Expo client (batches of 100, retry on 429/5xx, fixed
+  error text, receipts polled, `DeviceNotRegistered` prunes the token), the desktop's 10 s
+  coalescing rules and texts, and a second approval queue beside the embedder's, so a slow desktop
+  hook never delays a push. Inert until a phone registers. No environment variable can redirect
+  the Expo URL; `TSUKURU_EXPO_ACCESS_TOKEN` is optional and scrubbed.
+- App (`mobile/`, `p4/m1a` to `p4/m5`): Expo SDK 58 (React Native 0.88.1, React 19.3.0,
+  expo-router), every dependency pinned exactly. Pairing by pasted link; the credential, its id
+  and the Node URL in this-device-only secure storage; API types generated from `openapi.yaml`
+  with a CI drift check; the event stream with resume on foreground and network return; the
+  approvals inbox with Approve/Reject; sessions with live status, prompt and abort; push
+  registration, unregistering before sign-out, foreground suppression and a tap that opens the
+  inbox. Source scans forbid `console.*`, AsyncStorage, WebView and innerHTML. A `mobile` CI job
+  runs on ubuntu (no device builds).
+- Verify: the first run failed (a Node test pinned the CI job list and did not expect `mobile`);
+  fixed in `p4/m1a` and the later slices rebased onto it. The re-verify passed with warnings:
+  every suite green, the Node suite green at every slice boundary, all 47 automatable scenarios
+  traced to tests. The SDD ledger needed user-approved resets for three split overruns, the
+  generated lockfile and schema, and once after verify.
+- Open, user-owned: product assumptions A1–A4 are unconfirmed (the 10 s gap and desktop texts;
+  every paired phone gets the push; push regardless of desktop focus; pasted link, no QR); the
+  device checks S-PD-13 and S-MA-17 to S-MA-20 (real delivery, foreground suppression, the
+  notification deep link, the React Native WebSocket `Origin` over Tailscale, the end-to-end run);
+  the Apple Developer account, the EAS project with APNs/FCM v1 credentials, a development build,
+  icon and splash assets, Tailscale on the phone.
+
 ### Phase 5 — more providers
 
 Claude Code, behind the capability-based `Provider` interface. Codex is omitted for now
@@ -659,3 +693,4 @@ Engram project `tsukuru`, topic keys `sdd/{change}/{proposal,spec,design,tasks,a
 | `p3-desktop-tray` | #1363 (explore #1350, verify #1358) |
 | `p3-usage` | #1348 (explore #1331, verify #1347); two user-owned live checks stay open |
 | `p3-effective-config` | direct change, no SDD record (progress #1335) |
+| `p4-mobile` | `sdd/p4-mobile/archive-report` (explore #1372, proposal #1373, spec #1374, design #1375, tasks #1376, verify #1394) |
