@@ -110,7 +110,15 @@ Runtime; without it the app says so in a dialog and exits.
 ```powershell
 cd desktop
 pwsh ./build.ps1      # builds web/, copies web/dist into the embedded path, builds tsukuru-desktop.exe
+pwsh ./build.ps1 -Installer -Version 0.1.0   # also packages dist/tsukuru-setup.exe
 ```
+
+The installer needs Inno Setup 6 (`winget install JRSoftware.InnoSetup`). It installs per
+user into `%LOCALAPPDATA%\Programs\Tsukuru` with no administrator prompt, adds a Start menu
+entry (a desktop shortcut is optional), and appears in Installed apps. While Tsukuru is
+running, setup and uninstall stop and ask you to quit it from the tray first, so the Node
+drains its agents instead of being killed. Uninstall removes the program and the toast
+registration below; your log, marker and database in `%LOCALAPPDATA%\Tsukuru` stay.
 
 - The Node listens on the fixed address `127.0.0.1:7878`. If that port is taken, a dialog
   says so and the app exits.
@@ -123,11 +131,11 @@ pwsh ./build.ps1      # builds web/, copies web/dist into the embedded path, bui
   at most one per ~10 seconds, and only while the window is not visible and focused. Clicking
   it opens the approvals screen. The text is fixed: no titles, paths or codes. The first time
   the window hides to the tray, one notice says the app is still running there.
-- Toasts register per user, with no installer, under `HKCU\Software\Classes\AppUserModelId\Tsukuru`
+- Toasts register per user when the app runs, under `HKCU\Software\Classes\AppUserModelId\Tsukuru`
   (a `CustomActivator` GUID) and `HKCU\Software\Classes\CLSID\{that GUID}\LocalServer32` (the
   exe path). Moving the exe leaves a stale `LocalServer32` until the app runs again from the
-  new place. To remove them, delete those two keys; the first-hide marker is
-  `%LOCALAPPDATA%\Tsukuru\first-hide`.
+  new place. The uninstaller deletes both keys; for a bare exe, delete them by hand. The
+  first-hide marker is `%LOCALAPPDATA%\Tsukuru\first-hide`.
 - It pairs itself: no code is printed or shown. A login the client already holds is kept.
 - The Node's log goes to `%LOCALAPPDATA%\Tsukuru\logs\tsukuru.log`. Past 5 MiB it rotates
   to `tsukuru.log.1`, keeping three old files. It never holds the pairing code or a
@@ -138,9 +146,9 @@ pwsh ./build.ps1      # builds web/, copies web/dist into the embedded path, bui
   Windows. The shell denies every request to Wails' own asset server (so its JS bridge is
   unreachable), and the client renders text only with no outside links. Revisit when Wails
   adds a navigation hook.
-- Follow-ups: an installer. The tray and toasts are built; their manual checks on Windows 11 are pending. CI builds and tests it on
-  `windows-latest`, but that job has not run yet (Actions is blocked by a billing issue);
-  the checks so far are local, and the window itself was not checked by hand.
+- CI builds, tests and packages it on `windows-latest` (the `desktop-windows` job). The
+  installer is not code-signed yet, so SmartScreen warns on its first run. The tray
+  and toasts passed their manual checks on Windows 11.
 
 ## Remote access over Tailscale
 
