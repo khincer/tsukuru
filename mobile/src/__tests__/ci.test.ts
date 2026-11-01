@@ -12,6 +12,7 @@ describe("ci mobile job", () => {
     "node-version: 24",
     "cache-dependency-path: mobile/package-lock.json",
     "npm ci",
+    "npm run gen:types && git diff --exit-code -- src/api/schema.d.ts",
     "npm run typecheck",
     "npm test",
   ])("has %s", (needle) => {
