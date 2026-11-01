@@ -3422,7 +3422,10 @@ var (
 	txCalls     = []string{"store.Begin", "store.BeginTx", "store.Commit", "append", "step", "advance", "injectFault"}
 	helperCalls = []string{"append", "step", "injectFault", "clock", "store.Append"}
 	txHelpers   = []string{"append", "step", "advance"}
-	beginFiles  = []string{"internal/commands/service.go", "internal/events/store.go"}
+	// credentials.go and pushtokens.go open their own short, self-contained transactions on the
+	// credential tables (revoke + token delete, token upsert); neither touches the event log.
+	beginFiles = []string{"internal/commands/service.go", "internal/events/store.go",
+		"internal/events/credentials.go", "internal/events/pushtokens.go"}
 )
 
 // rootedPath is the dotted selector path of e when it starts at the identifier recv ("store.Commit"
@@ -3541,7 +3544,7 @@ func scanTxReads(root string) (found []string, regions int) {
 			return err
 		}
 		if slices.ContainsFunc(begins, func(s string) bool { return strings.Contains(string(b), s) }) && !slices.Contains(beginFiles, rel) {
-			found = append(found, rel+": opens a transaction; only commands/service.go and events/store.go may")
+			found = append(found, rel+": opens a transaction; only the files in beginFiles may")
 		}
 		return nil
 	})

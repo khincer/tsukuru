@@ -451,6 +451,7 @@ describe('devices and node', () => {
       last_used_at: null,
       revoked_at: null,
       current: true,
+      push: false,
     }
     const info: NodeInfo = {
       node_id: 'n1',

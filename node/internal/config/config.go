@@ -138,3 +138,7 @@ func OpenCodeURL() string { return env("TSUKURU_OPENCODE_URL", "http://127.0.0.1
 
 // OpenCodePassword returns TSUKURU_OPENCODE_PASSWORD; empty means no auth.
 func OpenCodePassword() string { return os.Getenv("TSUKURU_OPENCODE_PASSWORD") }
+
+// ExpoAccessToken returns TSUKURU_EXPO_ACCESS_TOKEN, trimmed; empty means the Expo push
+// client sends no Authorization header. It is a secret: callers add it to the scrub list.
+func ExpoAccessToken() string { return strings.TrimSpace(os.Getenv("TSUKURU_EXPO_ACCESS_TOKEN")) }

@@ -352,6 +352,36 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+  /api/v1/auth/push-token:
+    put:
+      operationId: registerPushToken
+      security: [{bearer: []}]
+      summary: Register the Expo push token of the calling device, replacing its earlier one
+      description: >-
+        Needs a device credential: the static token has none to bind the token to and gets 403
+        credential_required. A token not shaped like an Expo push token is 400 and is never echoed. The same
+        token under another credential moves to this one. The token is never returned by any operation or logged.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/PushTokenRequest'}}}
+      responses:
+        '204': {description: Registered}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: unregisterPushToken
+      security: [{bearer: []}]
+      summary: Unregister the push token of the calling device
+      description: Idempotent; 204 also when none is registered. Needs a device credential (403 credential_required otherwise).
+      responses:
+        '204': {description: Unregistered}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     bearer: {type: http, scheme: bearer}
@@ -389,7 +419,7 @@ components:
               type: string
               enum: [bad_request, unauthorized, host_forbidden, origin_forbidden, not_found, method_not_allowed,
                 unsupported_media_type, payload_too_large, unknown_permission, unknown_command, idempotency_key_reused, provider_error,
-                too_many_connections, invalid_code, git_unavailable, internal]
+                too_many_connections, invalid_code, credential_required, git_unavailable, internal]
             message: {type: string, minLength: 1}
     ExchangeRequest:
       type: object
@@ -406,10 +436,16 @@ components:
         id: {type: string, minLength: 1}
         name: {type: string, minLength: 1}
         credential: {type: string, minLength: 1}
+    PushTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token: {type: string, pattern: '^Expo(nent)?PushToken\[[A-Za-z0-9_-]{1,200}\]$'}
     Device:
       type: object
       additionalProperties: false
-      required: [id, name, created_at, last_used_at, revoked_at, current]
+      required: [id, name, created_at, last_used_at, revoked_at, current, push]
       properties:
         id: {type: string, minLength: 1}
         name: {type: string, minLength: 1}
@@ -417,6 +453,7 @@ components:
         last_used_at: {type: [string, 'null'], format: date-time}
         revoked_at: {type: [string, 'null'], format: date-time}
         current: {type: boolean}
+        push: {type: boolean, description: Whether a push token is registered for the device; the token is never returned}
     NodeInfo:
       type: object
       additionalProperties: false

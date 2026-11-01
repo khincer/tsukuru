@@ -1261,7 +1261,7 @@ it('renders Settings while the sessions snapshot is still pending, with no Loadi
       if (url === '/api/v1/node/config') return json(200, NODE_CONFIG)
       if (url === '/api/v1/auth/devices')
         return json(200, [
-          { id: 'd1', name: 'laptop', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: true },
+          { id: 'd1', name: 'laptop', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: true, push: false },
         ])
       if (url === '/api/v1/sessions') return sessionsGate.promise
       return approvalsRes(0)
@@ -1285,8 +1285,8 @@ it('renders Settings while the sessions snapshot is still pending, with no Loadi
 function stubSettingsApp(del: Response | Promise<Response>) {
   const calls: Array<[string, string]> = []
   const devices = [
-    { id: 'd1', name: 'laptop', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: true },
-    { id: 'd2', name: 'phone', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: false },
+    { id: 'd1', name: 'laptop', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: true, push: false },
+    { id: 'd2', name: 'phone', created_at: '2026-01-02T03:04:00Z', last_used_at: null, revoked_at: null, current: false, push: false },
   ]
   vi.stubGlobal(
     'fetch',

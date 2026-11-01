@@ -63,10 +63,10 @@ func TestListDevices(t *testing.T) {
 			t.Fatalf("%s: %v %q", c.who, err, raw)
 		}
 		for _, r := range rows {
-			if len(r) != 6 {
-				t.Fatalf("%s: keys %v, want exactly id,name,created_at,last_used_at,revoked_at,current", c.who, r)
+			if len(r) != 7 {
+				t.Fatalf("%s: keys %v, want exactly id,name,created_at,last_used_at,revoked_at,current,push", c.who, r)
 			}
-			for _, k := range []string{"id", "name", "created_at", "last_used_at", "revoked_at", "current"} {
+			for _, k := range []string{"id", "name", "created_at", "last_used_at", "revoked_at", "current", "push"} {
 				if _, ok := r[k]; !ok {
 					t.Fatalf("%s: missing %s in %v", c.who, k, r)
 				}

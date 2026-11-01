@@ -77,6 +77,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 		route(m, "POST", prefix+"/auth/exchange", h.exchange)
 		route(m, "GET", prefix+"/auth/devices", h.devices)
 		route(m, "DELETE", prefix+"/auth/devices/{id}", h.revoke)
+		routes(m, prefix+"/auth/push-token", map[string]http.HandlerFunc{"PUT": h.putPushToken, "DELETE": h.deletePushToken})
 	}
 	s := newServer(c, m)
 	h.wg = &s.wg
@@ -211,6 +212,7 @@ func (h *handlers) devices(w http.ResponseWriter, r *http.Request) {
 		LastUsedAt *string `json:"last_used_at"`
 		RevokedAt  *string `json:"revoked_at"`
 		Current    bool    `json:"current"`
+		Push       bool    `json:"push"` // whether a push token is registered; never the token
 	}
 	ts := func(t *time.Time) *string {
 		if t == nil {
@@ -221,7 +223,7 @@ func (h *handlers) devices(w http.ResponseWriter, r *http.Request) {
 	}
 	cur, out := credID(r.Context()), make([]device, 0, len(rows))
 	for _, c := range rows {
-		out = append(out, device{c.ID, c.Name, c.CreatedAt.UTC().Format(time.RFC3339), ts(c.LastUsedAt), ts(c.RevokedAt), cur != "" && c.ID == cur})
+		out = append(out, device{c.ID, c.Name, c.CreatedAt.UTC().Format(time.RFC3339), ts(c.LastUsedAt), ts(c.RevokedAt), cur != "" && c.ID == cur, c.HasPush})
 	}
 	writeJSON(w, 200, out)
 }
@@ -236,6 +238,50 @@ func (h *handlers) revoke(w http.ResponseWriter, r *http.Request) {
 	}
 	if !found {
 		writeErr(w, 404, "not_found", "no such device")
+		return
+	}
+	w.WriteHeader(204)
+}
+
+// pushTokenRe is the shape of an Expo push token. It also keeps the stored value free of
+// anything a URL, a log line or a JSON string would need escaping for.
+var pushTokenRe = regexp.MustCompile(`^Expo(?:nent)?PushToken\[[A-Za-z0-9_-]{1,200}\]$`)
+
+// putPushToken registers the push token of the calling device credential, replacing its
+// earlier one. The static token has no credential to bind it to (403). A malformed token is
+// a 400 whose message never echoes it, and the token is never logged.
+func (h *handlers) putPushToken(w http.ResponseWriter, r *http.Request) {
+	id := credID(r.Context())
+	if id == "" {
+		writeErr(w, 403, "credential_required", "a device credential is required")
+		return
+	}
+	var b struct {
+		Token string `json:"token"`
+	}
+	if !readJSON(w, r, &b) {
+		return
+	}
+	if !pushTokenRe.MatchString(b.Token) {
+		writeErr(w, 400, "bad_request", "invalid push token")
+		return
+	}
+	if err := h.creds.st.PutPushToken(r.Context(), id, b.Token); err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+// deletePushToken unregisters the calling credential's push token; 204 even when none is set.
+func (h *handlers) deletePushToken(w http.ResponseWriter, r *http.Request) {
+	id := credID(r.Context())
+	if id == "" {
+		writeErr(w, 403, "credential_required", "a device credential is required")
+		return
+	}
+	if err := h.creds.st.DeletePushToken(r.Context(), id); err != nil {
+		h.fail(w, r, err)
 		return
 	}
 	w.WriteHeader(204)
