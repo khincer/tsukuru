@@ -24,6 +24,9 @@ var (
 	// skRe matches OpenAI/Anthropic-style secret-key prefixes at a word boundary so
 	// innocuous words like "task-" or "desk-" do not trigger it.
 	skRe = regexp.MustCompile(startRe + `sk-[^\s"\\]+`)
+	// pushTokenRe matches an Expo push token wherever it appears; no boundary is needed because
+	// the literal prefix is distinctive and a JSON escape may glue to it.
+	pushTokenRe = regexp.MustCompile(`Expo(?:nent)?PushToken\[[^\]\s"\\]+\]`)
 	// bearerRe matches a "Bearer " authorization prefix case-insensitively.
 	bearerRe = regexp.MustCompile(`(?i)Bearer [^\s"\\]+`)
 	// keyValueRe matches key=value pairs for common secret keys. Bare "key=" is
@@ -52,6 +55,7 @@ func scrub(raw json.RawMessage, secrets []string) json.RawMessage {
 	// Common secret prefixes and key=value pairs.
 	s = ghTokenRe.ReplaceAllString(s, "${1}gh${2}_"+scrubbedMarker)
 	s = skRe.ReplaceAllString(s, "${1}sk-[scrubbed]")
+	s = pushTokenRe.ReplaceAllString(s, "ExponentPushToken[scrubbed]")
 	s = bearerRe.ReplaceAllStringFunc(s, func(match string) string {
 		i := strings.IndexByte(match, ' ')
 		return match[:i+1] + scrubbedMarker

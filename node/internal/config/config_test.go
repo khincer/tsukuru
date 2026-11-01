@@ -262,3 +262,14 @@ func TestClaudePermissionMode(t *testing.T) {
 		}
 	}
 }
+
+func TestExpoAccessToken(t *testing.T) {
+	t.Setenv("TSUKURU_EXPO_ACCESS_TOKEN", "")
+	if got := ExpoAccessToken(); got != "" {
+		t.Fatalf("unset = %q, want empty (off)", got)
+	}
+	t.Setenv("TSUKURU_EXPO_ACCESS_TOKEN", "  expo-secret-1 ")
+	if got := ExpoAccessToken(); got != "expo-secret-1" {
+		t.Fatalf("set = %q, want the trimmed value", got)
+	}
+}
