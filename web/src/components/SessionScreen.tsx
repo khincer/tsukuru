@@ -654,7 +654,7 @@ export function ChangesTab({ session }: { session: Session }) {
                   <span className="changes-path">{unquotePath(f.path)}</span>
                   {sectioned.has(unquotePath(f.path)) ? null : (
                     <span className="changes-note">
-                      {tree.truncated ? 'not in the shown diff' : 'no unstaged diff (staged or untracked)'}
+                      {tree.truncated ? 'not in the shown diff' : f.status === '??' ? 'untracked, no diff' : 'no diff'}
                     </span>
                   )}
                 </li>

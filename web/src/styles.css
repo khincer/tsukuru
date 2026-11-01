@@ -585,6 +585,8 @@ body {
 .changes-code {
   min-width: 2ch;
   color: var(--muted);
+  /* " M" and "M " differ only in where the space sits */
+  white-space: pre;
 }
 
 .changes-path {

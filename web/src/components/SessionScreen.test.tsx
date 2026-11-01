@@ -841,7 +841,7 @@ it('changes: a dirty tree lists every file with its status, then shows each chan
   expect(panel.querySelector('ins')?.textContent).toBe('+new')
   expect(within(panel).getByText('+1 -1')).toBeTruthy()
   // a listed file with no diff section says why it has none
-  expect(within(panel).getByText('no unstaged diff (staged or untracked)')).toBeTruthy()
+  expect(within(panel).getByText('untracked, no diff')).toBeTruthy()
 })
 
 const section = (panel: HTMLElement, i: number): HTMLDetailsElement =>
@@ -947,7 +947,7 @@ it('changes: a truncated diff says it is not the whole diff', async () => {
   // the file list is complete even when the diff is not, and a cut diff may have lost this file's section
   expect(screen.getByText('big.txt')).toBeTruthy()
   expect(screen.getByText('not in the shown diff')).toBeTruthy()
-  expect(screen.queryByText('no unstaged diff (staged or untracked)')).toBeNull()
+  expect(screen.queryByText(/no diff/)).toBeNull()
 })
 
 it('changes: a cut diff marks only its last file, and a listed file with no section is "not in the shown diff"', async () => {
@@ -970,14 +970,17 @@ it('changes: a cut diff marks only its last file, and a listed file with no sect
   expect(within(section(panel, 0)).queryByText('The diff was cut here.')).toBeNull()
   // gone.txt is the only listed file without a section; a.ts and big.txt have theirs
   expect(within(panel).getAllByText('not in the shown diff')).toHaveLength(1)
-  expect(within(panel).queryByText('no unstaged diff (staged or untracked)')).toBeNull()
+  expect(within(panel).queryByText(/no diff/)).toBeNull()
 })
 
-it('changes: staged and untracked files with an empty diff are listed as having no unstaged diff', async () => {
-  boot(json(200, tree({ files: [{ path: 'x.ts', status: 'M' }, { path: 'n.ts', status: '??' }], diff: '' })))
+it('changes: an untracked file and a listed file missing from the diff each say why they have no section', async () => {
+  // the Node diffs against HEAD, so staged edits have sections; only untracked files never do
+  boot(json(200, tree({ files: [{ path: 'x.ts', status: 'M ' }, { path: 'n.ts', status: '??' }], diff: '' })))
   render(<ChangesTab session={S1} />)
   await openChanges()
-  await waitFor(() => expect(screen.getAllByText('no unstaged diff (staged or untracked)')).toHaveLength(2))
+  await waitFor(() => expect(screen.getByText('untracked, no diff')).toBeTruthy())
+  expect(screen.getByText('no diff')).toBeTruthy()
+  expect(screen.queryByText(/unstaged/)).toBeNull()
   expect(screen.queryByText('not in the shown diff')).toBeNull()
   expect(document.querySelector('details details')).toBeNull()
 })
@@ -1139,7 +1142,7 @@ it('changes: a quoted porcelain path joins its diff section, and the section tak
   const panel = screen.getByText('Changes').closest('details') as HTMLElement
   await waitFor(() => expect(panel.querySelectorAll('details details')).toHaveLength(2))
 
-  expect(within(panel).queryByText(/no unstaged diff|not in the shown diff/)).toBeNull()
+  expect(within(panel).queryByText(/no diff|not in the shown diff/)).toBeNull()
   expect(section(panel, 0).querySelector('summary')?.textContent).toBe('Ma b.txt+1 -1')
   expect(section(panel, 1).querySelector('summary')?.textContent).toBe('Acafé.txt+1 -1')
   // the file list names a path the way its section does, not in git's quoting
