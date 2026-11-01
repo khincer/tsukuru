@@ -8,6 +8,9 @@ export default function Home() {
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 16 }}>
       <Text>Tsukuru</Text>
+      <Link href="/sessions">
+        <Text>Sessions</Text>
+      </Link>
       <Link href="/approvals">
         <Text>Approvals</Text>
       </Link>

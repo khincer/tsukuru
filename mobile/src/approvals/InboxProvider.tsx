@@ -18,6 +18,8 @@ const TERMINAL = new Set(["SUCCEEDED", "FAILED", "CANCELLED", "REJECTED"]);
 export type Inbox = {
   approvals: Approval[];
   sessions: Session[];
+  // newest known status per session id: snapshots and live status events folded
+  statuses: Readonly<Record<string, string>>;
   // false until the first approvals snapshot lands, so "empty" is never confused with "not yet"
   loaded: boolean;
   loadFailed: boolean;
@@ -120,17 +122,22 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
     },
   );
 
+  const statuses = useMemo(
+    () => Object.fromEntries(Object.entries(log.status).map(([id, st]) => [id, st.value])),
+    [log.status],
+  );
   const value = useMemo<Inbox>(
     () => ({
       approvals: log.approvals,
       sessions: log.sessions,
+      statuses,
       loaded,
       loadFailed,
       status,
       settled,
       refetch: loaders.refetch,
     }),
-    [log.approvals, log.sessions, loaded, loadFailed, status, settled, loaders],
+    [log.approvals, log.sessions, statuses, loaded, loadFailed, status, settled, loaders],
   );
   return <InboxContext.Provider value={value}>{p.children}</InboxContext.Provider>;
 }
