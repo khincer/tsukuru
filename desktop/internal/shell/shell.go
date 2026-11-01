@@ -71,6 +71,8 @@ type Shell struct {
 	Marker Marker
 	// Log receives fixed, payload-free messages. Nil logs nothing.
 	Log func(msg string)
+	// Clock drives the approvals toast rate limit. Nil uses real time.
+	Clock Clock
 
 	mu      sync.Mutex
 	win     Window
@@ -83,6 +85,8 @@ type Shell struct {
 	noticed  bool     // the first-hide notice was handled in this run
 	notifier Notifier // nil sends nothing
 	icons    func() (light, dark []byte)
+	base     string // the Node's base URL once ready; never holds the code
+	apv      approvals
 }
 
 // DenyAll answers 403 to every request and never calls next. It is the
@@ -135,6 +139,7 @@ func (s *Shell) beginDrain() {
 	s.hidden = false
 	cancel, win := s.cancel, s.win
 	s.mu.Unlock()
+	s.stopToasts()
 	cancel()
 	if wasHidden {
 		win.Show()
@@ -167,6 +172,7 @@ func (s *Shell) Serve(ctx context.Context, w Window) int {
 	s.done = true
 	closing := s.closing
 	s.mu.Unlock()
+	s.stopToasts()
 	s.alertFor(exit, closing)
 	if s.Quit != nil {
 		s.Quit(exit)
@@ -225,6 +231,9 @@ func (s *Shell) Start(ctx context.Context, w Window) (int, error) {
 		Quiet:   true,
 		Version: s.Version,
 		OnReady: func(base, code string) {
+			s.mu.Lock()
+			s.base = base
+			s.mu.Unlock()
 			w.SetURL(BuildURL(base, code))
 			w.Show()
 		},
