@@ -320,7 +320,7 @@ function Screens({
       // an index of one, so the skip is the point of the route, not a shortcut in it.
       if (only && projects.length === 1) {
         return (
-          <ProjectScreen project={only} status={state.status} approvals={state.approvals}>
+          <ProjectScreen project={only} status={state.status} approvals={state.approvals} events={state.events}>
             {commands(only)}
           </ProjectScreen>
         )
@@ -330,7 +330,13 @@ function Screens({
     case 'project': {
       const project = projects.find((p) => p.id === route.id)
       return project ? (
-        <ProjectScreen project={project} status={state.status} approvals={state.approvals} showRoot>
+        <ProjectScreen
+          project={project}
+          status={state.status}
+          approvals={state.approvals}
+          events={state.events}
+          showRoot
+        >
           {commands(project)}
         </ProjectScreen>
       ) : (
