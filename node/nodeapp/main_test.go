@@ -1437,9 +1437,13 @@ func TestCIWorkflowPresent(t *testing.T) {
 			"go build -tags production -ldflags \"-H windowsgui\" ./...",
 			"npm ci", "npm run build", "build.ps1 -SkipWeb -SkipExe",
 		}, nil, false},
+		// The Expo app: install from the lockfile, typecheck, jest. No device build in CI.
+		"mobile": {"ubuntu-latest", "mobile", []string{"actions/checkout", "actions/setup-node"}, []string{
+			"npm ci", "npm run typecheck", "npm test",
+		}, nil, false},
 	}
 	if len(wf.Jobs) != len(want) {
-		t.Fatalf("%d jobs, want exactly go-ubuntu, go-windows, web and desktop-windows", len(wf.Jobs))
+		t.Fatalf("%d jobs, want exactly go-ubuntu, go-windows, web, desktop-windows and mobile", len(wf.Jobs))
 	}
 	if d, ok := wf.Jobs["desktop-windows"]; ok { // the web steps run in web/, the production build runs without cgo
 		for _, s := range d.Steps {
@@ -1466,9 +1470,14 @@ func TestCIWorkflowPresent(t *testing.T) {
 			if action, _, ok := strings.Cut(s.Uses, "@"); ok {
 				uses = append(uses, action) // the table is the allowlist: no other action may appear
 				if action == "actions/setup-node" {
-					if s.With.NodeVersion != "24" || s.With.Cache != "npm" || s.With.CacheDepPath != "web/package-lock.json" {
-						t.Errorf("%s: setup-node node-version %q cache %q cache-dependency-path %q, want 24, npm and web/package-lock.json",
-							name, s.With.NodeVersion, s.With.Cache, s.With.CacheDepPath)
+					// the cache keys on the lockfile the job installs from: mobile has its own
+					lock := "web/package-lock.json"
+					if name == "mobile" {
+						lock = "mobile/package-lock.json"
+					}
+					if s.With.NodeVersion != "24" || s.With.Cache != "npm" || s.With.CacheDepPath != lock {
+						t.Errorf("%s: setup-node node-version %q cache %q cache-dependency-path %q, want 24, npm and %s",
+							name, s.With.NodeVersion, s.With.Cache, s.With.CacheDepPath, lock)
 					}
 				}
 			} else {
