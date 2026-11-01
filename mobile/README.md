@@ -24,4 +24,48 @@ Bump the SDK with `npx expo install expo@<version> --fix`, then re-pin without `
 
 - `npm ci` then `npm run typecheck` and `npm test` (jest-expo, `--ci`).
 - Source scans (`src/__tests__`) fail on `console.*`, WebView, `innerHTML` and AsyncStorage in `src/`.
-- `EAS_PROJECT_ID` (env) feeds `extra.eas.projectId` for push; it is not committed.
+
+## Running it
+
+The app pairs with a Node you already run and reach over HTTPS (see "Remote access over Tailscale"
+in the root README). Push needs a development build, not Expo Go: remote push notifications are
+not available in Expo Go.
+
+```sh
+npm ci
+npx expo start                                   # JS only: sessions and approvals, no push
+EAS_PROJECT_ID=<id> eas build --profile development --platform ios   # or android
+```
+
+In the app, paste the pair link the Node prints (`https://<machine>.<tailnet>.ts.net/#code=...`).
+The code is exchanged once and not kept. **Sign out** removes the push token, revokes this device
+and clears the stored credential.
+
+Push is off, and the app works without it, when there is no `EAS_PROJECT_ID`, on a simulator, or
+when notification permission is refused.
+
+## What you set up yourself
+
+- An Apple Developer account (paid) for iOS push.
+- An EAS project (`eas init`): its id goes in `EAS_PROJECT_ID`, which feeds
+  `extra.eas.projectId` in `app.config.ts`. It is read at build time and not committed.
+- Push credentials in EAS: an APNs key for iOS and an FCM v1 service account for Android.
+- App icon and splash assets: none are committed yet, and an EAS build needs them.
+- Tailscale on the phone, signed in to the same tailnet as the Node.
+- On the Node: `TSUKURU_PUBLIC_URL` set to the `https://` origin `tailscale serve` prints.
+  `TSUKURU_EXPO_ACCESS_TOKEN` is optional and only needed if Expo enhanced push security is on.
+
+## Checks only you can run
+
+CI covers the logic with mocks. These need a real phone:
+
+- S-PD-13: with an EAS dev build and credentials, an approval asked on the Node reaches the
+  phone as "An agent is waiting for your approval" within the 10 second gap.
+- S-MA-17: app open, approval asked: no banner, the inbox updates. App in the background: the
+  banner shows.
+- S-MA-18: tapping the notification opens the approvals inbox, from a cold start and from a
+  running app.
+- S-MA-19: connect over `wss://` from iOS and Android. If the Node refuses the upgrade because of
+  the Origin header, set `TSUKURU_ALLOWED_ORIGINS` and note the value here.
+- S-MA-20: end to end: pair, receive the push, open the inbox, reply, the agent resumes; send a
+  prompt and abort; status updates live; revoking the device stops the pushes.

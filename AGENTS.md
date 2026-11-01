@@ -20,6 +20,10 @@ approve the operations that need a decision.
   Wails; `internal/webdist` embeds a gitignored copy of `web/dist`. Wails never enters
   `node/go.mod`.
 - `web/` — React 19 + Vite 8 + TypeScript client.
+- `mobile/` — Expo SDK 58 (React Native) app, self-contained (own `package.json` and lockfile,
+  exact pins). expo-router screens in `src/app`; session, stream, approvals, sessions and push in
+  their own `src/` folders. `src/api/schema.d.ts` is generated like the web one. Push is optional:
+  it is off without `EAS_PROJECT_ID`.
 - `protocol/openapi.yaml` — source of truth for the HTTP contract.
   `web/src/api/schema.d.ts` is generated from it; never hand-edit.
 - `.github/workflows/ci.yml` — CI: `go-ubuntu`, `go-windows`, `web`, `desktop-windows`.
@@ -41,6 +45,14 @@ Web (`workdir: web`):
 - build: `npm run build`; built-output check: `npm run test:dist`
 - after any API change: `npm run gen:types` then `git diff --exit-code -- src/api/schema.d.ts`
 
+Mobile (`workdir: mobile`):
+
+- install: `npm ci`; typecheck: `npm run typecheck`; test: `npm test` (jest-expo, `--ci`)
+- after any API change: `npm run gen:types` then `git diff --exit-code -- src/api/schema.d.ts`
+- dependencies: `npx expo install --check` must report up to date; keep pins exact (`.npmrc`)
+- never launch the app or an EAS build from an agent; push is verified by hand (see
+  `mobile/README.md`)
+
 Desktop (`workdir: desktop`, Windows only):
 
 - refresh the embedded client: `./build.ps1 -SkipExe` (`-SkipWeb` reuses an existing
@@ -58,13 +70,14 @@ Desktop (`workdir: desktop`, Windows only):
   refactor. The shell is Windows PowerShell; use `rg` / `fd` / `bat`, not
   `grep` / `find` / `cat`.
 - **All files LF**, never CRLF. Check:
-  `rg -l "\r" web node .github --glob "!node_modules" --glob "!dist"` prints nothing.
+  `rg -l "\r" web node mobile .github --glob "!node_modules" --glob "!dist"` prints nothing.
 - **Security invariants — do not weaken:**
   - a credential, a token and a pairing code live only in the `Authorization` header,
     the WS subprotocol and the one-time exchange body — never in a URL after the
     fragment is stripped, a log, the DOM, or an error message;
-  - no `console.*` in non-test `web/src` (token-leak surface);
-  - no `dangerouslySetInnerHTML` / `innerHTML` — render everything as text;
+  - no `console.*` in non-test `web/src` or `mobile/src` (token-leak surface);
+  - no `dangerouslySetInnerHTML` / `innerHTML` — render everything as text (mobile: `Text` only,
+    no WebView, no AsyncStorage; the credential lives in expo-secure-store);
   - the API is loopback-only and always token-protected; static assets are public.
 - **Mutation checks** on scratch copies only; never `git stash` or `git checkout -- <file>`
   (Windows CRLF).
