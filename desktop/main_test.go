@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/services/notifications"
 
 	"tsukuru/desktop/internal/shell"
 	"tsukuru/node/nodeapp"
@@ -136,5 +138,46 @@ func TestWindowOptionsStartHiddenWithoutURL(t *testing.T) {
 	}
 	if o.Title == "" || strings.Contains(o.Title, "://") {
 		t.Errorf("Title = %q, want a plain product title", o.Title)
+	}
+}
+
+type clickRec struct{ calls []string }
+
+func (c *clickRec) OnToastClick() { c.calls = append(c.calls, "approvals") }
+func (c *clickRec) ShowWindow()   { c.calls = append(c.calls, "show") }
+
+// AN-5.S3: only a click on one of our own toasts acts; errors and foreign or
+// empty payloads are ignored without a panic.
+func TestToastClickIgnoresErrorsAndForeignPayloads(t *testing.T) {
+	tests := []struct {
+		name   string
+		result notifications.NotificationResult
+		want   string
+	}{
+		{"approvals toast", notifications.NotificationResult{Response: notifications.NotificationResponse{ID: shell.ApprovalsToastID}}, "approvals"},
+		{"first-hide notice", notifications.NotificationResult{Response: notifications.NotificationResponse{ID: shell.NoticeToastID}}, "show"},
+		{"error", notifications.NotificationResult{Error: errors.New("boom"), Response: notifications.NotificationResponse{ID: shell.ApprovalsToastID}}, ""},
+		{"empty payload", notifications.NotificationResult{}, ""},
+		{"foreign id", notifications.NotificationResult{Response: notifications.NotificationResponse{ID: "someone-else"}}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &clickRec{}
+			toastClickHandler(rec)(tc.result)
+			if got := strings.Join(rec.calls, "|"); got != tc.want {
+				t.Errorf("calls = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// AN-6.S4: the notifier adapter sends the closed toast with no activation data.
+func TestToastOptionsCarryTheClosedTextAndNoData(t *testing.T) {
+	o := toastOptions(shell.Toast{ID: shell.ApprovalsToastID, Title: "Tsukuru", Body: "An agent is waiting for your approval"})
+	if o.ID != shell.ApprovalsToastID || o.Title != "Tsukuru" || o.Body == "" {
+		t.Errorf("options = %+v", o)
+	}
+	if o.Data != nil || o.Subtitle != "" || o.CategoryID != "" {
+		t.Errorf("a toast must carry no data, subtitle or actions: %+v", o)
 	}
 }

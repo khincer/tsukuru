@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
@@ -396,4 +397,34 @@ func TestToastClick(t *testing.T) {
 		s.OnApprovalAsked("s", "p")
 		s.OnApprovalResolved("s", "p")
 	})
+}
+
+// AN-6: Serve hands the Node the approval hooks, and they reach the policy.
+func TestServeWiresTheNodeApprovalHooksToThePolicy(t *testing.T) {
+	s := New()
+	s.Probe = func(string) error { return nil }
+	n := newFakeNotifier()
+	s.SetNotifier(n)
+	var wired bool
+	s.Run = func(_ context.Context, o nodeapp.Options) int {
+		if o.OnApprovalAsked == nil || o.OnApprovalResolved == nil {
+			return 1
+		}
+		wired = true
+		o.OnApprovalAsked("session-1", "perm-1")
+		o.OnApprovalResolved("session-1", "perm-1")
+		return 0
+	}
+	s.Serve(t.Context(), &fakeWindow{})
+	if !wired {
+		t.Fatal("Serve must set both approval hooks on the Node options")
+	}
+	select {
+	case tt := <-n.sent:
+		if tt.ID != ApprovalsToastID {
+			t.Errorf("toast = %+v", tt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the asked hook never reached the policy")
+	}
 }

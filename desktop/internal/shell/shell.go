@@ -225,11 +225,13 @@ func (s *Shell) Start(ctx context.Context, w Window) (int, error) {
 		}
 	}
 	exit := s.Run(ctx, nodeapp.Options{
-		Stderr:  sink,
-		Stdin:   nil,
-		Web:     s.Web,
-		Quiet:   true,
-		Version: s.Version,
+		Stderr:             sink,
+		Stdin:              nil,
+		Web:                s.Web,
+		Quiet:              true,
+		Version:            s.Version,
+		OnApprovalAsked:    s.OnApprovalAsked,
+		OnApprovalResolved: s.OnApprovalResolved,
 		OnReady: func(base, code string) {
 			s.mu.Lock()
 			s.base = base
