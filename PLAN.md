@@ -529,8 +529,11 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 Decided on 2026-10-30 (user): approval policies (auto-approve or deny rules) go to Phase 6 with
 automation and budgets; every decision stays human until then.
 
-Decisions still with the user: transcripts read through the Node or stored in the log;
-committing the `design.md` edits (not finished yet; unlocks the bento overview).
+Decisions still with the user: transcripts read through the Node or stored in the log.
+
+The `design.md` bento rules are committed (§6–§7, §9, §12.1, §14.1, §20.1 on `feat/desktop-tray`),
+which unlocks the bento overview. On the same branch the desktop shell now keeps the Node's log in
+a rotating file under local app data; the tray itself has not started.
 
 ### Phase 4 — mobile
 
