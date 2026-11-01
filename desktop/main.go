@@ -116,12 +116,31 @@ func toastOptions(t shell.Toast) notifications.NotificationOptions {
 	return notifications.NotificationOptions{ID: t.ID, Title: t.Title, Body: t.Body}
 }
 
+// toastService is the part of the Wails notification service the app uses.
+type toastService interface {
+	ServiceStartup(ctx context.Context, options application.ServiceOptions) error
+	OnNotificationResponse(callback func(notifications.NotificationResult))
+	SendNotification(options notifications.NotificationOptions) error
+}
+
 // notifier adapts the Wails notification service to shell.Notifier.
 type notifier struct {
-	svc *notifications.NotificationService
+	svc toastService
 }
 
 func (n notifier) Send(t shell.Toast) error { return n.svc.SendNotification(toastOptions(t)) }
+
+// startToasts starts svc by hand (never registered in Options.Services: nothing
+// is bound). A failed start logs one fixed line and leaves the shell without a
+// notifier and without toasts; the app runs on.
+func startToasts(svc toastService, sh *shell.Shell, log func(string)) {
+	if err := svc.ServiceStartup(context.Background(), application.ServiceOptions{}); err != nil {
+		log("notifications unavailable")
+		return
+	}
+	svc.OnNotificationResponse(toastClickHandler(sh))
+	sh.SetNotifier(notifier{svc})
+}
 
 // createTray builds the Windows tray from the shell's menu. It runs before
 // app.Run, so Wails creates the tray on the first run and picks the icon for
@@ -163,15 +182,8 @@ func main() {
 	win := app.Window.NewWithOptions(windowOptions())
 	sh.InstallTray(func(m shell.TrayMenu) error { return createTray(app, m) })
 
-	// Started by hand, never registered in Options.Services: nothing is bound.
-	// A failed start leaves the shell without a notifier and without toasts.
 	toasts := notifications.New()
-	if err := toasts.ServiceStartup(context.Background(), application.ServiceOptions{}); err != nil {
-		logLine("notifications unavailable")
-	} else {
-		toasts.OnNotificationResponse(toastClickHandler(sh))
-		sh.SetNotifier(notifier{toasts})
-	}
+	startToasts(toasts, sh, logLine)
 
 	var exit atomic.Int32
 	sh.Quit = func(code int) {

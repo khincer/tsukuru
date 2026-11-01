@@ -181,3 +181,74 @@ func TestToastOptionsCarryTheClosedTextAndNoData(t *testing.T) {
 		t.Errorf("a toast must carry no data, subtitle or actions: %+v", o)
 	}
 }
+
+// fakeToasts stands in for the Wails notification service.
+type fakeToasts struct {
+	startErr error
+	mu       sync.Mutex
+	handler  func(notifications.NotificationResult)
+	sent     []notifications.NotificationOptions
+}
+
+func (f *fakeToasts) ServiceStartup(context.Context, application.ServiceOptions) error {
+	return f.startErr
+}
+
+func (f *fakeToasts) OnNotificationResponse(cb func(notifications.NotificationResult)) {
+	f.mu.Lock()
+	f.handler = cb
+	f.mu.Unlock()
+}
+
+func (f *fakeToasts) SendNotification(o notifications.NotificationOptions) error {
+	f.mu.Lock()
+	f.sent = append(f.sent, o)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeToasts) count() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.sent) }
+
+// A notification service that cannot start leaves the shell without toasts: one
+// fixed log line, no click handler and nothing sent, and the app keeps going.
+func TestToastStartupFailureLeavesTheShellWithoutToasts(t *testing.T) {
+	f := &fakeToasts{startErr: errors.New(`COM refused C:\Users\secret`)}
+	sh := shell.New()
+	var logged []string
+	startToasts(f, sh, func(msg string) { logged = append(logged, msg) })
+
+	if got := strings.Join(logged, "|"); got != "notifications unavailable" {
+		t.Errorf("logged %q, want only the fixed line", got)
+	}
+	if f.handler != nil {
+		t.Error("a click handler was registered on a service that never started")
+	}
+	sh.OnApprovalAsked("s1", "p1")
+	time.Sleep(80 * time.Millisecond)
+	if n := f.count(); n != 0 {
+		t.Errorf("%d toasts sent through a service that never started", n)
+	}
+}
+
+// A started service gets the click handler and becomes the shell's notifier.
+func TestToastStartupWiresTheClickHandlerAndTheNotifier(t *testing.T) {
+	f := &fakeToasts{}
+	sh := shell.New()
+	var logged []string
+	startToasts(f, sh, func(msg string) { logged = append(logged, msg) })
+
+	if len(logged) != 0 {
+		t.Errorf("logged %q on a good start", logged)
+	}
+	if f.handler == nil {
+		t.Fatal("no click handler registered")
+	}
+	sh.OnApprovalAsked("s1", "p1")
+	deadline := time.Now().Add(2 * time.Second)
+	for f.count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if f.count() != 1 {
+		t.Fatalf("sent %d toasts, want 1", f.count())
+	}
+}

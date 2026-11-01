@@ -62,10 +62,15 @@ export function App({ pairing }: { pairing?: Promise<string | null> | null }) {
 
   // signOut hands over its message before it clears, so the ref is written while this shell still
   // exists: the swap that empties the store is also what unmounts the button that asked for it.
+  // The ref is claimed before the revoke goes out: revoking closes this device's socket and its probe
+  // 401s, which can empty the store first — that is this sign-out, not a restart. The final message
+  // is then set again, because the early swap already showed the provisional one.
   const signOutNow = async (): Promise<void> => {
+    signedOut.current = ''
     await signOut((msg) => {
       signedOut.current = msg
     })
+    setNotice(signedOut.current)
   }
 
   // A stored session outranks the pairing state: a stale link must never tear down a working shell,
@@ -179,10 +184,15 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
 
   useEffect(reload, [token, epoch, loaders])
 
-  // The one way to sign out, shared by the bar button and the Settings screen.
+  // The one way to sign out, shared by the bar button and the Settings screen. A second call while
+  // one is in flight joins it: disabled buttons only hold once React has rendered, the ref holds now.
+  const signOutRef = useRef<Promise<void> | null>(null)
   const beginSignOut = (): Promise<void> => {
-    setSigningOut(true)
-    return onSignOut()
+    if (!signOutRef.current) {
+      setSigningOut(true)
+      signOutRef.current = onSignOut()
+    }
+    return signOutRef.current
   }
 
   const onEvent = (e: Event): void => {
@@ -315,7 +325,7 @@ function Screens({
       // an index of one, so the skip is the point of the route, not a shortcut in it.
       if (only && projects.length === 1) {
         return (
-          <ProjectScreen project={only} status={state.status} approvals={state.approvals}>
+          <ProjectScreen project={only} status={state.status} approvals={state.approvals} events={state.events}>
             {commands(only)}
           </ProjectScreen>
         )
@@ -325,7 +335,13 @@ function Screens({
     case 'project': {
       const project = projects.find((p) => p.id === route.id)
       return project ? (
-        <ProjectScreen project={project} status={state.status} approvals={state.approvals} showRoot>
+        <ProjectScreen
+          project={project}
+          status={state.status}
+          approvals={state.approvals}
+          events={state.events}
+          showRoot
+        >
           {commands(project)}
         </ProjectScreen>
       ) : (

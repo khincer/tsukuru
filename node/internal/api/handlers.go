@@ -695,14 +695,30 @@ func (h *handlers) gitStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, gitStatusView{Files: []changedFile{}, NotGitRepo: true})
 		return
 	}
-	stat, statErr := git(ctx, dir, "diff", "--stat")
-	diff, diffErr := git(ctx, dir, "diff")
+	base, err := diffBase(ctx, dir)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	stat, statErr := git(ctx, dir, "diff", "--stat", base)
+	diff, diffErr := git(ctx, dir, "diff", base)
 	if statErr != nil || diffErr != nil {
 		h.fail(w, r, errors.Join(statErr, diffErr))
 		return
 	}
 	capped, cut := capDiff(diff)
 	writeJSON(w, 200, gitStatusView{porcelain, parsePorcelain(porcelain), stat, capped, cut, false})
+}
+
+// diffBase is what the work tree is compared with: HEAD, so staged edits show alongside unstaged
+// ones. A branch with no commit yet has no HEAD, so it falls back to the empty tree, whose id
+// `hash-object` computes without writing (it differs between SHA-1 and SHA-256 repositories).
+func diffBase(ctx context.Context, dir string) (string, error) {
+	if _, err := git(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+		return "HEAD", nil
+	}
+	out, err := gitCmd(ctx, dir, "hash-object", "-t", "tree", "--stdin").Output() // empty stdin: no entries
+	return strings.TrimSpace(string(out)), err
 }
 
 // parsePorcelain reads `git status --porcelain`: two status characters, a space, then the path.
@@ -718,7 +734,8 @@ func parsePorcelain(out string) []changedFile {
 			path = moved
 		}
 		if path != "" {
-			files = append(files, changedFile{path, strings.TrimSpace(line[:2])})
+			// both characters verbatim: " M" (unstaged) and "M " (staged) are different states
+			files = append(files, changedFile{path, line[:2]})
 		}
 	}
 	return files
@@ -884,8 +901,12 @@ func (h *handlers) label(s string) string {
 // request on a password prompt. Only git's exit status crosses back — its stderr is discarded, so
 // a path or a URL in there can never reach a response.
 func git(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := gitCmd(ctx, dir, args...).Output()
+	return string(out), err
+}
+
+func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "--no-pager"}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=", "GIT_CONFIG_SYSTEM=", "GIT_TERMINAL_PROMPT=0")
-	out, err := cmd.Output()
-	return string(out), err
+	return cmd
 }

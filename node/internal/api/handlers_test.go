@@ -1954,26 +1954,28 @@ func (b gitStatusBody) paths() []string {
 func gitRepo(t *testing.T, files map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
-	cmd := func(args ...string) {
-		t.Helper()
-		// the -c flags make the fixture independent of the machine: no global identity to borrow
-		// and no line-ending rewrite that would empty the diff it is supposed to produce.
-		full := append([]string{"-C", dir, "-c", "user.email=t@example.com", "-c", "user.name=t",
-			"-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"}, args...)
-		if out, err := exec.Command("git", full...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-	}
-	cmd("init")
+	gitIn(t, dir, "init")
 	names := slices.Sorted(maps.Keys(files))
 	for _, name := range names {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(files[name]), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cmd(append([]string{"add", "--"}, names...)...)
-	cmd("commit", "-m", "seed")
+	gitIn(t, dir, append([]string{"add", "--"}, names...)...)
+	gitIn(t, dir, "commit", "-m", "seed")
 	return dir
+}
+
+// gitIn runs one fixture git command in dir. The -c flags make the fixture independent of the
+// machine: no global identity to borrow and no line-ending rewrite that would empty the diff it is
+// supposed to produce.
+func gitIn(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	full := append([]string{"-C", dir, "-c", "user.email=t@example.com", "-c", "user.name=t",
+		"-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"}, args...)
+	if out, err := exec.Command("git", full...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
 }
 
 func writeFile(t *testing.T, dir, name, body string) {
@@ -2038,6 +2040,65 @@ func TestGitStatusReportsDirtyFilesWithRepoRelativePaths(t *testing.T) {
 		if filepath.IsAbs(f.Path) || strings.HasPrefix(f.Path, "/") {
 			t.Fatalf("path %q is not repo-root-relative", f.Path)
 		}
+	}
+}
+
+// The two porcelain characters are index then work tree, so " M" (unstaged) and "M " (staged)
+// mean different things; trimming them would make the two indistinguishable.
+func TestGitStatusKeepsTheRawPorcelainCode(t *testing.T) {
+	g := newRig(t)
+	dir := gitRepo(t, map[string]string{"unstaged.txt": "one\n", "staged.txt": "one\n"})
+	writeFile(t, dir, "unstaged.txt", "one\ntwo\n")
+	writeFile(t, dir, "staged.txt", "one\ntwo\n")
+	gitIn(t, dir, "add", "--", "staged.txt")
+	writeFile(t, dir, "added.txt", "new\n")
+
+	b := g.gitStatusOf(dir)
+	got := map[string]string{}
+	for _, f := range b.Files {
+		got[f.Path] = f.Status
+	}
+	want := map[string]string{"unstaged.txt": " M", "staged.txt": "M ", "added.txt": "??"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("status codes = %q, want %q", got, want)
+	}
+}
+
+// A staged edit is still a change the operator has to see, so the diff runs against HEAD rather
+// than the index.
+func TestGitStatusDiffsStagedChangesAgainstHEAD(t *testing.T) {
+	g := newRig(t)
+	dir := gitRepo(t, map[string]string{"staged.txt": "one\n", "unstaged.txt": "one\n"})
+	writeFile(t, dir, "staged.txt", "one\nstaged\n")
+	gitIn(t, dir, "add", "--", "staged.txt")
+	writeFile(t, dir, "unstaged.txt", "one\nunstaged\n")
+
+	b := g.gitStatusOf(dir)
+	for _, want := range []string{"+staged", "+unstaged"} {
+		if !strings.Contains(b.Diff, want) {
+			t.Fatalf("diff is missing %q: %q", want, b.Diff)
+		}
+	}
+	if !strings.Contains(b.DiffStat, "staged.txt") || !strings.Contains(b.DiffStat, "unstaged.txt") {
+		t.Fatalf("diff_stat must name both files: %q", b.DiffStat)
+	}
+}
+
+// A repository with no commit yet has no HEAD to diff against; its staged files are compared with
+// the empty tree instead of failing the request.
+func TestGitStatusOnAnUnbornBranch(t *testing.T) {
+	g := newRig(t)
+	dir := t.TempDir()
+	gitIn(t, dir, "init")
+	writeFile(t, dir, "first.txt", "hello\n")
+	gitIn(t, dir, "add", "--", "first.txt")
+
+	b := g.gitStatusOf(dir)
+	if b.NotGitRepo {
+		t.Fatal("an unborn branch is still a work tree")
+	}
+	if !strings.Contains(b.Diff, "+hello") || !strings.Contains(b.DiffStat, "first.txt") {
+		t.Fatalf("the staged first file must show: diff %q stat %q", b.Diff, b.DiffStat)
 	}
 }
 

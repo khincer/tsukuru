@@ -57,3 +57,5 @@ jobs:
       - run: go mod tidy -diff
       - run: go build -tags production -ldflags "-H windowsgui" ./...
         env: {CGO_ENABLED: "0"} # the shell needs no cgo; the window host is WebView2
+      - run: choco install innosetup --yes --no-progress
+      - run: ./build.ps1 -SkipWeb -Installer # the exe, then dist/tsukuru-setup.exe

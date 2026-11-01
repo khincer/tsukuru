@@ -18,7 +18,7 @@ import {
   type Gate,
 } from '../test/harness'
 import { lastSocket, stubWebSocket, type MockWebSocket } from '../test/mockws'
-import { getId, getToken, isSessionOnly, setCredential, setToken } from '../token/token'
+import { clearToken, getId, getToken, isSessionOnly, setCredential, setToken } from '../token/token'
 import { parseRoute } from '../route'
 import { App } from './App'
 import { LINK_USED, NOT_REVOKED, pair, REJECTED, RESTARTED, SESSION_ONLY } from './session'
@@ -263,6 +263,42 @@ it('Sign out is disabled until the revoke lands, so it cannot be sent twice', as
   await waitFor(() => expect(screen.getByRole('button', { name: /sign out/i })).toBeDisabled())
   await openGate(() => revoke.open())
   await screen.findByLabelText(PROMPT)
+})
+
+it('Sign out guards itself: two clicks before the button disables send one revoke', async () => {
+  const revoke = gate204()
+  const calls = stubQueuedFetch(sessionsRes(0), approvalsRes(0), revoke, noContent())
+  stubWebSocket()
+  withCredential()
+  render(<App />)
+  const button = await screen.findByRole('button', { name: /sign out/i })
+
+  // one act, no render between the clicks: only the shell's own guard can stop the second
+  act(() => {
+    button.click()
+    button.click()
+  })
+  await openGate(() => revoke.open())
+  await screen.findByLabelText(PROMPT)
+  expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1)
+})
+
+it('a 401 that lands while the revoke is in flight is the sign-out, not a restart', async () => {
+  // Revoking closes this device's socket (1008) and its probe 401s, and client.ts clears the store on
+  // any 401 — possibly before the DELETE answers. The operator asked for this, so RESTARTED is wrong.
+  const revoke = gate204()
+  stubQueuedFetch(sessionsRes(0), approvalsRes(0), revoke)
+  stubWebSocket()
+  withCredential()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.click(await screen.findByRole('button', { name: /sign out/i }))
+  act(() => clearToken())
+  await openGate(() => revoke.open())
+  await screen.findByLabelText(PROMPT)
+  expect(screen.queryByText(RESTARTED)).toBeNull()
+  expect(screen.queryByRole('alert')).toBeNull()
 })
 
 it('a clean Sign out explains nothing: no revoked-session notice, no alert', async () => {

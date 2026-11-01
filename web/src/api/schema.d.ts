@@ -227,7 +227,7 @@ export interface paths {
         };
         /**
          * The working tree of one session, read-only
-         * @description Reads `git status --porcelain`, `git diff --stat` and `git diff` in the session's directory and returns them; nothing is staged, committed or written, so there is nothing to approve here. paths are repository-root-relative. diff is cut at the earlier of 500 lines or 50 KiB and truncated says whether that happened; files always lists every changed path. A directory that is not a work tree is 200 with not_git_repo true, not an error. An unknown session is 404, a missing session_id 400 and git absent from PATH 503 git_unavailable.
+         * @description Reads `git status --porcelain`, `git diff --stat HEAD` and `git diff HEAD` in the session's directory and returns them, so staged and unstaged edits both show (a branch with no commit yet is compared with the empty tree); nothing is staged, committed or written, so there is nothing to approve here. paths are repository-root-relative. diff is cut at the earlier of 500 lines or 50 KiB and truncated says whether that happened; files always lists every changed path. A directory that is not a work tree is 200 with not_git_repo true, not an error. An unknown session is 404, a missing session_id 400 and git absent from PATH 503 git_unavailable.
          */
         get: operations["getGitStatus"];
         put?: never;
@@ -438,7 +438,7 @@ export interface components {
         GitChangedFile: {
             /** @description Repository-root-relative. Never absolute: the response must not publish the operator's directory layout */
             path: string;
-            /** @description The two porcelain status characters, e.g. " M" for a modified file or "??" for an untracked one */
+            /** @description The two porcelain status characters verbatim (index, then work tree), e.g. " M" for an unstaged edit, "M " for a staged one or "??" for an untracked file */
             status: string;
         };
         GitStatus: {
@@ -446,9 +446,9 @@ export interface components {
             status: string;
             /** @description Every changed path, parsed from status; complete even when diff was cut */
             files: components["schemas"]["GitChangedFile"][];
-            /** @description The output of `git diff --stat` */
+            /** @description The output of `git diff --stat HEAD` */
             diff_stat: string;
-            /** @description The output of `git diff` */
+            /** @description The output of `git diff HEAD` */
             diff: string;
             /** @description True when diff was cut; it is then not the whole diff */
             truncated: boolean;

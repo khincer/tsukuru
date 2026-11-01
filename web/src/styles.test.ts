@@ -33,3 +33,23 @@ it('narrow: the same .shell collapses to one column and .nav-list becomes a row'
   expect(decl(narrow, '.shell')).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\)/)
   expect(decl(narrow, '.nav-list')).toMatch(/flex-direction:\s*row/)
 })
+
+it('bento: the overview grid lets the track place cells, and a wide cell drops its span when one track remains', () => {
+  // design.md 6.1: tracks resolve placement, no hand-authored areas; 6.3: the collapse is designed
+  expect(css).not.toMatch(/grid-template-areas/)
+  const grid = decl(css, '.bento')
+  expect(grid).toMatch(/grid-template-columns:\s*repeat\(auto-fit, minmax\(min\(20rem, 100%\), 1fr\)\)/)
+  expect(grid).toMatch(/gap:\s*24px/)
+  expect(grid).toMatch(/container-type:\s*inline-size/)
+  expect(decl(css, '.cell--wide')).toMatch(/grid-column:\s*span 2/)
+  const narrow = block(css, css.indexOf('@container'))
+  expect(decl(narrow, '.cell--wide')).toMatch(/grid-column:\s*auto/)
+})
+
+it('bento: a cell is quiet — border and surface, no shadow — and only waiting approvals earn the accent', () => {
+  const cell = decl(css, '.cell')
+  expect(cell).toMatch(/border:\s*1px solid var\(--border\)/)
+  expect(cell).toMatch(/background:\s*var\(--surface\)/)
+  expect(css).not.toMatch(/box-shadow/)
+  expect(decl(css, '.cell[data-attention]')).toMatch(/border-color:\s*var\(--accent\)/)
+})
