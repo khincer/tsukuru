@@ -326,7 +326,11 @@ Projects
 Activity
 Approvals
 Usage
+Settings
 ```
+
+Settings stays last on mobile too: it is rarely the reason the phone came out, but signing out and
+revoking a lost device must never need a desktop.
 
 The approval inbox should always be easy to reach.
 

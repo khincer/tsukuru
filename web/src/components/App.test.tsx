@@ -265,6 +265,24 @@ it('Sign out is disabled until the revoke lands, so it cannot be sent twice', as
   await screen.findByLabelText(PROMPT)
 })
 
+it('Sign out guards itself: two clicks before the button disables send one revoke', async () => {
+  const revoke = gate204()
+  const calls = stubQueuedFetch(sessionsRes(0), approvalsRes(0), revoke, noContent())
+  stubWebSocket()
+  withCredential()
+  render(<App />)
+  const button = await screen.findByRole('button', { name: /sign out/i })
+
+  // one act, no render between the clicks: only the shell's own guard can stop the second
+  act(() => {
+    button.click()
+    button.click()
+  })
+  await openGate(() => revoke.open())
+  await screen.findByLabelText(PROMPT)
+  expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1)
+})
+
 it('a clean Sign out explains nothing: no revoked-session notice, no alert', async () => {
   stubQueuedFetch(sessionsRes(0), approvalsRes(0), noContent())
   stubWebSocket()

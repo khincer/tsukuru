@@ -80,7 +80,11 @@ it('shows the Settings title and the node id, version and start time as text', a
   const card = screen.getByRole('heading', { level: 3, name: 'Node' }).parentElement as HTMLElement
   expect(await within(card).findByText('node-abc')).toBeInTheDocument()
   expect(within(card).getByText('0.4.2')).toBeInTheDocument()
-  expect(within(card).getByText('2026-01-01T00:00:00Z')).toBeInTheDocument()
+  // the start time reads like the device dates, and the exact instant stays on the time element
+  const started = within(card).getByText(local('2026-01-01T00:00:00Z'))
+  expect(started.tagName).toBe('TIME')
+  expect(started.getAttribute('datetime')).toBe('2026-01-01T00:00:00Z')
+  expect(within(card).queryByText('2026-01-01T00:00:00Z')).toBeNull()
   expect(card.querySelector('dl')).not.toBeNull()
   expect(calls).toContainEqual(['GET', '/api/v1/node'])
 })

@@ -235,7 +235,9 @@ export function SettingsScreen({
             <dt>Provider</dt>
             <dd>{providerLabel(node.provider.name)}</dd>
             <dt>Started</dt>
-            <dd>{node.started_at}</dd>
+            <dd>
+              <time dateTime={node.started_at}>{when(node.started_at)}</time>
+            </dd>
             {config ? <ConfigRows config={config} /> : null}
           </dl>
         ) : null}

@@ -179,10 +179,15 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
 
   useEffect(reload, [token, epoch, loaders])
 
-  // The one way to sign out, shared by the bar button and the Settings screen.
+  // The one way to sign out, shared by the bar button and the Settings screen. A second call while
+  // one is in flight joins it: disabled buttons only hold once React has rendered, the ref holds now.
+  const signOutRef = useRef<Promise<void> | null>(null)
   const beginSignOut = (): Promise<void> => {
-    setSigningOut(true)
-    return onSignOut()
+    if (!signOutRef.current) {
+      setSigningOut(true)
+      signOutRef.current = onSignOut()
+    }
+    return signOutRef.current
   }
 
   const onEvent = (e: Event): void => {
