@@ -172,6 +172,7 @@ func TestNewServiceWiresSecrets(t *testing.T) {
 	const openCodePassword = "open-code-password-secret"
 	t.Setenv("TSUKURU_TOKEN", staticToken)
 	t.Setenv("TSUKURU_OPENCODE_PASSWORD", openCodePassword)
+	t.Setenv("TSUKURU_EXPO_ACCESS_TOKEN", "expo-access-secret")
 
 	st, err := events.Open(":memory:")
 	if err != nil {
@@ -185,7 +186,7 @@ func TestNewServiceWiresSecrets(t *testing.T) {
 	}
 
 	svc := newService(st, fake.New(), creds)
-	want := []string{staticToken, openCodePassword, creds.Code()}
+	want := []string{staticToken, openCodePassword, creds.Code(), "expo-access-secret"}
 	if !slices.Equal(svc.Secrets, want) {
 		t.Fatalf("Secrets = %v, want %v", svc.Secrets, want)
 	}

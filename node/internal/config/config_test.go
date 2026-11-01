@@ -264,12 +264,10 @@ func TestClaudePermissionMode(t *testing.T) {
 }
 
 func TestExpoAccessToken(t *testing.T) {
-	t.Setenv("TSUKURU_EXPO_ACCESS_TOKEN", "")
-	if got := ExpoAccessToken(); got != "" {
-		t.Fatalf("unset = %q, want empty (off)", got)
-	}
-	t.Setenv("TSUKURU_EXPO_ACCESS_TOKEN", "  expo-secret-1 ")
-	if got := ExpoAccessToken(); got != "expo-secret-1" {
-		t.Fatalf("set = %q, want the trimmed value", got)
+	for in, want := range map[string]string{"": "", "  expo-secret-1 ": "expo-secret-1"} {
+		t.Setenv("TSUKURU_EXPO_ACCESS_TOKEN", in)
+		if got := ExpoAccessToken(); got != want {
+			t.Fatalf("%q -> %q, want %q", in, got, want)
+		}
 	}
 }

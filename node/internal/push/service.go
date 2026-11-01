@@ -8,31 +8,28 @@ import (
 )
 
 const (
-	pollEvery   = 5 * time.Minute  // how often pending receipts are looked at
-	receiptWait = 15 * time.Minute // a ticket is asked about only once it is this old
-	receiptDrop = 24 * time.Hour   // Expo keeps receipts about a day; later ones are forgotten
+	pollEvery   = 5 * time.Minute
+	receiptWait = 15 * time.Minute // a ticket is asked about only once this old
+	receiptDrop = 24 * time.Hour   // Expo keeps receipts about a day
 )
 
-// TokenStore is the part of the event store the sender needs.
 type TokenStore interface {
 	ActivePushTokens(ctx context.Context) ([]string, error)
 	DeletePushTokenByValue(ctx context.Context, token string) error
 }
 
-// Service sends the approvals push to every active device token and prunes the tokens Expo
-// reports as unregistered, from the tickets of a send and later from its receipts. With no
-// token registered it does nothing at all. Receipt state is in memory: a restart forgets it,
-// and the next send surfaces a dead token in its ticket again.
+// Service sends the approvals push to every active token and prunes the ones Expo reports as
+// unregistered (ticket, then receipt). Receipt state is in memory: a restart forgets it.
 type Service struct {
 	Store  TokenStore
 	Client *Client
-	Clock  Clock // default: the real clock
+	Clock  Clock
 	Log    *slog.Logger
-	Ctx    context.Context // bounds every request; default: Background
+	Ctx    context.Context
 
 	mu      sync.Mutex
 	pending map[string]pendingReceipt // ticket id -> where it went
-	timer   func() bool               // non-nil while a poll is armed
+	armed   bool                      // a poll is scheduled
 }
 
 type pendingReceipt struct {
@@ -61,14 +58,13 @@ func (s *Service) log() *slog.Logger {
 	return slog.New(slog.DiscardHandler)
 }
 
-// Notify sends body to every active token. It reports false when there was nobody to address
-// (so the policy keeps its gap), true once a send was attempted, even if Expo failed it.
+// Notify sends body to every active token: false when nobody was addressed (the gap stays
+// unspent), true once a send was attempted, even if it failed.
 func (s *Service) Notify(body string) bool {
 	ctx := s.ctx()
 	tokens, err := s.Store.ActivePushTokens(ctx)
 	if err != nil {
 		s.log().Warn("push tokens unavailable")
-		return false
 	}
 	if len(tokens) == 0 {
 		return false
@@ -110,31 +106,20 @@ func (s *Service) track(id string, t Token, now time.Time) {
 	s.arm()
 }
 
-// arm starts the next poll when receipts are pending and none is armed. Callers hold s.mu.
+// arm schedules a poll while receipts are pending; callers hold s.mu.
 func (s *Service) arm() {
-	if s.timer == nil && len(s.pending) > 0 {
-		s.timer = s.clock().AfterFunc(pollEvery, s.poll)
+	if !s.armed && len(s.pending) > 0 && s.ctx().Err() == nil { // none after shutdown
+		s.armed = true
+		s.clock().AfterFunc(pollEvery, s.poll)
 	}
 }
 
-// Stop cancels the armed poll.
-func (s *Service) Stop() {
-	s.mu.Lock()
-	stop := s.timer
-	s.timer, s.pending = nil, nil
-	s.mu.Unlock()
-	if stop != nil {
-		stop()
-	}
-}
-
-// poll asks for the receipts of tickets old enough, drops the ones past receiptDrop, and
-// re-arms while any ticket is still unanswered.
+// poll asks for receipts of old-enough tickets, drops those past receiptDrop and re-arms.
 func (s *Service) poll() {
 	now := s.clock().Now()
 	var ids []string
 	s.mu.Lock()
-	s.timer = nil
+	s.armed = false
 	for id, p := range s.pending {
 		switch age := now.Sub(p.at); {
 		case age >= receiptDrop:

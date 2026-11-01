@@ -6,8 +6,7 @@ import (
 	"time"
 )
 
-// The closed text of the approvals push, the same as the desktop toast. The count is the only
-// variable part; nothing derived from an approval ever enters it.
+// The closed text of the approvals push (the desktop toast text); only the count varies.
 const (
 	oneApprovalText = "An agent is waiting for your approval"
 	// ToastGap is the least time between two approvals pushes.
@@ -28,13 +27,11 @@ func (realClock) AfterFunc(d time.Duration, f func()) func() bool {
 	return time.AfterFunc(d, f).Stop
 }
 
-// Policy is the coalescing rule for approval pushes, a port of the desktop toast policy: which
-// approvals are open, and when to tell the phone. It has no notion of window focus. The zero
-// value is ready once Deliver is set. It never holds a lock while it calls Deliver.
+// Policy is the coalescing rule for approval pushes, a port of the desktop toast policy (minus
+// window focus). It never holds a lock while it calls Deliver.
 type Policy struct {
 	Clock Clock
-	// Deliver sends one notification with body and reports whether it went out. False (no
-	// device to address) does not spend the gap.
+	// Deliver sends one notification; false (nobody to address) does not spend the gap.
 	Deliver func(body string) bool
 
 	mu       sync.Mutex
@@ -98,8 +95,7 @@ func (p *Policy) deferred() {
 	p.deliver()
 }
 
-// deliver sends one push for the approvals open now, unless none are open or the policy
-// stopped. Inside the gap it arms the one deferred timer instead.
+// deliver sends one push for the approvals open now, or arms the one deferred timer.
 func (p *Policy) deliver() {
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()

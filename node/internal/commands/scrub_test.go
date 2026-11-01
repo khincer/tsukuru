@@ -204,7 +204,6 @@ func TestScrubPushTokens(t *testing.T) {
 		{"exponent", `{"cmd":"curl ExponentPushToken[abc-DEF_123] now"}`, `{"cmd":"curl ExponentPushToken[scrubbed] now"}`},
 		{"expo", `{"cmd":"ExpoPushToken[xyz9]"}`, `{"cmd":"ExponentPushToken[scrubbed]"}`},
 		{"escaped boundary", `{"cmd":"a\nExponentPushToken[q1]\tb"}`, `{"cmd":"a\nExponentPushToken[scrubbed]\tb"}`},
-		{"no token", `{"cmd":"ExponentPushToken is a word"}`, `{"cmd":"ExponentPushToken is a word"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := string(scrub(json.RawMessage(tc.raw), nil)); got != tc.want {

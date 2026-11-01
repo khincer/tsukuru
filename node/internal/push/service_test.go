@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,38 +16,29 @@ import (
 )
 
 type fakeStore struct {
-	mu      sync.Mutex
 	tokens  []string
 	deleted []string
 }
 
 func (f *fakeStore) ActivePushTokens(context.Context) ([]string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string{}, f.tokens...), nil
+	return slices.Clone(f.tokens), nil
 }
 
 func (f *fakeStore) DeletePushTokenByValue(_ context.Context, tok string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, tok)
 	return nil
 }
 
-func (f *fakeStore) gone() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string{}, f.deleted...)
-}
+func (f *fakeStore) gone() []string { return f.deleted }
 
-// stubExpo answers send and getReceipts and records every request body.
+// stubExpo answers send and getReceipts and records what it was asked.
 type stubExpo struct {
 	mu       sync.Mutex
 	sends    [][]map[string]any
 	receipts int
-	status   int                            // non-zero forces this status on sends
+	status   int                            // non-zero fails every send with this status
 	ticket   func(i int) map[string]any     // ticket i of a send
-	receipt  func(id string) map[string]any // nil = no receipt yet
+	receipt  func(id string) map[string]any // nil result: no receipt yet
 }
 
 func (e *stubExpo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -61,10 +53,8 @@ func (e *stubExpo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(raw, &req)
 		data := map[string]any{}
 		for _, id := range req.IDs {
-			if e.receipt != nil {
-				if rc := e.receipt(id); rc != nil {
-					data[id] = rc
-				}
+			if rc := e.receipt; rc != nil && rc(id) != nil {
+				data[id] = rc(id)
 			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
@@ -89,6 +79,10 @@ func okTicket(i int) map[string]any {
 	return map[string]any{"status": "ok", "id": "r" + string(rune('0'+i))}
 }
 
+func notRegistered(echo string) map[string]any {
+	return map[string]any{"status": "error", "message": echo, "details": map[string]any{"error": "DeviceNotRegistered"}}
+}
+
 const tokA, tokB, tokC = "ExponentPushToken[aaa]", "ExponentPushToken[bbb]", "ExponentPushToken[ccc]"
 
 func newService(t *testing.T, tokens []string, e *stubExpo) (*Service, *fakeStore, *fakeClock, *bytes.Buffer) {
@@ -104,10 +98,7 @@ func newService(t *testing.T, tokens []string, e *stubExpo) (*Service, *fakeStor
 func TestServiceSendsFixedMessageToEveryActiveToken(t *testing.T) {
 	e := &stubExpo{ticket: okTicket}
 	s, _, _, _ := newService(t, []string{tokA, tokB}, e)
-	if !s.Notify("2 approvals waiting") {
-		t.Fatal("Notify = false with two tokens")
-	}
-	if len(e.sends) != 1 || len(e.sends[0]) != 2 {
+	if !s.Notify("2 approvals waiting") || len(e.sends) != 1 || len(e.sends[0]) != 2 {
 		t.Fatalf("sends %v, want one request with two messages", e.sends)
 	}
 	for i, tok := range []string{tokA, tokB} {
@@ -123,25 +114,23 @@ func TestServiceSendsFixedMessageToEveryActiveToken(t *testing.T) {
 func TestServiceIsInertWithoutTokens(t *testing.T) {
 	e := &stubExpo{ticket: okTicket}
 	s, _, clk, _ := newService(t, nil, e)
-	if s.Notify("x") {
-		t.Fatal("Notify = true with no token")
-	}
+	ok := s.Notify("x")
 	clk.advance(48 * time.Hour)
-	if len(e.sends) != 0 || e.receipts != 0 {
-		t.Fatalf("requests sends=%d receipts=%d, want none", len(e.sends), e.receipts)
+	if ok || len(e.sends)+e.receipts != 0 {
+		t.Fatalf("notify=%v sends=%d receipts=%d, want nothing", ok, len(e.sends), e.receipts)
 	}
 }
 
 func TestServiceRemovesTokenOnTicketDeviceNotRegistered(t *testing.T) {
 	e := &stubExpo{ticket: func(i int) map[string]any {
 		if i == 1 {
-			return map[string]any{"status": "error", "message": "echo " + tokB, "details": map[string]any{"error": "DeviceNotRegistered"}}
+			return notRegistered("echo " + tokB)
 		}
 		return okTicket(i)
 	}}
 	s, st, _, _ := newService(t, []string{tokA, tokB, tokC}, e)
 	s.Notify("x")
-	if got := st.gone(); len(got) != 1 || got[0] != tokB {
+	if got := st.gone(); !slices.Equal(got, []string{tokB}) {
 		t.Fatalf("deleted %v, want only %s", got, tokB)
 	}
 }
@@ -149,21 +138,21 @@ func TestServiceRemovesTokenOnTicketDeviceNotRegistered(t *testing.T) {
 func TestServicePollsReceiptsOnTheClock(t *testing.T) {
 	e := &stubExpo{ticket: okTicket, receipt: func(id string) map[string]any {
 		if id == "r1" {
-			return map[string]any{"status": "error", "details": map[string]any{"error": "DeviceNotRegistered"}}
+			return notRegistered("")
 		}
 		return map[string]any{"status": "ok"}
 	}}
 	s, st, clk, _ := newService(t, []string{tokA, tokB}, e)
 	s.Notify("x")
-	clk.advance(14 * time.Minute) // polls at 5 and 10 min: tickets are too young
+	clk.advance(14 * time.Minute) // polls at 5 and 10 min find the tickets too young
 	if e.receipts != 0 {
 		t.Fatalf("receipt requests before 15 min = %d", e.receipts)
 	}
 	clk.advance(time.Minute)
-	if e.receipts != 1 || len(st.gone()) != 1 || st.gone()[0] != tokB {
-		t.Fatalf("receipts=%d deleted=%v, want 1 request and %s deleted", e.receipts, st.gone(), tokB)
+	if got := st.gone(); e.receipts != 1 || !slices.Equal(got, []string{tokB}) {
+		t.Fatalf("receipts=%d deleted=%v, want 1 request and %s deleted", e.receipts, got, tokB)
 	}
-	clk.advance(time.Hour) // every ticket is answered: polling stops
+	clk.advance(time.Hour) // every ticket answered: polling stops
 	if e.receipts != 1 {
 		t.Fatalf("receipt requests after answer = %d, want 1", e.receipts)
 	}
@@ -175,23 +164,18 @@ func TestServiceDropsUnansweredTicketsAfter24Hours(t *testing.T) {
 	s.Notify("x")
 	clk.advance(24 * time.Hour)
 	polled := e.receipts
-	if polled == 0 {
-		t.Fatal("never polled")
-	}
 	clk.advance(24 * time.Hour)
-	if e.receipts != polled || len(st.gone()) != 0 {
-		t.Fatalf("receipts %d -> %d, deleted %v: want polling to stop and nothing deleted", polled, e.receipts, st.gone())
+	if polled == 0 || e.receipts != polled || len(st.gone()) != 0 {
+		t.Fatalf("receipts %d -> %d, deleted %v: want polling, then silence, nothing deleted", polled, e.receipts, st.gone())
 	}
 }
 
 func TestServiceSendFailureNeverBlocksOrLeaks(t *testing.T) {
-	e := &stubExpo{status: 500}
-	s, st, _, logs := newService(t, []string{tokA}, e)
+	s, st, _, logs := newService(t, []string{tokA}, &stubExpo{status: 500})
 	if !s.Notify("x") { // an attempted send spends the gap
 		t.Fatal("Notify = false after a failed send")
 	}
-	out := logs.String()
-	if !strings.Contains(out, "push send failed") || strings.Contains(out, "aaa") || len(st.gone()) != 0 {
+	if out := logs.String(); !strings.Contains(out, "push send failed") || strings.Contains(out, "aaa") || len(st.gone()) != 0 {
 		t.Fatalf("logs %q deleted %v", out, st.gone())
 	}
 }
