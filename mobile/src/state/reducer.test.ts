@@ -1,4 +1,4 @@
-import { initialState, reducer, type State } from "./reducer";
+import { initialState, isReset, needsApprovals, reducer, type State } from "./reducer";
 import type { components } from "../api/schema";
 
 type Event = components["schemas"]["Event"];
@@ -60,5 +60,22 @@ describe("snapshots", () => {
 
   it("reset returns the initial state", () => {
     expect(reducer(run(initialState, ev(1, "node.prompt")), { type: "reset" })).toBe(initialState);
+  });
+});
+
+describe("what asks for a fresh approvals snapshot", () => {
+  it("only the events that can change the pending list", () => {
+    for (const type of ["provider.permission.asked", "provider.permission.replied", "command.transitioned", "node.abort"]) {
+      expect(needsApprovals(ev(1, type))).toBe(true);
+    }
+    for (const type of ["provider.session.status", "provider.session.error", "node.prompt", "node.error"]) {
+      expect(needsApprovals(ev(1, type))).toBe(false);
+    }
+  });
+
+  it("a snapshot behind the log position it was requested at means the log was reset", () => {
+    expect(isReset(3, 5)).toBe(true);
+    expect(isReset(5, 5)).toBe(false);
+    expect(isReset(9, 5)).toBe(false);
   });
 });

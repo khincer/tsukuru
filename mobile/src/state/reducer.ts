@@ -1,5 +1,5 @@
-// Ported verbatim from web/src/state/reducer.ts (events, sessions, approvals, reset).
-// needsApprovals/isReset arrive with the inbox.
+// Ported verbatim from web/src/state/reducer.ts (events, sessions, approvals, reset,
+// needsApprovals, isReset).
 import type { components } from '../api/schema'
 
 type Event = components['schemas']['Event']
@@ -102,3 +102,14 @@ function reduceSessions(s: State, res: SessionsResponse): State {
   }
   return { ...s, sessions: res.sessions, status: nextStatus }
 }
+
+export function needsApprovals(e: Event): boolean {
+  return (
+    e.type === 'provider.permission.asked' ||
+    e.type === 'provider.permission.replied' ||
+    e.type === 'command.transitioned' ||
+    e.type === 'node.abort'
+  )
+}
+
+export const isReset = (asOf: number, at: number): boolean => asOf < at
