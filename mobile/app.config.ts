@@ -1,6 +1,6 @@
 import type { ExpoConfig } from "expo/config";
 
-// The EAS project id is only needed for push (M5); it is read from the environment, never committed.
+// The EAS project id is only needed for push; it is read from the environment, never committed.
 const config: ExpoConfig = {
   name: "Tsukuru",
   slug: "tsukuru",
@@ -8,7 +8,7 @@ const config: ExpoConfig = {
   scheme: "tsukuru",
   orientation: "portrait",
   userInterfaceStyle: "dark",
-  plugins: ["expo-router"],
+  plugins: ["expo-router", "expo-notifications"],
   extra: { eas: { projectId: process.env.EAS_PROJECT_ID } },
 };
 
