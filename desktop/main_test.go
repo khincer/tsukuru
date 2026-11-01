@@ -30,6 +30,10 @@ func (w *recWindow) Show()             { w.rec("show") }
 func (w *recWindow) Focus()            { w.rec("focus") }
 func (w *recWindow) Restore()          { w.rec("restore") }
 func (w *recWindow) SetTitle(t string) { w.rec("title") }
+func (w *recWindow) Hide()             { w.rec("hide") }
+func (w *recWindow) Visible() bool     { return true }
+func (w *recWindow) Focused() bool     { return true }
+func (w *recWindow) Minimised() bool   { return false }
 func (w *recWindow) log() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()

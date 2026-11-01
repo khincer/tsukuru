@@ -65,6 +65,10 @@ func (a window) Show()                { a.w.Show() }
 func (a window) Focus()               { a.w.Focus() }
 func (a window) Restore()             { a.w.Restore() }
 func (a window) SetTitle(t string)    { a.w.SetTitle(t) }
+func (a window) Hide()                { a.w.Hide() }
+func (a window) Visible() bool        { return a.w.IsVisible() }
+func (a window) Focused() bool        { return a.w.IsFocused() }
+func (a window) Minimised() bool      { return a.w.IsMinimised() }
 
 // wire connects the real dialog, the real WebView2 detection and the real log
 // file to the shell. The headless core never shows a dialog or writes a file on
