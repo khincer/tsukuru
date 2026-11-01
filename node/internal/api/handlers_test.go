@@ -1284,6 +1284,7 @@ func TestPathsDefined(t *testing.T) {
 		"/api/v1/sessions/{session_id}/commands": "get", "/api/v1/projects/{project_id}/commands": "get",
 		"/api/v1/ws": "get", "/api/v1/commands/{command_id}": "get", "/api/v1/node": "get", "/api/v1/node/config": "get",
 		"/api/v1/auth/exchange": "post", "/api/v1/auth/devices": "get", "/api/v1/auth/devices/{id}": "delete",
+		"/api/v1/auth/pairing-code": "post",
 	}
 	for p, m := range want {
 		item, _ := paths[p].(map[string]any)

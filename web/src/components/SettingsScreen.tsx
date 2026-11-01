@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, type Device, type NodeConfig, type NodeInfo } from '../api/client'
+import { AddPhone } from './AddPhone'
 import { errorText } from './ui'
 
 // Local date and time: the time-only clock in SessionScreen is wrong for a device paired days ago.
@@ -218,6 +219,7 @@ export function SettingsScreen({
           </ul>
         ) : null}
       </section>
+      <AddPhone />
       <section>
         <h3>Node</h3>
         {loading ? <p className="meta">Loading node</p> : null}

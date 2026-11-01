@@ -15,6 +15,7 @@
     "gen:types": "openapi-typescript ../protocol/openapi.yaml -o src/api/schema.d.ts --empty-objects-unknown"
   },
   "dependencies": {
+    "qrcode-generator": "2.0.4",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },

@@ -614,9 +614,19 @@ squash.
   every suite green, the Node suite green at every slice boundary, all 47 automatable scenarios
   traced to tests. The SDD ledger needed user-approved resets for three split overruns, the
   generated lockfile and schema, and once after verify.
-- Open, user-owned: product assumptions A1–A4 are unconfirmed (the 10 s gap and desktop texts;
-  every paired phone gets the push; push regardless of desktop focus; pasted link, no QR); the
-  device checks S-PD-13 and S-MA-17 to S-MA-20 (real delivery, foreground suppression, the
+- Merged as one squash, `6153f53` (PR #102; the slices #103–#115 were grouped by GitHub into a
+  native stack, so the tracker was merged with every slice and squashed after its CI passed).
+- Product decisions (user, 2026-11-01): A1 the 10 s gap and the desktop texts, A2 every paired
+  phone gets the push, and A3 push regardless of desktop focus stay as built. A4 changed to QR
+  pairing (`feat/qr-pairing`): an authenticated `POST /api/v1/auth/pairing-code` mints a code on
+  demand (scrub-listed before the response; `pair_url` only when `TSUKURU_PUBLIC_URL` is set);
+  Settings → Add a phone draws the QR from the module matrix as one SVG path, with a countdown;
+  the app's pairing screen scans it with `expo-camera`, and pasting stays. The user approved one
+  exception to the "never in the DOM" invariant, recorded in AGENTS.md: the code may appear only
+  as that QR image, never as text, an attribute, a log or an error. Checked: a decoder reads the
+  drawn path back to the exact pair link, and the live page holds the code in no text or
+  attribute. A mint replaces the live code, including the one printed at startup.
+- Open, user-owned: the device checks S-PD-13 and S-MA-17 to S-MA-20 (real delivery, foreground suppression, the
   notification deep link, the React Native WebSocket `Origin` over Tailscale, the end-to-end run);
   the Apple Developer account, the EAS project with APNs/FCM v1 credentials, a development build,
   icon and splash assets, Tailscale on the phone.

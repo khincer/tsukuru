@@ -38,7 +38,8 @@ type handlers struct {
 	p   provider.Provider
 	log *slog.Logger
 
-	creds *Creds // nil: static token only, no exchange route
+	creds  *Creds // nil: static token only, no exchange route
+	public string // Config.PublicOrigin: the only base a phone can reach for a pair link
 
 	nodeID, version, provider string
 	started                   time.Time // process start, fixed at construction
@@ -75,6 +76,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "GET", prefix+"/git/status", h.gitStatus)
 	if h.creds != nil { // the carve-out in auth exists only together with this route
 		route(m, "POST", prefix+"/auth/exchange", h.exchange)
+		route(m, "POST", prefix+"/auth/pairing-code", h.pairingCode)
 		route(m, "GET", prefix+"/auth/devices", h.devices)
 		route(m, "DELETE", prefix+"/auth/devices/{id}", h.revoke)
 		routes(m, prefix+"/auth/push-token", map[string]http.HandlerFunc{"PUT": h.putPushToken, "DELETE": h.deletePushToken})
@@ -87,7 +89,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 // newHandlers applies the WS defaults: 16 connections, a 10s write timeout and a 25s
 // ping. It is separate from New because the Server does not expose the handlers.
 func newHandlers(c Config, svc *commands.Service, st *events.Store, p provider.Provider) *handlers {
-	return &handlers{svc: svc, st: st, p: p, log: c.Log, creds: c.Creds,
+	return &handlers{svc: svc, st: st, p: p, log: c.Log, creds: c.Creds, public: c.PublicOrigin,
 		nodeID: c.NodeID, version: c.Version, provider: c.ProviderName, started: c.StartedAt,
 		sem:          make(chan struct{}, cmp.Or(c.MaxConns, 16)),
 		origins:      originPatterns(c),
@@ -151,6 +153,27 @@ func originOf(raw string) *string {
 	}
 	o := u.Scheme + "://" + u.Host
 	return &o
+}
+
+// pairingCode mints a fresh bootstrap code on behalf of an already-authenticated caller, so a
+// paired device can show it to a phone as a QR image. The new code replaces the live one. It
+// joins the scrub list before the response is written (the order pairLoop keeps), and it is
+// never logged: nothing here can fail after the mint. pair_url exists only with a public
+// origin, because a phone cannot reach the loopback address.
+func (h *handlers) pairingCode(w http.ResponseWriter, r *http.Request) {
+	code, exp := h.creds.mint()
+	h.svc.AddSecret(code)
+	var pairURL *string
+	if h.public != "" {
+		u := h.public + "/#code=" + code
+		pairURL = &u
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 201, struct {
+		Code      string  `json:"code"`
+		ExpiresAt string  `json:"expires_at"`
+		PairURL   *string `json:"pair_url"`
+	}{code, exp.UTC().Format(time.RFC3339), pairURL})
 }
 
 // exchange trades the bootstrap code for a device credential. It decodes its own body (1 KiB, 400

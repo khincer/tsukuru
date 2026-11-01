@@ -312,6 +312,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/pairing-code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Mint a fresh single-use pairing code so a paired device can show it to a phone as a QR code
+         * @description Routed only when per-device credentials are enabled. The new code replaces the live one at once (the old code stops working) with the same 15-minute lifetime and attempt cap as the code printed at Node start. No request body is read. The static token may mint too. The code is scrub-listed before the response is written and is never logged. pair_url is the link to encode in the QR code; it is null unless TSUKURU_PUBLIC_URL is set, because a phone cannot reach the loopback address.
+         */
+        post: operations["mintPairingCode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/devices": {
         parameters: {
             query?: never;
@@ -396,6 +416,12 @@ export interface components {
             id: string;
             name: string;
             credential: string;
+        };
+        PairingCode: {
+            code: string;
+            /** Format: date-time */
+            expires_at: string;
+            pair_url: string | null;
         };
         PushTokenRequest: {
             token: string;
@@ -1220,6 +1246,29 @@ export interface operations {
                 };
             };
             400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    mintPairingCode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The new code */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PairingCode"];
+                };
+            };
             401: components["responses"]["Error"];
             403: components["responses"]["Error"];
             500: components["responses"]["Error"];

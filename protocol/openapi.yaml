@@ -325,6 +325,22 @@ paths:
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+  /api/v1/auth/pairing-code:
+    post:
+      operationId: mintPairingCode
+      security: [{bearer: []}]
+      summary: Mint a fresh single-use pairing code so a paired device can show it to a phone as a QR code
+      description: >-
+        Routed only when per-device credentials are enabled. The new code replaces the live one at once (the old
+        code stops working) with the same 15-minute lifetime and attempt cap as the code printed at Node start.
+        No request body is read. The static token may mint too. The code is scrub-listed before the response is
+        written and is never logged. pair_url is the link to encode in the QR code; it is null unless
+        TSUKURU_PUBLIC_URL is set, because a phone cannot reach the loopback address.
+      responses:
+        '201': {description: The new code, content: {application/json: {schema: {$ref: '#/components/schemas/PairingCode'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
   /api/v1/auth/devices:
     get:
       operationId: listDevices
@@ -436,6 +452,16 @@ components:
         id: {type: string, minLength: 1}
         name: {type: string, minLength: 1}
         credential: {type: string, minLength: 1}
+    PairingCode:
+      type: object
+      additionalProperties: false
+      required: [code, expires_at, pair_url]
+      properties:
+        code: {type: string, minLength: 1}
+        expires_at: {type: string, format: date-time}
+        pair_url:
+          type: [string, 'null']
+          pattern: '^https://[^/?#\s]+/#code=[A-Za-z0-9-]+$'
     PushTokenRequest:
       type: object
       additionalProperties: false
