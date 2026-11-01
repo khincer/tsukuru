@@ -26,6 +26,8 @@ export function fakeNode() {
     approvals: [] as unknown[],
     // when set, the sessions snapshot waits for it
     sessionsGate: null as Promise<void> | null,
+    // how many sessions snapshots answer 500 before the real one
+    sessionsFailures: 0,
     control: async (): Promise<Response> => new Response(null, { status: 202 }),
   };
   const fetchImpl = jest.fn(async (url: string, init: RequestInit = {}) => {
@@ -33,6 +35,10 @@ export function fakeNode() {
     if (url.endsWith("/approvals?state=pending")) return json(200, { as_of_seq: 1, approvals: world.approvals });
     if (url.endsWith("/sessions")) {
       await world.sessionsGate;
+      if (world.sessionsFailures > 0) {
+        world.sessionsFailures--;
+        return json(500, { error: { code: "internal", message: "boom" } });
+      }
       return json(200, { as_of_seq: 1, sessions: world.sessions });
     }
     if (url.endsWith("/prompt") || url.endsWith("/abort")) return world.control();

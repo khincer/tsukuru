@@ -1,6 +1,6 @@
 import { Link } from "expo-router";
 import { memo, useMemo } from "react";
-import { FlatList, StyleSheet, Text, View } from "react-native";
+import { FlatList, Pressable, StyleSheet, Text, View } from "react-native";
 
 import type { components } from "../../../api/schema";
 import { useInbox } from "../../../approvals/InboxProvider";
@@ -23,7 +23,7 @@ const Row = memo(function Row(p: { session: Session; status: string; pending: nu
 });
 
 export default function Sessions() {
-  const { sessions, statuses, approvals, sessionsLoaded } = useInbox();
+  const { sessions, statuses, approvals, sessionsLoaded, sessionsFailed, retrySessions } = useInbox();
   const pending = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const a of approvals) counts[a.session_id] = (counts[a.session_id] ?? 0) + 1;
@@ -35,7 +35,18 @@ export default function Sessions() {
       data={sessions}
       keyExtractor={(s) => s.id}
       renderItem={({ item }) => <Row session={item} status={statuses[item.id] ?? item.status} pending={pending[item.id] ?? 0} />}
-      ListEmptyComponent={<Text style={styles.status}>{sessionsLoaded ? "No sessions yet." : "Loading sessions..."}</Text>}
+      ListEmptyComponent={
+        sessionsFailed ? (
+          <View style={styles.status}>
+            <Text>Could not load the sessions.</Text>
+            <Pressable accessibilityRole="button" onPress={() => retrySessions()}>
+              <Text style={styles.title}>Retry</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <Text style={styles.status}>{sessionsLoaded ? "No sessions yet." : "Loading sessions..."}</Text>
+        )
+      }
     />
   );
 }

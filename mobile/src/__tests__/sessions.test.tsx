@@ -90,3 +90,19 @@ it("is reachable from home", async () => {
   await fireEvent.press(await screen.findByText("Sessions"));
   expect(await screen.findByText("No sessions yet.")).toBeTruthy();
 });
+
+it("a failed sessions snapshot says so instead of loading forever, and Retry fetches it again", async () => {
+  const n = fakeNode();
+  n.world.sessionsFailures = 1;
+  n.world.sessions = [sessionOf("s1", "billing work")];
+  await open("/sessions", n);
+
+  expect(await screen.findByText("Could not load the sessions.")).toBeTruthy();
+  expect(screen.queryByText("Loading sessions...")).toBeNull();
+  expect(screen.queryByText("No sessions yet.")).toBeNull();
+  expect(screen.queryByText(/boom/)).toBeNull(); // the Node's text is never shown
+
+  fireEvent.press(screen.getByText("Retry"));
+  expect(await screen.findByText("billing work")).toBeTruthy();
+  expect(n.sent("/sessions")).toHaveLength(2);
+});
