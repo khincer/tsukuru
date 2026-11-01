@@ -1,6 +1,7 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-10-24 against `origin/main` (`95e4a14`).
+Last reviewed: 2026-11-01 against `origin/main` (`8062a27`) plus the local `feat/p3-followups`
+branch.
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -9,10 +10,10 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `95e4a14`, PRs #1–#71 merged |
-| CI (`go-ubuntu`, `go-windows`, `web`) | green on `main` |
-| Go tests (`go test -count=1 ./...`, 10 packages) | pass |
-| Web tests (Vitest, 446 tests) | pass |
+| `origin/main` | `8062a27`, PRs #1–#100 merged |
+| CI (`go-ubuntu`, `go-windows`, `web`, `desktop-windows`) | green on PR #100 |
+| Go tests (`go test -count=1 ./...`, 14 Node packages, 6 desktop packages) | pass |
+| Web tests (Vitest, 514 tests) | pass |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -438,6 +439,39 @@ Node from `TSUKURU_WEB_DIR`) shows the activity and lets a human approve operati
 - Records: tasks #1148, design #1146, decisions #1144, live check #1152, smoke #1162, progress
   #1149 and #1150, verify #1164, archive #1165.
 
+### Phase 3 follow-ups — `p3-followups` (local branch, not pushed)
+
+A direct change, no SDD record. Each commit is green on its own.
+
+- Git (`bc4b5a1`): the Node diffs against `HEAD`, so staged edits show in the Changes tab; a branch
+  with no commit yet is compared with the empty tree (`hash-object -t tree`, so SHA-256 repositories
+  work too). `files[].status` keeps both porcelain characters, as `openapi.yaml` always said, so
+  `" M"` and `"M "` stay distinct; the client labels an untracked file "untracked, no diff".
+- Desktop tests (`10a3ab7`): `startToasts` puts the notification service behind an interface, so a
+  failed start is covered (one fixed log line, no click handler, no notifier). An end-to-end
+  tray-and-toasts run proves the pairing code reaches only the first navigation; it killed a mutant
+  that logged the code.
+- Web (`a19506a`): `beginSignOut` joins a sign-out already in flight — two clicks in one act sent
+  two revokes before. The node card shows `started_at` as a local date inside `<time datetime>`.
+  `design.md` §8 lists Settings in the mobile navigation.
+- Web (`a6c6a94`): the activity feed, the session chronicle and both command traces render the
+  latest 200 rows, with "Showing the latest 200 of N." and a button that reveals the earlier ones.
+- Web (`a2f8b70`): the project screen is the §9 bento overview. A summary line ("3 agents · 1
+  waiting · 2 working"), then Attention, Agents and Recent activity cells in the §20 priority order,
+  which is also the one-column collapse order. The track places the cells; Agents goes wide at three
+  sessions; a container query drops the span once one track remains; only a waiting approval brings
+  the accent. Plan, git and usage cells are not drawn: the client holds no plan data, and the other
+  two are per-session reads. Checked live against the fake provider at 800 px and 375 px.
+- Desktop (`6d08d22`): the icons are the §25 mark — a node, a thread that turns down, and a cursor
+  — on the persimmon tile, supersampled 8×8; the ICO carries 16–256 px.
+- Still open: the installer (no packaging toolchain on the dev machine; the choice is the user's),
+  and navigation blocking (Wails v3.0.0 has no public `NavigationStarting` hook to cancel with —
+  rechecked on 2026-11-01). Not done: Retry and an open Confirm can both be accented (a visual
+  call for the user, not a defect).
+- Web (sign-out race): a 401 that empties the store while this device's revoke is in flight (its
+  socket closes 1008 and the probe 401s) no longer shows "Node restarted": `signOutNow` claims the
+  sign-out before the revoke goes out and sets the final message after it.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).
@@ -522,7 +556,7 @@ approval policies, usage information, native integration. Scoped by the `p3-desk
 | 4b | ~~`p3-opencode-v2-gate`~~ | shipped (see Done, PR #47): OpenCode 2.x refused with a clear error | — |
 | 5 | `p3-transcripts` | slices 1–6 shipped (see Done, PRs #49–#55); slice 7, the OpenCode 1.x mapping, is pending | slice 7 needs a live OpenCode **1.x** shape check (user-owned) |
 | 5b | ~~`p5-opencode-v2`~~ | shipped (see Done, PRs #58–#71): OpenCode 2.x adapter on `/api/*` alongside 1.x; archived | — |
-| 6 | `p3-native-shell` | the **Wails** desktop shell (user, 2026-10-30): keep the React client and the Node's HTTP/WebSocket API (no Wails bindings for app data, so remote web and mobile share one protocol); one Go binary runs the Node in-process and shows the embedded web build in a native window; absorbs `p2-embed-web` | built and archived (Wails v3.0.0; PR1 `nodeapp`, PR2a shell, PR2b dialogs, PR2c web re-pair guard and CI); the manual window checks were waived by the user; GitHub Actions runs again and the `desktop-windows` job passed on PR #100; tray and approval toasts shipped (`p3-desktop-tray`, PR #100, manual Windows 11 checks passed); follow-ups: installer, navigation blocking when Wails adds a hook, tray icon artwork (placeholder ships) |
+| 6 | `p3-native-shell` | the **Wails** desktop shell (user, 2026-10-30): keep the React client and the Node's HTTP/WebSocket API (no Wails bindings for app data, so remote web and mobile share one protocol); one Go binary runs the Node in-process and shows the embedded web build in a native window; absorbs `p2-embed-web` | built and archived (Wails v3.0.0; PR1 `nodeapp`, PR2a shell, PR2b dialogs, PR2c web re-pair guard and CI); the manual window checks were waived by the user; GitHub Actions runs again and the `desktop-windows` job passed on PR #100; tray and approval toasts shipped (`p3-desktop-tray`, PR #100, manual Windows 11 checks passed); icon artwork done on `p3-followups`; still open: installer, navigation blocking when Wails adds a hook |
 | 7 | `p3-usage` | usage (tokens, cost per session) read from what each provider exposes, read-only; no local estimating (user, 2026-10-30) | built and archived: `GET /api/v1/sessions/{id}/usage` read-through and one muted line in the session header (split in/out/cache, provider-reported cost, "(partial)" when Claude cannot price a model); OpenCode 2.x from the session record, OpenCode 1.x off, Claude from the newest transcript `cost-state` with a deduplicated `message.usage` fallback; open user checks: one live OpenCode cost against its UI (USD unit), concurrent Claude writers |
 | 8 | `p3-effective-config` | the deferred effective-config endpoint ships read-only; configuration stays read-only from the client and comes from the env vars of whoever starts the Node (user, 2026-10-30) | built: `GET /api/v1/node/config` returns a fixed allowlist of 7 non-secret fields (a static token only as set/unset, the OpenCode URL reduced to its origin, no file paths), shown in Settings; a sentinel-secret test covers the body and the log |
 
@@ -534,9 +568,9 @@ Decisions still with the user: transcripts read through the Node or stored in th
 PR #100 (merged 2026-11-01, all four CI jobs green) landed the `design.md` bento rules (§6–§7, §9,
 §12.1, §14.1, §20.1), which unlock the bento overview; the Node's log in a rotating file under local
 app data; and `p3-desktop-tray`: close hides to the tray, Quit drains, one fixed-text approvals toast
-per ~10 s while the window is not focused, and a click opens the approvals screen. Open follow-ups:
-no test for the notification-service startup failure, one end-to-end no-leak test with the tray and
-toasts running, and real icon artwork.
+per ~10 s while the window is not focused, and a click opens the approvals screen. Its three
+follow-ups (the notification startup-failure test, the end-to-end no-leak test, the icon artwork)
+are done on `p3-followups`.
 
 ### Phase 4 — mobile
 
