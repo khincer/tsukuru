@@ -31,19 +31,30 @@ func (c *fakeClock) AfterFunc(d time.Duration, f func()) func() bool {
 	return func() bool { c.mu.Lock(); defer c.mu.Unlock(); was := !t.stopped; t.stopped = true; return was }
 }
 
+// advance moves time forward, firing every timer that falls due in order, at its own instant.
 func (c *fakeClock) advance(d time.Duration) {
 	c.mu.Lock()
-	c.now = c.now.Add(d)
-	var due []*fakeTimer
-	for _, t := range c.timers {
-		if !t.stopped && !t.at.After(c.now) {
-			t.stopped = true
-			due = append(due, t)
-		}
-	}
+	target := c.now.Add(d)
 	c.mu.Unlock()
-	for _, t := range due {
-		t.f()
+	for {
+		c.mu.Lock()
+		var next *fakeTimer
+		for _, t := range c.timers {
+			if !t.stopped && !t.at.After(target) && (next == nil || t.at.Before(next.at)) {
+				next = t
+			}
+		}
+		if next == nil {
+			c.now = target
+			c.mu.Unlock()
+			return
+		}
+		next.stopped = true
+		if next.at.After(c.now) {
+			c.now = next.at
+		}
+		c.mu.Unlock()
+		next.f()
 	}
 }
 
@@ -60,7 +71,11 @@ func (s *sink) deliver(body string) bool {
 	return s.spend
 }
 
-func (s *sink) got() []string { s.mu.Lock(); defer s.mu.Unlock(); return append([]string(nil), s.bodies...) }
+func (s *sink) got() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.bodies...)
+}
 
 func newPolicy(spend bool) (*Policy, *fakeClock, *sink) {
 	c, s := newFakeClock(), &sink{spend: spend}
