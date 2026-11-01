@@ -177,6 +177,13 @@ tsukuru: pair https://<machine>.<tailnet>.ts.net/#code=K7M2Q9XW
 Open the pair link on the other device. The same code rules apply: single-use,
 15 minutes, 10 attempts, and `pair` at the Node's terminal prints a fresh link.
 
+To add a phone, scan instead of copying the link: on a device that is already paired,
+open **Settings → Add a phone**. It mints a fresh code (which replaces the live one) and
+shows it only as a QR code, with the minutes left; **Done**, expiry or leaving the screen
+removes it. In the Tsukuru app, tap **Scan QR code** on the pairing screen. The QR code
+needs `TSUKURU_PUBLIC_URL`: without it the screen says so and shows none, because a phone
+cannot reach the loopback address. Pasting the pair link still works.
+
 - `TSUKURU_PUBLIC_URL` must be exactly the `https://` origin `tailscale serve` prints:
   lowercase, no path, no trailing slash, no `:443`. Anything else exits 2 before the
   Node binds. Unset it to go back to loopback only.
@@ -192,7 +199,8 @@ Open the pair link on the other device. The same code rules apply: single-use,
 ## Mobile app
 
 `mobile/` is an Expo (React Native) app: approvals inbox, sessions, prompts and push
-notifications for pending approvals. It pairs with the Node through the same pair link as the web
+notifications for pending approvals. It pairs with the Node by scanning the QR code under
+**Settings → Add a phone** on the web or desktop client, or by pasting the same pair link as the web
 client, so the phone must reach the Node over HTTPS (see above). Push needs an EAS development
 build, an Apple Developer account and APNs/FCM credentials. Setup, build steps and the checks that
 need a real device are in [`mobile/README.md`](./mobile/README.md).
@@ -221,7 +229,9 @@ cd web  && npm test && npm run typecheck && npm run build && npm run test:dist
 ## Security
 
 - The pairing code is single-use, is stripped from the URL before the app makes any
-  request, and afterwards lives only in that one exchange body.
+  request, and afterwards lives only in that one exchange body. A code minted under
+  **Add a phone** travels only in that authenticated response body and is shown only as
+  a QR image, never as text.
 - The credential the exchange returns is kept in `localStorage` and sent in the
   `Authorization` header, with the WebSocket in a subprotocol. Nothing rewrites it
   back into a URL.

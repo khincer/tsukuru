@@ -37,8 +37,11 @@ npx expo start                                   # JS only: sessions and approva
 EAS_PROJECT_ID=<id> eas build --profile development --platform ios   # or android
 ```
 
-In the app, paste the pair link the Node prints (`https://<machine>.<tailnet>.ts.net/#code=...`).
-The code is exchanged once and not kept. **Sign out** removes the push token, revokes this device
+To pair, open **Settings → Add a phone** on the desktop or web client (already paired), then tap
+**Scan QR code** in the app and point the camera at it. The Node needs `TSUKURU_PUBLIC_URL`, or the
+screen shows no QR code. The camera is asked for only when you tap Scan; if it is refused, paste the
+pair link the Node prints (`https://<machine>.<tailnet>.ts.net/#code=...`) instead. Either way the
+code is exchanged once and not kept, and a scanned link is never shown. **Sign out** removes the push token, revokes this device
 and clears the stored credential.
 
 Push is off, and the app works without it, when there is no `EAS_PROJECT_ID`, on a simulator, or

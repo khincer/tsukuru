@@ -73,8 +73,12 @@ Desktop (`workdir: desktop`, Windows only):
   `rg -l "\r" web node mobile .github --glob "!node_modules" --glob "!dist"` prints nothing.
 - **Security invariants — do not weaken:**
   - a credential, a token and a pairing code live only in the `Authorization` header,
-    the WS subprotocol and the one-time exchange body — never in a URL after the
-    fragment is stripped, a log, the DOM, or an error message;
+    the WS subprotocol and the one-time exchange body (a pairing code also in the
+    `POST /auth/pairing-code` response body) — never in a URL after the fragment is
+    stripped, a log, the DOM, or an error message. One exception, approved 2026-11-01: a
+    pairing code minted on demand by an already-paired device may appear in the DOM only
+    as a QR image on the authenticated Settings → Add a phone screen, never as text or an
+    attribute value, and is removed when it is used, expires or the screen closes;
   - no `console.*` in non-test `web/src` or `mobile/src` (token-leak surface);
   - no `dangerouslySetInnerHTML` / `innerHTML` — render everything as text (mobile: `Text` only,
     no WebView, no AsyncStorage; the credential lives in expo-secure-store);
