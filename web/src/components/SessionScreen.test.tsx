@@ -1203,6 +1203,17 @@ it('trace: a succeeded command shows Approve, the full path, the badge and both 
   expect(times.map((t) => t.textContent)).toEqual([hhmm(T1), hhmm(T2)])
 })
 
+it('trace: only the latest 200 commands render until the earlier ones are asked for', async () => {
+  traced(...Array.from({ length: 205 }, (_, i) => transition(i + 1, `cmd-${i + 1}`, 's1', 'REQUESTED', { reply: 'once' })))
+  const ids = () => screen.getAllByRole('listitem').map((li) => li.getAttribute('data-command'))
+  expect(ids()).toHaveLength(200)
+  expect(ids()[0]).toBe('cmd-6')
+  expect(screen.getByText('Showing the latest 200 of 205.')).toBeTruthy()
+  await userEvent.click(screen.getByRole('button', { name: 'Show 5 earlier' }))
+  expect(ids()).toHaveLength(205)
+  expect(ids()[0]).toBe('cmd-1')
+})
+
 it('trace: a reject reply reads Reject, not the raw word', () => {
   traced(
     transition(1, 'cmd-a', 's1', 'REQUESTED', { reply: 'reject' }),

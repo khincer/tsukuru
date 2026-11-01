@@ -1,4 +1,5 @@
 import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { expect, it } from 'vitest'
 import type { components } from '../api/schema'
 import { one } from '../test/harness'
@@ -60,4 +61,25 @@ it('renders agent text literally and uses no table, grid or gridcell markup', ()
   expect(screen.getByText(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument()
   expect(document.querySelector('img')).toBeNull()
   for (const role of ['table', 'grid', 'gridcell']) expect(screen.queryByRole(role)).toBeNull()
+})
+
+it('shows only the latest 200 events, oldest first, and reveals the earlier ones on request', async () => {
+  const many = Array.from({ length: 250 }, (_, i) => event(i + 1, 's1'))
+  show(many)
+
+  expect(rows()).toHaveLength(200)
+  expect(rows()[0]?.getAttribute('data-seq')).toBe('51')
+  expect(rows().at(-1)?.getAttribute('data-seq')).toBe('250')
+  expect(screen.getByText('Showing the latest 200 of 250.')).toBeInTheDocument()
+
+  await userEvent.click(screen.getByRole('button', { name: 'Show 50 earlier' }))
+  expect(rows()).toHaveLength(250)
+  expect(rows()[0]?.getAttribute('data-seq')).toBe('1')
+  expect(screen.queryByText(/Showing the latest/)).toBeNull()
+})
+
+it('a log of 200 events or fewer shows everything and offers nothing', () => {
+  show(Array.from({ length: 200 }, (_, i) => event(i + 1, 's1')))
+  expect(rows()).toHaveLength(200)
+  expect(screen.queryByRole('button', { name: /earlier/ })).toBeNull()
 })

@@ -467,25 +467,50 @@ export function ResultBanner({
   )
 }
 
+// A long log renders only its newest rows: the client holds every event from seq 0, and a thousand
+// list items make the screen slow to scan and slow to paint. Older rows stay one click away, in order.
+const ROW_LIMIT = 200
+
+function useLatest<T>(rows: T[]): { shown: T[]; earlier: ReactNode } {
+  const [all, setAll] = useState(false)
+  const hidden = all ? 0 : Math.max(0, rows.length - ROW_LIMIT)
+  if (hidden === 0) return { shown: rows, earlier: null }
+  return {
+    shown: rows.slice(hidden),
+    earlier: (
+      <p className="meta">
+        {`Showing the latest ${ROW_LIMIT} of ${rows.length}.`}{' '}
+        <button type="button" className="quiet" onClick={() => setAll(true)}>
+          {`Show ${hidden} earlier`}
+        </button>
+      </p>
+    ),
+  }
+}
+
 export function Feed({ rows, source }: { rows: Event[]; source?: (e: Event) => ReactNode }) {
+  const { shown, earlier } = useLatest(rows)
   if (rows.length === 0) return <p className="meta">Nothing has happened yet.</p>
   return (
-    <ul className="feed">
-      {rows.map((e) => {
-        const raw = e.payload?.raw
-        return (
-          <li className="entry" key={e.seq} data-seq={e.seq}>
-            <time className="entry-time" dateTime={e.ts}>
-              {clock(e.ts)}
-            </time>
-            <span className="entry-label">{LABEL[e.type] ?? e.type}</span>
-            {source ? <span className="entry-source">{source(e)}</span> : null}
-            {/* Text, always: the payload is whatever the provider put in it. */}
-            {raw ? <pre className="entry-raw">{JSON.stringify(raw, null, 2)}</pre> : null}
-          </li>
-        )
-      })}
-    </ul>
+    <>
+      {earlier}
+      <ul className="feed">
+        {shown.map((e) => {
+          const raw = e.payload?.raw
+          return (
+            <li className="entry" key={e.seq} data-seq={e.seq}>
+              <time className="entry-time" dateTime={e.ts}>
+                {clock(e.ts)}
+              </time>
+              <span className="entry-label">{LABEL[e.type] ?? e.type}</span>
+              {source ? <span className="entry-source">{source(e)}</span> : null}
+              {/* Text, always: the payload is whatever the provider put in it. */}
+              {raw ? <pre className="entry-raw">{JSON.stringify(raw, null, 2)}</pre> : null}
+            </li>
+          )
+        })}
+      </ul>
+    </>
   )
 }
 
@@ -495,29 +520,33 @@ const REPLY: Record<Reply, string> = { once: 'Approve', reject: 'Reject' }
 // design.md 14: one compact timestamped row per command, every state it passed through on one line.
 // `source` is where the row came from (the project screen links the session), as in Feed.
 export function CommandTrace({ rows, source }: { rows: Trace[]; source?: (t: Trace) => ReactNode }) {
+  const { shown, earlier } = useLatest(rows)
   if (rows.length === 0) return <p className="meta">No commands yet.</p>
   return (
-    <ul className="feed">
-      {rows.map((t) => (
-        <li className="entry" key={t.commandId} data-command={t.commandId} data-outcome={t.state}>
-          <time className="entry-time" dateTime={t.createdAt}>
-            {clock(t.createdAt)}
-          </time>
-          {t.completedAt ? (
-            <time className="entry-time trace-done" dateTime={t.completedAt}>
-              {clock(t.completedAt)}
+    <>
+      {earlier}
+      <ul className="feed">
+        {shown.map((t) => (
+          <li className="entry" key={t.commandId} data-command={t.commandId} data-outcome={t.state}>
+            <time className="entry-time" dateTime={t.createdAt}>
+              {clock(t.createdAt)}
             </time>
-          ) : null}
-          {t.reply ? <span className="entry-label">{REPLY[t.reply]}</span> : null}
-          <span className="trace-path">{t.states.join(' → ')}</span>
-          <StatusBadge value={t.state} />
-          {t.reason ? <span className="result-reason">{REASON[t.reason] ?? t.reason}</span> : null}
-          {/* Text, always: the error is whatever the provider put in it. */}
-          {t.error ? <span className="trace-error">{`${t.error.code}: ${t.error.message}`}</span> : null}
-          {source ? <span className="entry-source">{source(t)}</span> : null}
-        </li>
-      ))}
-    </ul>
+            {t.completedAt ? (
+              <time className="entry-time trace-done" dateTime={t.completedAt}>
+                {clock(t.completedAt)}
+              </time>
+            ) : null}
+            {t.reply ? <span className="entry-label">{REPLY[t.reply]}</span> : null}
+            <span className="trace-path">{t.states.join(' → ')}</span>
+            <StatusBadge value={t.state} />
+            {t.reason ? <span className="result-reason">{REASON[t.reason] ?? t.reason}</span> : null}
+            {/* Text, always: the error is whatever the provider put in it. */}
+            {t.error ? <span className="trace-error">{`${t.error.code}: ${t.error.message}`}</span> : null}
+            {source ? <span className="entry-source">{source(t)}</span> : null}
+          </li>
+        ))}
+      </ul>
+    </>
   )
 }
 
