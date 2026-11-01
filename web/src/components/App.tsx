@@ -62,10 +62,15 @@ export function App({ pairing }: { pairing?: Promise<string | null> | null }) {
 
   // signOut hands over its message before it clears, so the ref is written while this shell still
   // exists: the swap that empties the store is also what unmounts the button that asked for it.
+  // The ref is claimed before the revoke goes out: revoking closes this device's socket and its probe
+  // 401s, which can empty the store first — that is this sign-out, not a restart. The final message
+  // is then set again, because the early swap already showed the provisional one.
   const signOutNow = async (): Promise<void> => {
+    signedOut.current = ''
     await signOut((msg) => {
       signedOut.current = msg
     })
+    setNotice(signedOut.current)
   }
 
   // A stored session outranks the pairing state: a stale link must never tear down a working shell,
