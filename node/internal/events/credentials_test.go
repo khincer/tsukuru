@@ -192,13 +192,15 @@ func TestListAndRevokeStayOutOfTheLog(t *testing.T) {
 }
 
 // A transaction cannot be told from a plain statement on the single connection, so pin the
-// source: credentials.go never begins a transaction and never wakes Changed waiters.
+// source: credentials.go never uses the event-log transaction (Store.Begin / Store.Commit) and
+// never wakes Changed waiters. RevokeCredential's own db.BeginTx, which also drops the push
+// token atomically, is not the event-log one.
 func TestCredentialsSourceHasNoTxNorFire(t *testing.T) {
 	src, err := os.ReadFile("credentials.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{"Begin", ".fire(", "Commit"} {
+	for _, bad := range []string{"s.Begin(", ".fire(", "s.Commit("} {
 		if bytes.Contains(src, []byte(bad)) {
 			t.Errorf("credentials.go contains %q", bad)
 		}

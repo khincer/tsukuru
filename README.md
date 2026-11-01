@@ -189,6 +189,14 @@ Open the pair link on the other device. The same code rules apply: single-use,
 - `Ctrl+C` stops the foreground `serve`. If you started it with `--bg`, run
   `tailscale serve reset`.
 
+## Mobile app
+
+`mobile/` is an Expo (React Native) app: approvals inbox, sessions, prompts and push
+notifications for pending approvals. It pairs with the Node through the same pair link as the web
+client, so the phone must reach the Node over HTTPS (see above). Push needs an EAS development
+build, an Apple Developer account and APNs/FCM credentials. Setup, build steps and the checks that
+need a real device are in [`mobile/README.md`](./mobile/README.md).
+
 ## TSUKURU_WEB_DIR
 
 The directory of the built client. Unset or empty serves no static files, so `/` is

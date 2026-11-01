@@ -2,10 +2,48 @@ package nodeapp
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 
 	"tsukuru/node/internal/commands"
+	"tsukuru/node/internal/config"
+	"tsukuru/node/internal/events"
+	"tsukuru/node/internal/push"
 )
+
+// expoBaseURL is where pushes go; only a test replaces it, never an environment variable.
+var expoBaseURL = push.DefaultBaseURL
+
+// fanout joins Service hooks, skipping nil ones; each is a queue push, which never blocks.
+func fanout(hooks ...func(commands.ApprovalEvent)) func(commands.ApprovalEvent) {
+	var live []func(commands.ApprovalEvent)
+	for _, h := range hooks {
+		if h != nil {
+			live = append(live, h)
+		}
+	}
+	switch len(live) {
+	case 0:
+		return nil
+	case 1:
+		return live[0]
+	}
+	return func(e commands.ApprovalEvent) {
+		for _, h := range live {
+			h(e)
+		}
+	}
+}
+
+// startPush returns the Service hook that pushes approvals to registered phones, on its own
+// queue so an embedder hook never delays it. Inert until a device registers a token.
+func startPush(ctx context.Context, st *events.Store, log *slog.Logger) func(commands.ApprovalEvent) {
+	client := &push.Client{BaseURL: expoBaseURL, AccessToken: config.ExpoAccessToken(), Logger: log}
+	svc := &push.Service{Store: st, Client: client, Log: log, Ctx: ctx}
+	pol := &push.Policy{Deliver: svc.Notify}
+	context.AfterFunc(ctx, pol.Stop)
+	return startApprovalQueue(ctx, pol.Asked, pol.Resolved)
+}
 
 // approvalQueue hands the Service's approval events to the embedder's hooks without ever
 // making the Service wait. push (called under Service.mu) appends to an unbounded slice and

@@ -99,8 +99,8 @@ func TestDevicesDocumented(t *testing.T) {
 	}
 	dev, _ := doc["components"].(map[string]any)["schemas"].(map[string]any)["Device"].(map[string]any)
 	props, _ := dev["properties"].(map[string]any)
-	if dev["additionalProperties"] != false || len(dev["required"].([]any)) != 6 || len(props) != 6 || props["hash"] != nil {
-		t.Errorf("Device = %v, want 6 required properties, no hash, additionalProperties false", dev)
+	if dev["additionalProperties"] != false || len(dev["required"].([]any)) != 7 || len(props) != 7 || props["hash"] != nil {
+		t.Errorf("Device = %v, want 7 required properties, no hash, additionalProperties false", dev)
 	}
 }
 
@@ -146,7 +146,7 @@ func TestAuthPathsRouted(t *testing.T) {
 			}
 		}
 	}
-	if n != 2 {
-		t.Errorf("checked %d device operations, want 2", n)
+	if n != 4 { // devices list and revoke, push-token put and delete
+		t.Errorf("checked %d auth operations, want 4", n)
 	}
 }

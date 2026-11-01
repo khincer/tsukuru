@@ -640,8 +640,8 @@ func TestPendingEmpty(t *testing.T) {
 
 // --- migration evolution (spec: event-log / Migration evolution) ------------
 
-// schemaVersion is the user_version this release converges to: 001 to 006.
-const schemaVersion = 6
+// schemaVersion is the user_version this release converges to: 001 to 007.
+const schemaVersion = 7
 
 // v1db builds the database the previous release left behind: only 001 applied,
 // user_version 1, holding a permission whose newest command is FAILED. It goes
@@ -717,7 +717,7 @@ func TestExistingDatabaseUpgrades(t *testing.T) {
 
 	s := open(t, path)
 	if v := userVersion(t, s); v != schemaVersion {
-		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 to 006", v, schemaVersion)
+		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 to 007", v, schemaVersion)
 	}
 	if hasObject(t, s, "ux_perm_resolved") {
 		t.Fatal("ux_perm_resolved survived the upgrade")

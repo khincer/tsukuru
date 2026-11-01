@@ -69,7 +69,7 @@ var newProvider = func() (provider.Provider, error) {
 // calls between two stranded commands.
 var newService = func(st *events.Store, p provider.Provider, creds *api.Creds) *commands.Service {
 	svc := commands.New(st, p, time.Now)
-	svc.Secrets = []string{config.Token(), config.OpenCodePassword(), creds.Code()}
+	svc.Secrets = []string{config.Token(), config.OpenCodePassword(), creds.Code(), config.ExpoAccessToken()}
 	return svc
 }
 
@@ -411,7 +411,8 @@ func Run(ctx context.Context, o Options) int {
 	runErr := make(chan error, 1)
 	// Installed only now, after recovery and the reconcile: what they replayed or expired can
 	// never reach an embedder's hook, and nothing ingests before Run starts.
-	svc.OnApproval = startApprovalQueue(root, o.OnApprovalAsked, o.OnApprovalResolved)
+	// Two independent queues: the embedder's is unchanged and cannot slow the push one.
+	svc.OnApproval = fanout(startApprovalQueue(root, o.OnApprovalAsked, o.OnApprovalResolved), startPush(root, st, log))
 	go func() { runErr <- svc.Run(root, ch) }()
 	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, PublicOrigin: public, Web: webTree, Log: log,
 		NodeID: nodeID, Version: nodeVersion, StartedAt: startedAt, ProviderName: providerName, Creds: creds,

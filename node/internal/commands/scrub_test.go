@@ -198,3 +198,17 @@ func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestScrubPushTokens(t *testing.T) {
+	for _, tc := range []struct{ name, raw, want string }{
+		{"exponent", `{"cmd":"curl ExponentPushToken[abc-DEF_123] now"}`, `{"cmd":"curl ExponentPushToken[scrubbed] now"}`},
+		{"expo", `{"cmd":"ExpoPushToken[xyz9]"}`, `{"cmd":"ExponentPushToken[scrubbed]"}`},
+		{"escaped boundary", `{"cmd":"a\nExponentPushToken[q1]\tb"}`, `{"cmd":"a\nExponentPushToken[scrubbed]\tb"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := string(scrub(json.RawMessage(tc.raw), nil)); got != tc.want {
+				t.Fatalf("got %s\nwant %s", got, tc.want)
+			}
+		})
+	}
+}

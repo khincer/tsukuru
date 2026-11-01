@@ -112,11 +112,23 @@ func canonical(next http.Handler) http.Handler {
 
 // route registers "METHOD path" plus a method-less fallback for the same path that
 // answers 405 with Allow. Go's ServeMux lets the method pattern win for its own
-// method. One method per path: registering a path twice panics at startup.
+// method. One call per path: registering a path twice panics at startup (use routes
+// for a path with several methods).
 func route(m *http.ServeMux, method, path string, h http.HandlerFunc) {
-	m.HandleFunc(method+" "+path, h)
+	routes(m, path, map[string]http.HandlerFunc{method: h})
+}
+
+// routes is route for a path served by several methods: one fallback, whose Allow lists them all.
+func routes(m *http.ServeMux, path string, byMethod map[string]http.HandlerFunc) {
+	allow := make([]string, 0, len(byMethod))
+	for method, h := range byMethod {
+		m.HandleFunc(method+" "+path, h)
+		allow = append(allow, method)
+	}
+	slices.Sort(allow)
+	allowed := strings.Join(allow, ", ")
 	m.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Allow", method)
+		w.Header().Set("Allow", allowed)
 		writeErr(w, 405, "method_not_allowed", "method not allowed")
 	})
 }

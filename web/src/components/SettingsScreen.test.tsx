@@ -23,7 +23,7 @@ afterEach(() => {
   sessionStorage.clear()
 })
 
-type Dev = { id: string; name: string; created_at: string; last_used_at: string | null; revoked_at: string | null; current: boolean }
+type Dev = { id: string; name: string; created_at: string; last_used_at: string | null; revoked_at: string | null; current: boolean; push: boolean }
 const dev = (id: string, over: Partial<Dev> = {}): Dev => ({
   id,
   name: `device ${id}`,
@@ -31,6 +31,7 @@ const dev = (id: string, over: Partial<Dev> = {}): Dev => ({
   last_used_at: '2026-02-03T04:05:00Z',
   revoked_at: null,
   current: false,
+  push: false,
   ...over,
 })
 const local = (ts: string) => new Date(ts).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })

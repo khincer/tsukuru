@@ -262,3 +262,12 @@ func TestClaudePermissionMode(t *testing.T) {
 		}
 	}
 }
+
+func TestExpoAccessToken(t *testing.T) {
+	for in, want := range map[string]string{"": "", "  expo-secret-1 ": "expo-secret-1"} {
+		t.Setenv("TSUKURU_EXPO_ACCESS_TOKEN", in)
+		if got := ExpoAccessToken(); got != want {
+			t.Fatalf("%q -> %q, want %q", in, got, want)
+		}
+	}
+}

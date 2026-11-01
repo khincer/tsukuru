@@ -14,6 +14,7 @@ type Credential struct {
 	CreatedAt      time.Time
 	LastUsedAt     *time.Time
 	RevokedAt      *time.Time
+	HasPush        bool // a push token is registered; the token itself is never read here
 }
 
 // The credential methods are plain SQL on s.db: no transaction and no Changed wake-up,
@@ -29,7 +30,7 @@ func (s *Store) CreateCredential(ctx context.Context, name, hash string) (Creden
 
 // ActiveCredentials returns every non-revoked credential, oldest first; never nil.
 func (s *Store) ActiveCredentials(ctx context.Context) ([]Credential, error) {
-	return s.credentials(ctx, ` WHERE revoked_at IS NULL`)
+	return s.credentials(ctx, ` WHERE credential.revoked_at IS NULL`)
 }
 
 // ListCredentials returns every credential, revoked ones included, oldest first; never nil.
@@ -38,8 +39,9 @@ func (s *Store) ListCredentials(ctx context.Context) ([]Credential, error) {
 }
 
 func (s *Store) credentials(ctx context.Context, where string) ([]Credential, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,hash,created_at,last_used_at,revoked_at FROM credential`+
-		where+` ORDER BY created_at, id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT credential.id,name,hash,created_at,last_used_at,revoked_at,p.credential_id IS NOT NULL
+FROM credential LEFT JOIN push_token p ON p.credential_id=credential.id`+
+		where+` ORDER BY created_at, credential.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +51,7 @@ func (s *Store) credentials(ctx context.Context, where string) ([]Credential, er
 		var c Credential
 		var created int64
 		var used, revoked *int64
-		if err := rows.Scan(&c.ID, &c.Name, &c.Hash, &created, &used, &revoked); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Hash, &created, &used, &revoked, &c.HasPush); err != nil {
 			return nil, err
 		}
 		c.CreatedAt = time.UnixMilli(created)
@@ -67,21 +69,37 @@ func (s *Store) credentials(ctx context.Context, where string) ([]Credential, er
 }
 
 // RevokeCredential sets revoked_at once; the row stays. Revoking an already revoked id is
-// not an error (found is true); an unknown id reports found=false.
+// not an error (found is true); an unknown id reports found=false. The credential's push
+// token is deleted in the same transaction, also for an already revoked id: foreign keys are
+// off, so nothing cascades.
 func (s *Store) RevokeCredential(ctx context.Context, id string) (found bool, err error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE credential SET revoked_at=? WHERE id=? AND revoked_at IS NULL`,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE credential SET revoked_at=? WHERE id=? AND revoked_at IS NULL`,
 		s.now().UnixMilli(), id)
 	if err != nil {
 		return false, err
 	}
-	if n, err := res.RowsAffected(); err != nil || n > 0 {
-		return err == nil, err
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM credential WHERE id=?`, id).Scan(new(int))
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM push_token WHERE credential_id=?`, id); err != nil {
+		return false, err
 	}
-	return err == nil, err
+	if n == 0 {
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM credential WHERE id=?`, id).Scan(new(int))
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
 }
 
 // TouchCredential records the last time the credential authenticated a request.
