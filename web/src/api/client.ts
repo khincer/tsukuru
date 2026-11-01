@@ -13,6 +13,7 @@ export type Usage = Schemas['Usage']
 export type Device =Schemas['Device']
 export type NodeInfo = Schemas['NodeInfo']
 export type NodeConfig = Schemas['NodeConfig']
+export type PairingCode = Schemas['PairingCode']
 
 // status 0 / code 'network' when fetch rejects; a body that is not the error envelope is `http_<status>`.
 export class ApiError extends Error {
@@ -101,6 +102,8 @@ export const api = {
   exchange: async (code: string) =>
     read<Schemas['ExchangeResult']>(await request('/auth/exchange', { method: 'POST', body: { code }, token: '' })),
   devices: async () => read<Device[]>(await request('/auth/devices')),
+  // a fresh one-time code for a phone; no body and nothing in the URL, the bearer rides the header only
+  pairingCode: async () => read<PairingCode>(await request('/auth/pairing-code', { method: 'POST' })),
   node: async () => read<NodeInfo>(await request('/node')),
   // read-only: the Node's configuration comes only from its environment, never from a client
   nodeConfig: async () => read<NodeConfig>(await request('/node/config')),

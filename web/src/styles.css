@@ -552,6 +552,34 @@ body {
   margin-top: 0;
 }
 
+/* Add a phone: the QR code is quiet like a cell (a border, no shadow); dark modules in the text color on
+   the surface, with the 4-module quiet zone drawn inside the image. */
+.pairing {
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: 8px;
+}
+
+.pairing p {
+  margin: 0;
+}
+
+.qr {
+  display: block;
+  width: min(16rem, 100%);
+  height: auto;
+  border: 1px solid var(--border);
+}
+
+.qr-light {
+  fill: var(--surface);
+}
+
+.qr-dark {
+  fill: var(--text);
+}
+
 .approval-note {
   margin: 16px 0 0;
   padding: 8px 0 8px 12px;
