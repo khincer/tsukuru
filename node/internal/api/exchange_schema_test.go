@@ -146,7 +146,7 @@ func TestAuthPathsRouted(t *testing.T) {
 			}
 		}
 	}
-	if n != 4 { // devices list and revoke, push-token put and delete
-		t.Errorf("checked %d auth operations, want 4", n)
+	if n != 5 { // devices list and revoke, push-token put and delete, pairing-code mint
+		t.Errorf("checked %d auth operations, want 5", n)
 	}
 }

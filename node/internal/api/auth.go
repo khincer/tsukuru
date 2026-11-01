@@ -108,13 +108,20 @@ func NewCreds(ctx context.Context, st *events.Store, log *slog.Logger) (*Creds, 
 // Mint replaces the live code atomically: the old code dies at once, the window and the
 // attempt count reset. The code is returned for the one pair line.
 func (c *Creds) Mint() string {
+	code, _ := c.mint()
+	return code
+}
+
+// mint is Mint plus the instant the new code expires, read under the same lock so a
+// concurrent re-mint cannot pair one code with another's expiry.
+func (c *Creds) mint() (string, time.Time) {
 	c.codeMu.Lock()
 	defer c.codeMu.Unlock()
 	c.code = randCode()
 	c.mintedAt = c.now()
 	c.attempts = 0
 	c.used = false
-	return c.code
+	return c.code, c.mintedAt.Add(codeTTL)
 }
 
 // Code is the bootstrap code, for the one printed pair line.
