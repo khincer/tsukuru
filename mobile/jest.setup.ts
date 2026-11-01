@@ -10,3 +10,8 @@ jest.mock("expo-notifications", () => ({
   addPushTokenListener: jest.fn(() => ({ remove: jest.fn() })),
 }));
 jest.mock("expo-device", () => ({ isDevice: false }));
+// The camera is native too: an inert stand-in that never grants. pairScan.test.tsx replaces it.
+jest.mock("expo-camera", () => ({
+  CameraView: () => null,
+  useCameraPermissions: () => [null, async () => ({ granted: false, status: "denied", canAskAgain: true, expires: "never" })],
+}));
