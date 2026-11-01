@@ -104,6 +104,9 @@ export function createClient(o: ClientOptions) {
       read<Schemas["ExchangeResult"]>(request("/auth/exchange", { method: "POST", body: { code }, auth: false })),
     devices: () => read<Device[]>(request("/auth/devices")),
     node: () => read<NodeInfo>(request("/node")),
+    // the log head: what the stream asks after repeated failures to learn of a revoked credential or a reset log
+    probe: async (from: number) =>
+      (await read<Schemas["EventsResponse"]>(request(`/events?from_seq=${from}&limit=1`))).as_of_seq,
     // 401/404 mean the device is already gone: the caller wanted it revoked, so that is success.
     // The caller clears the store after sign-out, so a 401 here must not do it first.
     revoke: async (id: string) => {

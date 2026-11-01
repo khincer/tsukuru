@@ -166,3 +166,14 @@ describe("401", () => {
     expect(await caught(client.revoke("d1"))).toMatchObject({ status: 500 });
   });
 });
+
+describe("probe", () => {
+  it("reads the log head with one event, authenticated, and a 401 clears through onUnauthorized", async () => {
+    const { calls, client, onUnauthorized } = make(json(200, { events: [], as_of_seq: 42 }), empty(401));
+    expect(await client.probe(7)).toBe(42);
+    expect(calls[0].url).toBe("https://node.example/api/v1/events?from_seq=7&limit=1");
+    expect(calls[0].headers.get("Authorization")).toBe(`Bearer ${T}`);
+    expect(await caught(client.probe(7))).toMatchObject({ status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+});

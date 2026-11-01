@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "main": "expo-router/entry",
   "dependencies": {
+    "@react-native-community/netinfo": "12.0.1",
     "expo": "58.0.22",
     "expo-constants": "58.0.14",
     "expo-crypto": "58.0.7",
