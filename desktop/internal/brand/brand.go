@@ -1,6 +1,6 @@
 // Package brand holds the Tsukuru icons the desktop app embeds: a light and a
-// dark tray icon (PNG) and the exe icon (ICO). They are restrained placeholders
-// made by gen.go from the design.md palette, pending final artwork.
+// dark tray icon (PNG) and the exe icon (ICO). gen.go draws them from the
+// design.md palette and the design.md 25 mark: a node, a thread, a cursor.
 package brand
 
 import _ "embed"

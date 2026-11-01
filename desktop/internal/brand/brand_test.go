@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"image/png"
+	"slices"
 	"testing"
 )
 
@@ -23,6 +24,50 @@ func TestTrayIconsArePNG(t *testing.T) {
 	}
 	if bytes.Equal(TrayLight(), TrayDark()) {
 		t.Error("light and dark variants must differ")
+	}
+}
+
+// The mark is drawn supersampled: its rounded corners fade through partial alpha
+// instead of stepping, and the tile's corner pixels stay fully transparent.
+func TestTrayIconsAreAntialiased(t *testing.T) {
+	for name, b := range map[string][]byte{"light": TrayLight(), "dark": TrayDark()} {
+		img, err := png.Decode(bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := img.Bounds()
+		if _, _, _, a := img.At(r.Min.X, r.Min.Y).RGBA(); a != 0 {
+			t.Errorf("%s: corner pixel alpha %d, want transparent", name, a)
+		}
+		partial := 0
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			for x := r.Min.X; x < r.Max.X; x++ {
+				if _, _, _, a := img.At(x, y).RGBA(); a > 0 && a < 0xffff {
+					partial++
+				}
+			}
+		}
+		if partial == 0 {
+			t.Errorf("%s: no partially covered pixel, the edges are stepped", name)
+		}
+	}
+}
+
+// Windows picks the exe icon per DPI and view: every size it asks for is present.
+func TestExeIconCarriesEveryShellSize(t *testing.T) {
+	b := ExeIcon()
+	count := int(binary.LittleEndian.Uint16(b[4:]))
+	var got []int
+	for i := range count {
+		w := int(b[6+16*i])
+		if w == 0 {
+			w = 256
+		}
+		got = append(got, w)
+	}
+	want := []int{16, 20, 24, 32, 40, 48, 64, 256}
+	if !slices.Equal(got, want) {
+		t.Errorf("ico sizes = %v, want %v", got, want)
 	}
 }
 
