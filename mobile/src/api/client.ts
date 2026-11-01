@@ -102,6 +102,13 @@ export function createClient(o: ClientOptions) {
     // the code is the credential here: no Authorization, and a 401 must not clear a stored session
     exchange: (code: string) =>
       read<Schemas["ExchangeResult"]>(request("/auth/exchange", { method: "POST", body: { code }, auth: false })),
+    // the Expo token travels only in this body; the Node answers 204 and never returns it
+    putPushToken: async (token: string) => {
+      await request("/auth/push-token", { method: "PUT", body: { token } });
+    },
+    deletePushToken: async () => {
+      await request("/auth/push-token", { method: "DELETE" });
+    },
     devices: () => read<Device[]>(request("/auth/devices")),
     node: () => read<NodeInfo>(request("/node")),
     // the log head: what the stream asks after repeated failures to learn of a revoked credential or a reset log

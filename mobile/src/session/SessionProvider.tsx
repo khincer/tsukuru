@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 
 import { ApiError, createClient, type Client } from "../api/client";
 import { parseLink } from "../pairing/parseLink";
+import { startPush, unregisterPush } from "../push/register";
 import { clearSession, loadSession, saveSession, type Session } from "../store/secure";
 
 export const SIGNED_OUT_NOTICE = "Your session ended. Pair this device again.";
@@ -77,6 +78,10 @@ export function SessionProvider({ children, fetchImpl }: { children: ReactNode; 
     };
   }, [connect]);
 
+  // push follows the paired client: registered on pairing and on start, token changes included
+  const client = state.status === "paired" ? state.client : null;
+  useEffect(() => (client ? startPush(client) : undefined), [client]);
+
   const pair = useCallback(
     async (link: string): Promise<PairResult> => {
       const parsed = parseLink(link);
@@ -99,6 +104,7 @@ export function SessionProvider({ children, fetchImpl }: { children: ReactNode; 
   const signOut = useCallback(async () => {
     if (state.status !== "paired") return;
     current.current = null;
+    await unregisterPush(state.client);
     try {
       await state.client.revoke(state.session.deviceId);
     } catch {

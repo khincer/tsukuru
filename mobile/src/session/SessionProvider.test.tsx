@@ -11,6 +11,8 @@ jest.mock("expo-secure-store", () => ({
   deleteItemAsync: jest.fn(async (k: string) => void mockMem.delete(k)),
 }));
 jest.mock("expo-crypto", () => ({ randomUUID: () => "uuid-1" }));
+const mockUnregister = jest.fn(async (_c: unknown) => {});
+jest.mock("../push/register", () => ({ startPush: () => () => {}, unregisterPush: (c: unknown) => mockUnregister(c) }));
 
 const CODE = "SENTINEL-CODE-42";
 const CRED = "tok-SECRET_123";
@@ -139,6 +141,17 @@ describe("signOut", () => {
     expect((calls[0].init.headers as Record<string, string>).Authorization).toBe(`Bearer ${CRED}`);
     expect(mockMem.size).toBe(0);
     expect(result.current.state).toEqual({ status: "unpaired", notice: null });
+  });
+
+  it("drops the push token before it revokes the device", async () => {
+    paired();
+    const order: string[] = [];
+    mockUnregister.mockImplementationOnce(async () => void order.push("unregister"));
+    const { wrapper } = setup(() => (order.push("revoke"), new Response(null, { status: 204 })));
+    const { result } = await renderHook(() => useSession(), { wrapper });
+    await waitFor(() => expect(result.current.state.status).toBe("paired"));
+    await act(async () => result.current.signOut());
+    expect(order).toEqual(["unregister", "revoke"]);
   });
 
   it("swallows a failed revoke and still clears the store", async () => {

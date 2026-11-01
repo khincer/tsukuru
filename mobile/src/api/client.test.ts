@@ -177,3 +177,23 @@ describe("probe", () => {
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("push token", () => {
+  const PUSH = "ExponentPushToken[SENTINEL-PUSH]";
+
+  it("sends the token only in the PUT body, authenticated, and DELETE carries none", async () => {
+    const { calls, client } = make(empty(204), empty(204));
+    await client.putPushToken(PUSH);
+    await client.deletePushToken();
+    expect(calls[0]).toMatchObject({ url: "https://node.example/api/v1/auth/push-token", method: "PUT", body: JSON.stringify({ token: PUSH }) });
+    expect(calls[0].headers.get("Authorization")).toBe(`Bearer ${T}`);
+    expect(calls[1]).toMatchObject({ url: "https://node.example/api/v1/auth/push-token", method: "DELETE", body: "" });
+  });
+
+  it("raises an error that does not carry the token when the Node refuses it", async () => {
+    const { client } = make(json(400, { error: { code: "bad_request", message: "bad" } }));
+    const err = await caught(client.putPushToken(PUSH));
+    expect(err).toMatchObject({ status: 400 });
+    expect(String((err as Error).message) + String((err as Error).stack)).not.toContain(PUSH);
+  });
+});
