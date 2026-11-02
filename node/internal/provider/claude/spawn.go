@@ -14,6 +14,18 @@ var (
 	errMode    = errors.New("unsupported permission mode")
 )
 
+// kinded is a refusal whose text stays exactly msg and which also matches kind (errors.Is),
+// so the Router can report its fixed reason. base, when set, is what it unwraps to.
+type kinded struct {
+	msg  string
+	kind error
+	base error
+}
+
+func (e *kinded) Error() string        { return e.msg }
+func (e *kinded) Is(target error) bool { return target == e.kind }
+func (e *kinded) Unwrap() error        { return e.base }
+
 var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // buildArgv returns the fixed argument list of a session child. The only

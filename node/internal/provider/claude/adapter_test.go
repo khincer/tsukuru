@@ -518,6 +518,10 @@ func TestConnectRefusalReturnsNoChannelNoSpawn(t *testing.T) {
 		if ch != nil || !errors.Is(err, errShim) || len(*spawned) != 0 {
 			t.Fatalf("Connect = %v, %v; spawned %d", ch, err, len(*spawned))
 		}
+		// The Router reports it as "not supported on this system"; its text is unchanged.
+		if !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, provider.ErrUnsupportedVersion) || !strings.Contains(err.Error(), "claude.cmd") {
+			t.Errorf("Connect = %v; want ErrUnsupported only, with the shim text", err)
+		}
 		if _, statErr := os.Stat(logPath); statErr == nil {
 			t.Fatal("a process ran although the binary is a shim")
 		}
@@ -526,8 +530,14 @@ func TestConnectRefusalReturnsNoChannelNoSpawn(t *testing.T) {
 		t.Run("version "+v, func(t *testing.T) {
 			bin, _ := stubBin(t, ccstub.Script{Version: v})
 			a, spawned := connectRig(t, map[string]string{"TSUKURU_CLAUDE_BIN": bin}, noPath)
-			if ch, err := a.Connect(context.Background()); ch != nil || !errors.Is(err, errVersion) || len(*spawned) != 0 {
+			ch, err := a.Connect(context.Background())
+			if ch != nil || !errors.Is(err, errVersion) || len(*spawned) != 0 {
 				t.Fatalf("Connect = %v, %v; spawned %d", ch, err, len(*spawned))
+			}
+			// The Router reports it as "unsupported version"; its text is unchanged.
+			if !errors.Is(err, provider.ErrUnsupportedVersion) || errors.Is(err, errors.ErrUnsupported) ||
+				err.Error() != "Claude Code version not supported; Tsukuru needs >= 2.1.310, < 3.0.0 (check TSUKURU_CLAUDE_BIN)" {
+				t.Errorf("Connect = %v; want ErrUnsupportedVersion only, with the version text", err)
 			}
 		})
 	}

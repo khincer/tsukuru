@@ -19,6 +19,14 @@ var ErrSessionCollision = errors.New("provider: session id reported by two provi
 // ErrUnavailable is returned (wrapped) when the member owning a session is unavailable.
 var ErrUnavailable = errors.New("provider: provider unavailable")
 
+// ErrUnsupportedVersion is matched (errors.Is) by a member's Connect refusal of the agent's
+// version; the Router reports it as "unsupported version".
+var ErrUnsupportedVersion = errors.New("provider: unsupported version")
+
+// ErrCredentialRejected is matched by a member's Connect refusal of its credential; the
+// Router reports it as "credential rejected".
+var ErrCredentialRejected = errors.New("provider: credential rejected")
+
 // Member is one named provider behind a Router.
 type Member struct {
 	Name string
@@ -53,8 +61,23 @@ type Status struct {
 const (
 	reasonUnreachable  = "not reachable"
 	reasonUnsupported  = "not supported on this system"
+	reasonVersion      = "unsupported version"
+	reasonCredential   = "credential rejected"
 	reasonDisconnected = "disconnected"
 )
+
+// reasonFor is the fixed reason for a member's Connect error.
+func reasonFor(err error) string {
+	switch {
+	case errors.Is(err, ErrUnsupportedVersion):
+		return reasonVersion
+	case errors.Is(err, ErrCredentialRejected):
+		return reasonCredential
+	case errors.Is(err, errors.ErrUnsupported):
+		return reasonUnsupported
+	}
+	return reasonUnreachable
+}
 
 // conn is a member's connection state, guarded by Router.mu.
 type conn struct {
@@ -287,8 +310,8 @@ func (r *Router) Connect(ctx context.Context) (<-chan Event, error) {
 	return r.out, nil
 }
 
-// attempt connects m once: on success it starts m's forwarder and calls OnAvailable; on
-// failure it marks m unavailable and schedules the next attempt.
+// attempt connects m once: on success it starts m's forwarder, claims m's listing and calls
+// OnAvailable; on failure it marks m unavailable and schedules the next attempt.
 func (r *Router) attempt(m Member) {
 	r.mu.Lock()
 	if r.closing || r.ctx.Err() != nil {
@@ -301,11 +324,7 @@ func (r *Router) attempt(m Member) {
 
 	ch, err := m.P.Connect(r.ctx)
 	if err != nil {
-		reason := reasonUnreachable
-		if errors.Is(err, errors.ErrUnsupported) {
-			reason = reasonUnsupported
-		}
-		r.down(m.Name, reason)
+		r.down(m.Name, reasonFor(err))
 		r.mu.Lock()
 		if !r.closing {
 			r.conns[m.Name].retry = r.after(r.retry, func() { r.attempt(m) })
@@ -319,7 +338,23 @@ func (r *Router) attempt(m Member) {
 	c.up, c.reason, c.logged = true, "", ""
 	r.mu.Unlock()
 	go r.forward(m.Name, ch)
+	r.claimListing(m)
 	go r.onAvailable(m.Name)
+}
+
+// claimListing claims every session m lists, once m has connected: before Connect returns
+// on the first pass and before OnAvailable on every one, so recovery knows the owner of a
+// session whose log rows name none. A failed listing leaves m available and is logged as
+// fixed text. No lock is held while m is called.
+func (r *Router) claimListing(m Member) {
+	ss, err := m.P.Sessions(r.ctx)
+	if err != nil {
+		r.log.Warn("provider: listing sessions failed", "provider", m.Name) // fixed text: err may carry a URL
+		return
+	}
+	for _, s := range ss {
+		r.claim(s.ID, m.Name)
+	}
 }
 
 // down marks member name unavailable for reason, logging only a change of reason. The

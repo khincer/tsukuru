@@ -105,11 +105,11 @@ func TestRunClaudeSelectedReportsNonDurableOnNode(t *testing.T) {
 func TestRunClaudeVersionRefusalStillServes(t *testing.T) {
 	bin, _ := stubBin(t, ccstub.Script{Version: "2.1.309 (Claude Code)"})
 	n := start(t, claudeEnv(t, bin, nil))
-	if got := providerStates(t, n); got["claude"] != "unavailable/not reachable" {
-		t.Errorf("providers = %v, want claude unavailable", got)
+	if got := providerStates(t, n); got["claude"] != "unavailable/unsupported version" {
+		t.Errorf("providers = %v, want claude unavailable for its version", got)
 	}
 	out := n.out.String()
-	if !strings.Contains(out, `msg="provider unavailable" provider=claude`) {
+	if !strings.Contains(out, `msg="provider unavailable" provider=claude reason="unsupported version"`) {
 		t.Errorf("the unavailable line is missing:\n%s", out)
 	}
 	for _, bad := range []string{"2.1.309", fixedToken} {
@@ -126,8 +126,8 @@ func TestRunClaudeShimRefusedBeforeSpawn(t *testing.T) {
 	dir := t.TempDir()
 	shim := filepath.Join(dir, "claude.CMD")
 	n := start(t, claudeEnv(t, shim, nil))
-	if got := providerStates(t, n); got["claude"] != "unavailable/not reachable" {
-		t.Errorf("providers = %v, want claude unavailable", got)
+	if got := providerStates(t, n); got["claude"] != "unavailable/not supported on this system" {
+		t.Errorf("providers = %v, want claude unavailable as not supported", got)
 	}
 	out := n.out.String()
 	if strings.Contains(out, dir) || strings.Contains(out, fixedToken) {

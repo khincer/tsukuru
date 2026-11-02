@@ -2,19 +2,21 @@ package claude
 
 import (
 	"context"
-	"errors"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"tsukuru/node/internal/provider"
 )
 
 // errVersion is the one refusal for every probe failure: below or above the
 // range, unparsable output, a missing or non-executable binary, a non-zero
 // exit, a timeout. It never echoes the version, stdout, stderr, path or env.
-var errVersion = errors.New("Claude Code version not supported; Tsukuru needs >= 2.1.310, < 3.0.0 (check TSUKURU_CLAUDE_BIN)")
+var errVersion error = &kinded{msg: "Claude Code version not supported; Tsukuru needs >= 2.1.310, < 3.0.0 (check TSUKURU_CLAUDE_BIN)",
+	kind: provider.ErrUnsupportedVersion}
 
 const versionOutputCap = 4 << 10 // bytes of stdout the probe looks at
 

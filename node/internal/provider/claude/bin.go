@@ -9,7 +9,8 @@ import (
 // .cmd/.bat file cannot be spawned safely without a shell, and npm installs
 // Claude Code as such a shim. The text never carries the path or any
 // environment value.
-var errShim = errors.New("TSUKURU_CLAUDE_BIN must be the native claude executable, not a .cmd/.bat shim such as npm's claude.cmd")
+var errShim error = &kinded{msg: "TSUKURU_CLAUDE_BIN must be the native claude executable, not a .cmd/.bat shim such as npm's claude.cmd",
+	kind: errors.ErrUnsupported}
 
 // resolveBin returns the executable to run: TSUKURU_CLAUDE_BIN when set, else
 // the PATH lookup of "claude". The shim check applies to that resolved path

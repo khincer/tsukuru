@@ -505,7 +505,7 @@ export interface components {
             name: string;
             /** @enum {string} */
             status: "available" | "unavailable";
-            /** @description Why it is unavailable, as fixed text; absent while available */
+            /** @description Why it is unavailable, as fixed text, never the provider's error: not reachable, not supported on this system, unsupported version, credential rejected or disconnected; absent while available */
             reason?: string;
             /** @description The provider's version */
             version?: string;

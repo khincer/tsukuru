@@ -395,16 +395,17 @@ func TestConnectFailsClosed(t *testing.T) {
 		name, serverPW, clientPW, version string
 		healthy                           bool
 		contains                          []string
+		kind                              error // the provider kind the refusal matches; nil for none
 	}{
-		{"wrong password", "right", "s3cret-wrong", "1.18.33", true, []string{"401", "TSUKURU_OPENCODE_PASSWORD"}},
-		{"missing password", "right", "", "1.18.33", true, []string{"401", "TSUKURU_OPENCODE_PASSWORD"}},
-		{"old version", "", "", "1.18.32", true, []string{">= " + MinVersion}},
-		{"unparsable version", "", "", "dev", true, []string{">= " + MinVersion}},
-		{"2.0.0", "", "s3cret", "2.0.0", true, bothTexts},
+		{"wrong password", "right", "s3cret-wrong", "1.18.33", true, []string{"401", "TSUKURU_OPENCODE_PASSWORD"}, provider.ErrCredentialRejected},
+		{"missing password", "right", "", "1.18.33", true, []string{"401", "TSUKURU_OPENCODE_PASSWORD"}, provider.ErrCredentialRejected},
+		{"old version", "", "", "1.18.32", true, []string{">= " + MinVersion}, provider.ErrUnsupportedVersion},
+		{"unparsable version", "", "", "dev", true, []string{">= " + MinVersion}, provider.ErrUnsupportedVersion},
+		{"2.0.0", "", "s3cret", "2.0.0", true, bothTexts, provider.ErrUnsupportedVersion},
 		// 1.x-shaped health JSON with a 2.x version is confirmed only by /api/info, which this stub lacks.
-		{"2.0.29 health json without info", "", "s3cret", "2.0.29", true, bothTexts},
-		{"3.0.0", "", "s3cret", "3.0.0", true, bothTexts},
-		{"unhealthy", "", "", "1.18.33", false, []string{"unhealthy"}},
+		{"2.0.29 health json without info", "", "s3cret", "2.0.29", true, bothTexts, provider.ErrUnsupportedVersion},
+		{"3.0.0", "", "s3cret", "3.0.0", true, bothTexts, provider.ErrUnsupportedVersion},
+		{"unhealthy", "", "", "1.18.33", false, []string{"unhealthy"}, nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -427,6 +428,11 @@ func TestConnectFailsClosed(t *testing.T) {
 			}
 			if tc.clientPW != "" && strings.Contains(err.Error(), tc.clientPW) {
 				t.Errorf("error leaks the password: %v", err)
+			}
+			for _, k := range []error{provider.ErrCredentialRejected, provider.ErrUnsupportedVersion} {
+				if errors.Is(err, k) != (k == tc.kind) {
+					t.Errorf("errors.Is(%v, %v) = %v, want %v", err, k, !(k == tc.kind), k == tc.kind)
+				}
 			}
 		})
 	}

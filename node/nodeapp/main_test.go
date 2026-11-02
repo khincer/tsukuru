@@ -817,11 +817,11 @@ func TestRunRefusedProviderIsUnavailable(t *testing.T) {
 		return []provider.Member{{Name: "opencode", P: p}}, err
 	})
 	n := start(t, nil)
-	if got := providerStates(t, n); got["opencode"] != "unavailable/not reachable" {
-		t.Errorf("providers = %v, want opencode unavailable", got)
+	if got := providerStates(t, n); got["opencode"] != "unavailable/unsupported version" {
+		t.Errorf("providers = %v, want opencode unavailable for its version", got)
 	}
 	out := n.out.String()
-	if !strings.Contains(out, `msg="provider unavailable" provider=opencode reason="not reachable"`) {
+	if !strings.Contains(out, `msg="provider unavailable" provider=opencode reason="unsupported version"`) {
 		t.Errorf("the unavailable line is missing:\n%s", out)
 	}
 	for _, bad := range []string{strings.TrimPrefix(srv.URL, "http://"), "s3cret", "3.0.0"} {
@@ -2115,5 +2115,34 @@ func TestLateMemberIsRecovered(t *testing.T) {
 	}
 	if strings.Contains(n.out.String(), "s3cret") {
 		t.Errorf("the password reached the log:\n%s", n.out)
+	}
+}
+
+// TestRunRecoversUntaggedRowsOfListedSession: a command stranded before rows carried their
+// provider (migration 008) is recovered at startup when a member lists its session: the
+// Router claims the listing when the member connects, before recovery runs.
+func TestRunRecoversUntaggedRowsOfListedSession(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "tsukuru.db")
+	strandedFor(t, db, "", "s1", "p1", "cmd-1")
+	f := fake.New()
+	f.AddSession(provider.Session{ID: "s1"})
+	swapProvider(t, func() (provider.Provider, error) { return f, nil })
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	base := strings.TrimSuffix(n.open(), "/")
+	code, body := call(t, "GET", base+"/api/v1/events?from_seq=0", n.tok, "")
+	if code != 200 {
+		t.Fatalf("GET /events: %d %q", code, body)
+	}
+	want := []string{
+		"provider.permission.asked",
+		"cmd-1 command.transitioned:REQUESTED",
+		"cmd-1 command.transitioned:ACCEPTED",
+		"cmd-1 command.transitioned:DISPATCHED",
+		"cmd-1 command.transitioned:ACKNOWLEDGED",
+		"cmd-1 command.transitioned:EXECUTING",
+		"cmd-1 command.transitioned:SUCCEEDED",
+	}
+	if got := eventLines(t, body); !slices.Equal(got, want) {
+		t.Fatalf("the untagged command was not recovered at startup:\n got %v\nwant %v", got, want)
 	}
 }

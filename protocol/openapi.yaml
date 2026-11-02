@@ -534,7 +534,7 @@ components:
       properties:
         name: {type: string, minLength: 1, description: 'The provider name, e.g. opencode or claude'}
         status: {type: string, enum: [available, unavailable]}
-        reason: {type: string, description: 'Why it is unavailable, as fixed text; absent while available'}
+        reason: {type: string, description: 'Why it is unavailable, as fixed text, never the provider''s error: not reachable, not supported on this system, unsupported version, credential rejected or disconnected; absent while available'}
         version: {type: string, description: The provider's version, when known}
     ProvidersResponse:
       type: object

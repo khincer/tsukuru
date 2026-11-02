@@ -38,11 +38,13 @@ operation it asks for. `fake` answers without a real agent; drop
 with `$env:NAME = 'value'` before the command rather than with the POSIX prefix.
 
 Supported OpenCode versions: 1.x >= 1.18.33, < 2.0.0 and 2.x >= 2.0.29, < 3.0.0. Anything
-else is refused: OpenCode is then listed unavailable and the Node runs without it.
+else is refused: OpenCode is then listed unavailable with the reason "unsupported version" in
+`GET /api/v1/providers` and the log, and the Node runs without it.
 
 To run against OpenCode 2.x, start `opencode serve` with `OPENCODE_SERVER_PASSWORD` set and
 give the Node the same value in `TSUKURU_OPENCODE_PASSWORD` (2.x prints no password when the
-variable is set). A missing or wrong password is reported as a 401 that names both variables.
+variable is set). With a missing or wrong password OpenCode is listed unavailable with the reason
+"credential rejected" in `GET /api/v1/providers` and the log: set both variables to the same value.
 
 ## Claude Code
 
@@ -57,7 +59,8 @@ reads or stores Claude credential files. It only reads the session transcripts u
 is drawn here; check Anthropic's current terms for your use.
 
 Supported Claude Code versions: `>= 2.1.310, < 3.0.0` (verified on 2.1.312). Anything else
-is refused: Claude is then listed unavailable and the Node runs without it.
+is refused: Claude is then listed unavailable with the reason "unsupported version" in
+`GET /api/v1/providers` and the log, and the Node runs without it.
 
 The Claude Code provider is Windows-only for now: the Node owns the agent's whole process
 tree with a Windows Job Object, the only implementation, so on any other OS it refuses to
@@ -67,7 +70,7 @@ cross-platform.
 | Variable | Meaning |
 |---|---|
 | `TSUKURU_PROVIDER` | unset runs every available provider (`claude`, `opencode`); set to one name to run only that one; `fake` is the demo. Any other value exits 2. |
-| `TSUKURU_CLAUDE_BIN` | The `claude` executable; default is the `claude` found on `PATH`. It must be the native executable: a `.cmd` or `.bat` file, such as npm's `claude.cmd` shim, is refused. |
+| `TSUKURU_CLAUDE_BIN` | The `claude` executable; default is the `claude` found on `PATH`. It must be the native executable: a `.cmd` or `.bat` file, such as npm's `claude.cmd` shim, is refused: Claude is then listed unavailable with the reason "not supported on this system". |
 | `TSUKURU_CLAUDE_PERMISSION_MODE` | `default` or `acceptEdits` (unset means `default`, which asks for every decision). Anything else, including `bypassPermissions`, exits 2 before the store opens. Read only when the provider is `claude`. |
 | `CLAUDE_CONFIG_DIR` | Where Claude keeps its config and transcripts; default `~/.claude`. |
 

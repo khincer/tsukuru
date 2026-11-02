@@ -647,6 +647,8 @@ func TestStatusReasonIsFixed(t *testing.T) {
 	}{
 		{errors.New("dial http://secret:4096: refused"), "not reachable"},
 		{fmt.Errorf("secret pipe: %w", errors.ErrUnsupported), "not supported on this system"},
+		{fmt.Errorf("secret 9.9.9: %w", provider.ErrUnsupportedVersion), "unsupported version"},
+		{fmt.Errorf("secret password: %w", provider.ErrCredentialRejected), "credential rejected"},
 	} {
 		h := newFlaky(t, 1, 0, tc.err)
 		h.connect(t)
@@ -745,5 +747,65 @@ func TestOutputClosesAfterCtx(t *testing.T) {
 	case <-drain(h.out):
 	case <-time.After(5 * time.Second):
 		t.Fatal("stream not closed within 5s of ctx done")
+	}
+}
+
+// A member's own listing claims its sessions as soon as it connects: before Connect
+// returns, with no event and no seed, so startup recovery already knows the owner.
+func TestConnectClaimsListedSessions(t *testing.T) {
+	a, b := quiet{fake.New()}, quiet{fake.New()}
+	a.AddSession(provider.Session{ID: "sa"})
+	b.AddSession(provider.Session{ID: "sb"})
+	r := provider.NewRouter([]provider.Member{{Name: "a", P: a}, {Name: "b", P: b}}, provider.RouterOptions{})
+	connect(t, r)
+	for sid, want := range map[string]string{"sa": "a", "sb": "b"} {
+		if got, ok := r.Owner(sid); !ok || got != want {
+			t.Errorf("Owner(%s) = %q, %v right after Connect; want %s", sid, got, ok, want)
+		}
+	}
+}
+
+// A member that comes up on a retry has its listing claimed before OnAvailable runs, so
+// the late recovery it triggers knows whose each session is.
+func TestRetryClaimsListedSessionsBeforeOnAvailable(t *testing.T) {
+	a := &flaky{Fake: fake.New(), fails: 1, err: errors.New("refused")}
+	a.AddSession(provider.Session{ID: "sa"})
+	clk := &clock{}
+	seen := make(chan string, 4)
+	var r *provider.Router
+	r = provider.NewRouter([]provider.Member{{Name: "a", P: a}}, provider.RouterOptions{
+		After: clk.after,
+		OnAvailable: func(string) {
+			o, _ := r.Owner("sa")
+			seen <- o
+		},
+	})
+	connect(t, r)
+	if o, ok := r.Owner("sa"); ok {
+		t.Fatalf("Owner(sa) = %q before a connected", o)
+	}
+	clk.fire(false)
+	select {
+	case o := <-seen:
+		if o != "a" {
+			t.Errorf("Owner(sa) when OnAvailable ran = %q, want a", o)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnAvailable not called within 5s")
+	}
+}
+
+// A listing that fails on connect leaves the member available and is logged as fixed text.
+func TestConnectListingFailureKeepsMemberAvailable(t *testing.T) {
+	a := fake.New()
+	a.SessionsErr = errors.New("GET http://secret:4096/session: 500")
+	var log syncWriter
+	r := provider.NewRouter([]provider.Member{{Name: "a", P: a}}, provider.RouterOptions{Log: slog.New(slog.NewTextHandler(&log, nil))})
+	connect(t, r)
+	if got := r.Available(); !slices.Equal(got, []string{"a"}) {
+		t.Errorf("Available = %v, want [a]", got)
+	}
+	if l := log.String(); strings.Count(l, `msg="provider: listing sessions failed" provider=a`) != 1 || strings.Contains(l, "secret") {
+		t.Errorf("log = %q, want one fixed line naming a", l)
 	}
 }

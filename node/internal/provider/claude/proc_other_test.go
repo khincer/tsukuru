@@ -16,8 +16,8 @@ import (
 func TestStartTreeRefusedWithoutTreeOwnership(t *testing.T) {
 	cmd := exec.Command("true")
 	tree, err := startProc(cmd)
-	if tree != nil || !errors.Is(err, errStart) {
-		t.Fatalf("startProc = (%v, %v), want (nil, the fixed start text)", tree, err)
+	if tree != nil || !errors.Is(err, errStart) || !errors.Is(err, errors.ErrUnsupported) || err.Error() != "cannot start the Claude process" {
+		t.Fatalf("startProc = (%v, %v), want (nil, the fixed start text, matching ErrUnsupported)", tree, err)
 	}
 	if cmd.Process != nil {
 		t.Fatal("the child was started")

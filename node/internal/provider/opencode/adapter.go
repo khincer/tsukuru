@@ -209,6 +209,20 @@ type credentialError struct{ err error }
 func (e *credentialError) Error() string { return "opencode: 401 unauthorized: " + credHint }
 func (e *credentialError) Unwrap() error { return e.err }
 
+// Is lets the Router report a rejected credential as such.
+func (e *credentialError) Is(target error) bool { return target == provider.ErrCredentialRejected }
+
+// versionError is a version-gate refusal: its text is the message as it always was, and it
+// matches provider.ErrUnsupportedVersion so the Router reports it as such.
+type versionError struct{ msg string }
+
+func (e *versionError) Error() string        { return e.msg }
+func (e *versionError) Is(target error) bool { return target == provider.ErrUnsupportedVersion }
+
+func unsupportedVersion(format string, args ...any) error {
+	return &versionError{fmt.Sprintf(format, args...)}
+}
+
 // probe is the health and version gate; it returns the backend for the server it found.
 // A 401 is a credential error, and a reply that is not accepted 1.x health falls through to /api/info for the 2.x range.
 func (a *Adapter) probe(ctx context.Context) (backend, error) {
@@ -220,7 +234,7 @@ func (a *Adapter) probe(ctx context.Context) (backend, error) {
 	case err == nil && versionOK(h.Version):
 		return v1{a.c}, nil
 	case err == nil && versionIn(h.Version, "0.0.0", MaxVersion):
-		return nil, fmt.Errorf("opencode: server version %q is not supported; %s", h.Version, supportedBoth)
+		return nil, unsupportedVersion("opencode: server version %q is not supported; %s", h.Version, supportedBoth)
 	case err == nil:
 		// A 2.x or unparsable version in 1.x-shaped health: only /api/info can confirm 2.x.
 	case errors.Is(err, errUnauthorized):
@@ -233,11 +247,11 @@ func (a *Adapter) probe(ctx context.Context) (backend, error) {
 	case errors.Is(err, errUnauthorized):
 		return nil, &credentialError{err}
 	case errors.Is(err, errNotOpenCode) || errors.As(err, &se):
-		return nil, fmt.Errorf("opencode: the server did not identify as OpenCode 1.x or 2.x; %s", supportedBoth)
+		return nil, unsupportedVersion("opencode: the server did not identify as OpenCode 1.x or 2.x; %s", supportedBoth)
 	case err != nil:
 		return nil, err
 	case !versionIn(v, MinVersionV2, MaxVersionV2):
-		return nil, fmt.Errorf("opencode: server version %q is not supported; %s", v, supportedBoth)
+		return nil, unsupportedVersion("opencode: server version %q is not supported; %s", v, supportedBoth)
 	}
 	return v2{a.c}, nil
 }
