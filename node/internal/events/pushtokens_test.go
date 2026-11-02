@@ -176,13 +176,13 @@ func TestMigration007KeepsData(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v6.db")
 	s := open(t, path)
 	id := mkCred(t, s, "A")
-	if _, err := s.db.Exec(`DROP TABLE push_token; PRAGMA user_version = 6`); err != nil {
+	if _, err := s.db.Exec(`DROP TABLE push_token; ALTER TABLE events DROP COLUMN provider; PRAGMA user_version = 6`); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
 	s = open(t, path)
-	if v := userVersion(t, s); v != 7 {
-		t.Fatalf("user_version = %d, want 7", v)
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", v, schemaVersion)
 	}
 	if !hasObject(t, s, "push_token") {
 		t.Fatal("007 did not create push_token")

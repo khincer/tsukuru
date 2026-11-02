@@ -37,6 +37,7 @@ type Event struct {
 	SessionID     string          `json:"session_id,omitempty"`
 	CorrelationID string          `json:"correlation_id,omitempty"`
 	CausationID   int64           `json:"causation_id,omitempty"`
+	Provider      string          `json:"provider,omitempty"`
 	Payload       json.RawMessage `json:"payload"`
 }
 
@@ -143,9 +144,9 @@ func (s *Store) migrate() error {
 
 // Append inserts e and returns its seq. tx may be nil.
 func (s *Store) Append(ctx context.Context, tx *sql.Tx, e Event) (int64, error) {
-	const q = `INSERT INTO events(ts,type,project_id,session_id,correlation_id,causation_id,payload)
-VALUES(?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,0),?)`
-	args := []any{e.TS, e.Type, e.ProjectID, e.SessionID, e.CorrelationID, e.CausationID, string(e.Payload)}
+	const q = `INSERT INTO events(ts,type,project_id,session_id,correlation_id,causation_id,provider,payload)
+VALUES(?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,0),NULLIF(?,''),?)`
+	args := []any{e.TS, e.Type, e.ProjectID, e.SessionID, e.CorrelationID, e.CausationID, e.Provider, string(e.Payload)}
 	var res sql.Result
 	var err error
 	if tx != nil {
@@ -237,7 +238,7 @@ func scanRows(rows *sql.Rows) ([]Event, error) {
 	for rows.Next() {
 		var e Event
 		var p string
-		if err := rows.Scan(&e.Seq, &e.TS, &e.Type, &e.ProjectID, &e.SessionID, &e.CorrelationID, &e.CausationID, &p); err != nil {
+		if err := rows.Scan(&e.Seq, &e.TS, &e.Type, &e.ProjectID, &e.SessionID, &e.CorrelationID, &e.CausationID, &e.Provider, &p); err != nil {
 			return nil, err
 		}
 		e.Payload = json.RawMessage(p)
@@ -253,11 +254,11 @@ func (s *Store) Head(ctx context.Context) (int64, error) {
 	return h, err
 }
 
-const cols = `seq,ts,type,COALESCE(project_id,''),COALESCE(session_id,''),COALESCE(correlation_id,''),COALESCE(causation_id,0),payload`
+const cols = `seq,ts,type,COALESCE(project_id,''),COALESCE(session_id,''),COALESCE(correlation_id,''),COALESCE(causation_id,0),COALESCE(provider,''),payload`
 
 func scan(r *sql.Row) (e Event, ok bool, err error) {
 	var p string
-	err = r.Scan(&e.Seq, &e.TS, &e.Type, &e.ProjectID, &e.SessionID, &e.CorrelationID, &e.CausationID, &p)
+	err = r.Scan(&e.Seq, &e.TS, &e.Type, &e.ProjectID, &e.SessionID, &e.CorrelationID, &e.CausationID, &e.Provider, &p)
 	if err == sql.ErrNoRows {
 		return e, false, nil
 	}
@@ -347,6 +348,28 @@ ORDER BY seq`)
 }
 
 const qSessionProject = `SELECT project_id FROM events WHERE session_id=? AND project_id IS NOT NULL ORDER BY seq DESC LIMIT 1`
+
+const qSessionProviders = `SELECT session_id, provider FROM events WHERE seq IN
+(SELECT max(seq) FROM events WHERE session_id IS NOT NULL AND provider IS NOT NULL GROUP BY session_id)`
+
+// SessionProviders maps every session to the provider of its newest row that has one; a session
+// with no such row is absent. Must be called outside a transaction.
+func (s *Store) SessionProviders(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, qSessionProviders)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var sid, p string
+		if err := rows.Scan(&sid, &p); err != nil {
+			return nil, err
+		}
+		out[sid] = p
+	}
+	return out, rows.Err()
+}
 
 // SessionProject returns the project_id of the newest row of sessionID that has one ("" with a
 // nil error when none), via ix_session. Must be called outside a transaction.

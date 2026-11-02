@@ -640,8 +640,8 @@ func TestPendingEmpty(t *testing.T) {
 
 // --- migration evolution (spec: event-log / Migration evolution) ------------
 
-// schemaVersion is the user_version this release converges to: 001 to 007.
-const schemaVersion = 7
+// schemaVersion is the user_version this release converges to: 001 to 008.
+const schemaVersion = 8
 
 // v1db builds the database the previous release left behind: only 001 applied,
 // user_version 1, holding a permission whose newest command is FAILED. It goes
@@ -717,7 +717,7 @@ func TestExistingDatabaseUpgrades(t *testing.T) {
 
 	s := open(t, path)
 	if v := userVersion(t, s); v != schemaVersion {
-		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 to 007", v, schemaVersion)
+		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 to 008", v, schemaVersion)
 	}
 	if hasObject(t, s, "ux_perm_resolved") {
 		t.Fatal("ux_perm_resolved survived the upgrade")
@@ -1603,5 +1603,70 @@ func TestOpenAllCommandsOrderedBySeqNeverNil(t *testing.T) {
 	}
 	if want := []int64{2, 5, 7}; !reflect.DeepEqual(seqs(got), want) {
 		t.Fatalf("seqs = %v, want %v (ascending)", seqs(got), want)
+	}
+}
+
+func TestAppendStoresProvider(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "p.db"))
+	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "x", SessionID: "s1", Provider: "claude", Payload: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Append(ctx, nil, Event{TS: "t", Type: "x", SessionID: "s1", Payload: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Read(ctx, 0)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("read: %v %v", got, err)
+	}
+	if got[0].Provider != "claude" || got[1].Provider != "" {
+		t.Fatalf("providers = %q %q, want claude and empty", got[0].Provider, got[1].Provider)
+	}
+	var isNull bool
+	if err := s.db.QueryRow(`SELECT provider IS NULL FROM events WHERE seq=?`, b).Scan(&isNull); err != nil || !isNull {
+		t.Fatalf("empty provider stored as NULL = %v, %v", isNull, err)
+	}
+}
+
+func TestSessionProvidersNewestWins(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "p.db"))
+	for _, e := range []Event{
+		{SessionID: "s1", Provider: "opencode"},
+		{SessionID: "s1", Provider: "claude"},
+		{SessionID: "s1"},
+		{SessionID: "s2"},
+		{SessionID: "s2"},
+	} {
+		e.TS, e.Type, e.Payload = "t", "x", []byte(`{}`)
+		if _, err := s.Append(ctx, nil, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.SessionProviders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]string{"s1": "claude"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("SessionProviders = %v, want %v (newest provider wins, s2 absent)", got, want)
+	}
+}
+
+func TestMigration008OnExistingLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v7.db")
+	s := open(t, path)
+	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "x", SessionID: "s1", Payload: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE events DROP COLUMN provider; PRAGMA user_version = 7`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, path)
+	if v := userVersion(t, s); v != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", v, schemaVersion)
+	}
+	got, err := s.Read(ctx, 0)
+	if err != nil || len(got) != 1 || got[0].Provider != "" || got[0].SessionID != "s1" {
+		t.Fatalf("old row after 007 to 008: %v %v", got, err)
 	}
 }
