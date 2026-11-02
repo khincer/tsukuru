@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1226,5 +1227,84 @@ func TestConnectSetsIdleFromBackend(t *testing.T) {
 				t.Fatalf("idle after Connect = %v, want %v", a.idle, tc.want)
 			}
 		})
+	}
+}
+
+// A Connect that fails leaves the adapter as if it had never been called, so the router's
+// retry probes again and a server started later is picked up.
+func TestConnectRetryAfterFailedProbe(t *testing.T) {
+	stub := ocstub.New("")
+	defer stub.Close()
+	stub.SetHealthy(false)
+	a, err := New(NewConfig(stub.URL(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch, err := a.Connect(bg); err == nil || ch != nil {
+		t.Fatalf("first Connect: want error and nil channel, got ch=%v err=%v", ch, err)
+	}
+	stub.SetHealthy(true)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	ch, err := a.Connect(ctx)
+	if err != nil || ch == nil {
+		t.Fatalf("retry Connect: want a channel, got ch=%v err=%v", ch, err)
+	}
+	stub.Ask("s1", "p1")
+	for got := recv(t, ch); got.Type != "permission.asked"; got = recv(t, ch) {
+	}
+}
+
+func TestConnectRetryAfterRefusedVersion(t *testing.T) {
+	stub := ocstub.New("")
+	defer stub.Close()
+	stub.SetVersion("1.18.32")
+	a, err := New(NewConfig(stub.URL(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Connect(bg); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("first Connect: want a version refusal, got %v", err)
+	}
+	stub.SetVersion("1.18.33")
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	if ch, err := a.Connect(ctx); err != nil || ch == nil {
+		t.Fatalf("retry Connect: want a channel, got ch=%v err=%v", ch, err)
+	}
+}
+
+func TestConnectAfterSuccessStillRefused(t *testing.T) {
+	_, a, _ := connected(t, "")
+	ch, err := a.Connect(bg)
+	if ch != nil || err == nil || err.Error() != "opencode: Connect already called" {
+		t.Fatalf("second Connect: want the already-called error, got ch=%v err=%v", ch, err)
+	}
+}
+
+func TestConnectConcurrentStartsOnce(t *testing.T) {
+	stub := ocstub.New("")
+	defer stub.Close()
+	a, err := New(NewConfig(stub.URL(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	const n = 8
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ch, err := a.Connect(ctx); err == nil && ch != nil {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("%d Connect calls succeeded, want exactly 1", wins.Load())
 	}
 }

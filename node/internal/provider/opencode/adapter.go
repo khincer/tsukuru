@@ -147,17 +147,33 @@ func versionIn(v, lo, hi string) bool {
 }
 
 // Connect runs the health and version gate, subscribes to /event, waits for
-// server.connected and only then returns the channel. It is callable once.
+// server.connected and only then returns the channel. A Connect that fails leaves the
+// adapter as if it had never been called, so it may be called again; one that succeeded
+// refuses a second call, and a call made while another is running is refused too.
 // A lost or silent stream is reconnected internally (backoff, then a resync that
 // synthesizes whatever was missed); the channel closes only when ctx is done.
 func (a *Adapter) Connect(ctx context.Context) (<-chan provider.Event, error) {
 	a.mu.Lock()
-	again := a.started
+	again, idle := a.started, a.idle
 	a.started = true
 	a.mu.Unlock()
 	if again {
 		return nil, errors.New("opencode: Connect already called")
 	}
+	ch, err := a.connect(ctx)
+	if err != nil {
+		a.mu.Lock()
+		a.be, a.runs, a.queued, a.usage = v1{a.c}, false, false, false
+		a.idle = idle
+		a.started = false
+		a.mu.Unlock()
+		return nil, err
+	}
+	return ch, nil
+}
+
+// connect is one attempt: probe, select the backend, attach. Nothing it started outlives an error.
+func (a *Adapter) connect(ctx context.Context) (<-chan provider.Event, error) {
 	be, err := a.probe(ctx)
 	if err != nil {
 		return nil, err
