@@ -180,18 +180,43 @@ type cmd struct {
 	// project is the project_id of the command's own previous (or stranded, or asked) row, in
 	// memory only. Every row step writes carries it; "" stores NULL.
 	project string
-	lastSeq int64
+	// provider is the member the command belongs to, in memory only: the provider of the row it
+	// was loaded from, or the session's owner when it is created. Every row step writes carries
+	// it; "" stores NULL.
+	provider string
+	lastSeq  int64
+}
+
+// Members is what a provider made of several members exposes; *provider.Router is one.
+// When the Service's provider implements it, recovery and reconciliation run once per
+// available member, and new rows carry the owning member's name.
+type Members interface {
+	Available() []string
+	Member(name string) (provider.Provider, bool)
+	Owner(sessionID string) (string, bool)
+}
+
+// ownerOf is the member owning session when the provider has members, "" otherwise or when
+// no member owns it. It takes no Service lock of its own; the Router's lock is held only
+// inside Owner, never across a call back into the Service.
+func (s *Service) ownerOf(session string) string {
+	if m, ok := s.prov.(Members); ok {
+		o, _ := m.Owner(session)
+		return o
+	}
+	return ""
 }
 
 // append writes one row and returns its seq, which is valid inside tx before it commits.
-// cause is the seq of the row this one reacts to; 0 stores NULL.
-func (s *Service) append(ctx context.Context, tx *sql.Tx, typ, project, session, corr string, cause int64, p any) (int64, error) {
+// prov is the provider the row belongs to and cause the seq of the row this one reacts to;
+// "" and 0 store NULL.
+func (s *Service) append(ctx context.Context, tx *sql.Tx, typ, prov, project, session, corr string, cause int64, p any) (int64, error) {
 	b, err := json.Marshal(p)
 	if err != nil {
 		return 0, err
 	}
-	return s.store.Append(ctx, tx, events.Event{TS: s.clock().UTC().Format(time.RFC3339Nano),
-		Type: typ, ProjectID: project, SessionID: session, CorrelationID: corr, CausationID: cause, Payload: b})
+	return s.store.Append(ctx, tx, events.Event{TS: s.clock().UTC().Format(time.RFC3339Nano), Type: typ,
+		ProjectID: project, SessionID: session, CorrelationID: corr, CausationID: cause, Provider: prov, Payload: b})
 }
 
 // step moves c to `to` citing the row `cause`, refusing illegal transitions without
@@ -207,7 +232,7 @@ func (s *Service) step(ctx context.Context, tx *sql.Tx, c *cmd, to State, cause 
 	if mod != nil {
 		mod(&p)
 	}
-	seq, err := s.append(ctx, tx, transitioned, c.project, c.session, c.CommandID, cause, p)
+	seq, err := s.append(ctx, tx, transitioned, c.provider, c.project, c.session, c.CommandID, cause, p)
 	if err != nil {
 		return err
 	}
@@ -240,7 +265,7 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		s.secretsMu.RLock()
 		p.Raw = scrub(p.Raw, s.Secrets)
 		s.secretsMu.RUnlock()
-		if _, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p); err != nil {
+		if _, err := s.append(ctx, nil, "provider."+ev.Type, ev.Provider, ev.ProjectID, ev.SessionID, "", 0, p); err != nil {
 			return err
 		}
 		s.notifyApproval(true, ev.SessionID, ev.PermissionID)
@@ -253,7 +278,7 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		return err
 	}
 	if len(cs) == 0 { // no command to keep atomic with
-		if _, err := s.append(ctx, nil, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p); err != nil {
+		if _, err := s.append(ctx, nil, "provider."+ev.Type, ev.Provider, ev.ProjectID, ev.SessionID, "", 0, p); err != nil {
 			return err
 		}
 		s.notifyReplied(ev)
@@ -264,7 +289,7 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		return err
 	}
 	defer tx.Rollback()
-	e, err := s.append(ctx, tx, "provider."+ev.Type, ev.ProjectID, ev.SessionID, "", 0, p)
+	e, err := s.append(ctx, tx, "provider."+ev.Type, ev.Provider, ev.ProjectID, ev.SessionID, "", 0, p)
 	if err != nil {
 		return err
 	}
@@ -344,7 +369,7 @@ func (s *Service) openCmds(ctx context.Context, session string) ([]*cmd, error) 
 	}
 	cs := make([]*cmd, len(rows))
 	for i, r := range rows {
-		cs[i] = &cmd{session: session, project: r.ProjectID}
+		cs[i] = &cmd{session: session, project: r.ProjectID, provider: r.Provider}
 		if err := json.Unmarshal(r.Payload, &cs[i].payload); err != nil {
 			return nil, err
 		}
@@ -361,10 +386,10 @@ func newID(prefix string) string {
 }
 
 // nodeEvent appends a node.* event of the session under the operation id op, citing the row
-// cause (0 stores NULL), and returns its seq.
+// cause (0 stores NULL), and returns its seq. The row carries the session's owner (ownerOf).
 func (s *Service) nodeEvent(ctx context.Context, typ, project, session, op string, cause int64, p map[string]string) (int64, error) {
 	p["session_id"] = session
-	return s.append(ctx, nil, typ, project, session, op, cause, p)
+	return s.append(ctx, nil, typ, s.ownerOf(session), project, session, op, cause, p)
 }
 
 // RunRecovery reconciles every command stranded at DISPATCHED against provider truth
@@ -377,26 +402,95 @@ func (s *Service) nodeEvent(ctx context.Context, typ, project, session, op strin
 // mu is held for the whole run on purpose: an event that lands mid-recovery would
 // otherwise advance a command this loop is deciding on. That blocks the stream for the
 // length of one truth query, bounded by RecoveryTimeout.
+//
+// When the provider has members (Members), recovery runs once per available member, by that
+// member's own durability and against its own truth, over only the rows it owns (owns). A
+// member that is down, and a row no member owns, are left untouched and are no error:
+// RecoverMember recovers that member once it is back. A member's failure never stops the
+// others; the errors are joined.
 func (s *Service) RunRecovery(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.prov.Capabilities().PermissionsDurable {
-		return s.recoverNonDurable(ctx)
+	m, ok := s.prov.(Members)
+	if !ok {
+		return s.recoverWith(ctx, s.prov, "", nil)
+	}
+	var errs []error
+	for _, name := range m.Available() {
+		if err := s.forMember(ctx, m, name, s.recoverWith); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// RecoverMember runs recovery, then approval reconciliation, for member name alone. It is
+// meant for a member that became available after the Node started (the Router's
+// OnAvailable), so it may run while Run is ingesting: it takes mu like every writer, and
+// ingests nothing and never waits on the event stream while holding it, so it cannot
+// deadlock with Ingest. It does nothing and returns nil when the provider has no members or
+// name is not available now. Both steps run even if the first fails; the errors are joined.
+func (s *Service) RecoverMember(ctx context.Context, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.prov.(Members)
+	if !ok {
+		return nil
+	}
+	return errors.Join(s.forMember(ctx, m, name, s.recoverWith), s.forMember(ctx, m, name, s.reconcileWith))
+}
+
+// forMember runs run over the rows member name owns, against that member alone, and
+// wraps its error with the member's name. A member that is not available is skipped. mu is
+// held.
+func (s *Service) forMember(ctx context.Context, m Members, name string,
+	run func(context.Context, provider.Provider, string, func(events.Event) bool) error) error {
+	p, ok := m.Member(name)
+	if !ok {
+		return nil
+	}
+	if err := run(ctx, p, name, func(ev events.Event) bool { return owns(m, name, ev) }); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
+// owns reports whether member name owns the row ev: the row's own provider when it has one,
+// else the member owning its session. A row with neither belongs to no member.
+func owns(m Members, name string, ev events.Event) bool {
+	if ev.Provider != "" {
+		return ev.Provider == name
+	}
+	o, ok := m.Owner(ev.SessionID)
+	return ok && o == name
+}
+
+// recoverWith is the recovery of one provider p over the rows keep accepts (nil keeps all).
+// Every row it writes carries prov, or, when prov is "", the provider of the row it recovers.
+// mu is held.
+func (s *Service) recoverWith(ctx context.Context, p provider.Provider, prov string, keep func(events.Event) bool) error {
+	if !p.Capabilities().PermissionsDurable {
+		return s.recoverNonDurable(ctx, prov, keep)
 	}
 	stranded, err := s.store.DispatchedCommands(ctx)
-	if err != nil || len(stranded) == 0 {
-		return err
-	}
-	// Both reads are resolved before any transaction opens: the store holds one
-	// connection, so a Store read inside one would deadlock. The two queries answer for
-	// the whole world at once, which is why they are made once and not per command.
-	tctx, cancel := context.WithTimeout(ctx, cmp.Or(s.RecoveryTimeout, 10*time.Second))
-	defer cancel()
-	unresolved, err := s.prov.UnresolvedPermissions(tctx)
 	if err != nil {
 		return err
 	}
-	status, err := s.prov.SessionStatusMap(tctx)
+	stranded = kept(stranded, keep)
+	if len(stranded) == 0 {
+		return nil
+	}
+	// Both reads are resolved before any transaction opens: the store holds one
+	// connection, so a Store read inside one would deadlock. The two queries answer for
+	// the whole world at once, which is why they are made once and not per command. The
+	// budget is per provider: a slow member cannot eat another's.
+	tctx, cancel := context.WithTimeout(ctx, cmp.Or(s.RecoveryTimeout, 10*time.Second))
+	defer cancel()
+	unresolved, err := p.UnresolvedPermissions(tctx)
+	if err != nil {
+		return err
+	}
+	status, err := p.SessionStatusMap(tctx)
 	if err != nil {
 		return err
 	}
@@ -410,17 +504,25 @@ func (s *Service) RunRecovery(ctx context.Context) error {
 	}
 	var failed map[string]json.RawMessage
 	if len(cands) > 0 {
-		if failed, err = s.prov.SessionErrors(tctx, cands); err != nil {
+		if failed, err = p.SessionErrors(tctx, cands); err != nil {
 			return err
 		}
 	}
 	var errs []error
 	for _, ev := range stranded {
-		if err := s.recover(ctx, ev, unresolved, status, failed); err != nil {
+		if err := s.recover(ctx, ev, cmp.Or(prov, ev.Provider), unresolved, status, failed); err != nil {
 			errs = append(errs, err) // one bad command must not strand the rest
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// kept is the rows keep accepts; a nil keep accepts all.
+func kept(evs []events.Event, keep func(events.Event) bool) []events.Event {
+	if keep == nil {
+		return evs
+	}
+	return slices.DeleteFunc(evs, func(ev events.Event) bool { return !keep(ev) })
 }
 
 // expiredReplyRaw is the Raw of the synthetic provider.permission.replied that ReconcileApprovals
@@ -438,12 +540,34 @@ var expiredReplyRaw = json.RawMessage(`{"synthetic":true,"reason":"expired"}`)
 // query fails or times out nothing is written and the error is returned (a failing query is
 // never read as "everything resolved"); the caller logs it and the next start retries. mu is
 // held, so no event is ingested between the query and the appends.
+//
+// When the provider has members (Members), it runs once per available member, against that
+// member's own list, over only the approvals whose asked row that member owns (owns): the
+// union would fail whole on one member's failure, and a down member's approvals must not be
+// expired because it cannot answer. A member's failure never stops the others.
 func (s *Service) ReconcileApprovals(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	m, ok := s.prov.(Members)
+	if !ok {
+		return s.reconcileWith(ctx, s.prov, "", nil)
+	}
+	var errs []error
+	for _, name := range m.Available() {
+		if err := s.forMember(ctx, m, name, s.reconcileWith); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// reconcileWith expires the approvals keep accepts (nil keeps all) that p no longer holds.
+// keep is asked about the approval's asked row. Every row it writes carries prov, or, when
+// prov is "", the provider of the asked row. mu is held.
+func (s *Service) reconcileWith(ctx context.Context, p provider.Provider, prov string, keep func(events.Event) bool) error {
 	tctx, cancel := context.WithTimeout(ctx, cmp.Or(s.RecoveryTimeout, 10*time.Second))
 	defer cancel()
-	unresolved, err := s.prov.UnresolvedPermissions(tctx)
+	unresolved, err := p.UnresolvedPermissions(tctx)
 	if err != nil {
 		return err
 	}
@@ -456,27 +580,36 @@ func (s *Service) ReconcileApprovals(ctx context.Context) error {
 		if slices.Contains(unresolved, a.PermissionID) {
 			continue
 		}
-		if err := s.expire(ctx, a); err != nil {
+		// The asked row is read first, outside any transaction, because Approval carries
+		// neither the project nor the provider and the store holds one connection.
+		asked, ok, err := s.store.FindByPermission(ctx, "provider.permission.asked", a.PermissionID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !ok {
+			asked = events.Event{SessionID: a.SessionID} // owned through its session, if at all
+		}
+		if keep != nil && !keep(asked) {
+			continue
+		}
+		if !ok {
+			errs = append(errs, fmt.Errorf("permission %s has no asked row", a.PermissionID))
+			continue
+		}
+		if err := s.expire(ctx, a, asked, cmp.Or(prov, asked.Provider)); err != nil {
 			errs = append(errs, err) // one bad approval must not strand the rest
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// expire appends the synthetic replied row of one approval. The asked row is read first,
-// outside any transaction, because Approval carries no project id and the store holds one
-// connection.
-func (s *Service) expire(ctx context.Context, a events.Approval) error {
-	asked, ok, err := s.store.FindByPermission(ctx, "provider.permission.asked", a.PermissionID)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("permission %s has no asked row", a.PermissionID)
-	}
+// expire appends the synthetic replied row of one approval, from prov, in the project of its
+// asked row.
+func (s *Service) expire(ctx context.Context, a events.Approval, asked events.Event, prov string) error {
 	// Provider rows carry no correlation or causation id (see Ingest); the permission id links
 	// this row to its asked row.
-	if _, err := s.append(ctx, nil, "provider."+provider.PermissionReplied, asked.ProjectID, a.SessionID, "", 0,
+	if _, err := s.append(ctx, nil, "provider."+provider.PermissionReplied, prov, asked.ProjectID, a.SessionID, "", 0,
 		struct {
 			SessionID    string          `json:"session_id"`
 			PermissionID string          `json:"permission_id"`
@@ -496,23 +629,26 @@ func (s *Service) expire(ctx context.Context, a events.Approval) error {
 // left DISPATCHED, ACKNOWLEDGED or EXECUTING would otherwise stay open forever, or be falsely
 // SUCCEEDED by the next prompt's busy/idle. Each is failed on its own transaction, citing its
 // newest row. It makes no provider query of any kind, so an unreachable provider cannot block
-// it. REQUESTED and ACCEPTED have no edge to FAILED and are left alone. mu is held.
-func (s *Service) recoverNonDurable(ctx context.Context) error {
+// it. REQUESTED and ACCEPTED have no edge to FAILED and are left alone. Only the commands
+// keep accepts (nil keeps all) are touched; each row carries prov, or, when prov is "", the
+// provider of the command's newest row. mu is held.
+func (s *Service) recoverNonDurable(ctx context.Context, prov string, keep func(events.Event) bool) error {
 	open, err := s.store.OpenAllCommands(ctx)
 	if err != nil {
 		return err
 	}
 	var errs []error
-	for _, ev := range open {
-		if err := s.failInterrupted(ctx, ev); err != nil {
+	for _, ev := range kept(open, keep) {
+		if err := s.failInterrupted(ctx, ev, cmp.Or(prov, ev.Provider)); err != nil {
 			errs = append(errs, err) // one bad command must not strand the rest
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// failInterrupted commits one open command as FAILED recovery_interrupted, citing ev.Seq.
-func (s *Service) failInterrupted(ctx context.Context, ev events.Event) error {
+// failInterrupted commits one open command as FAILED recovery_interrupted, citing ev.Seq,
+// its row from prov.
+func (s *Service) failInterrupted(ctx context.Context, ev events.Event, prov string) error {
 	var p payload
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
 		return err
@@ -520,7 +656,7 @@ func (s *Service) failInterrupted(ctx context.Context, ev events.Event) error {
 	if !Can(p.State, Failed) {
 		return nil
 	}
-	c := &cmd{payload: p, session: ev.SessionID, project: ev.ProjectID}
+	c := &cmd{payload: p, session: ev.SessionID, project: ev.ProjectID, provider: prov}
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
 		return err
@@ -542,13 +678,13 @@ func (s *Service) failInterrupted(ctx context.Context, ev events.Event) error {
 // recover commits one stranded command on its own. Everything it needs is in ev (the
 // newest DISPATCHED row, so no Store read is needed and none may be made once its
 // transaction opens) and in the truth already queried under mu. Every row it writes cites
-// ev.Seq, the stranded DISPATCHED row.
-func (s *Service) recover(ctx context.Context, ev events.Event, unresolved []string, status map[string]string, failed map[string]json.RawMessage) error {
+// ev.Seq, the stranded DISPATCHED row, and carries prov.
+func (s *Service) recover(ctx context.Context, ev events.Event, prov string, unresolved []string, status map[string]string, failed map[string]json.RawMessage) error {
 	var p payload
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
 		return err
 	}
-	c := &cmd{payload: p, session: ev.SessionID, project: ev.ProjectID}
+	c := &cmd{payload: p, session: ev.SessionID, project: ev.ProjectID, provider: prov}
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
 		return err
@@ -747,6 +883,7 @@ func (s *Service) AbortKeyed(ctx context.Context, key, sessionID string) (op str
 	if err != nil {
 		return "", false, err
 	}
+	owner := s.ownerOf(sessionID) // not a Store read, but resolved here like one: nothing is looked up inside tx
 	tx, err := s.store.Begin(ctx)
 	if err != nil {
 		return "", false, err
@@ -757,7 +894,7 @@ func (s *Service) AbortKeyed(ctx context.Context, key, sessionID string) (op str
 	if key != "" { // "" is a real value in ux_idem_key
 		m["idempotency_key"] = key
 	}
-	a, err := s.append(ctx, tx, "node.abort", proj, sessionID, op, 0, m)
+	a, err := s.append(ctx, tx, "node.abort", owner, proj, sessionID, op, 0, m)
 	if err != nil {
 		return "", false, err
 	}
@@ -840,7 +977,8 @@ func (s *Service) ApproveKeyed(ctx context.Context, key, permissionID string, r 
 	if err != nil {
 		return "", false, err
 	}
-	c := &cmd{payload: payload{CommandID: newID("cmd-"), Kind: kind, PermissionID: permissionID, Reply: r}, session: asked.SessionID, project: asked.ProjectID}
+	c := &cmd{payload: payload{CommandID: newID("cmd-"), Kind: kind, PermissionID: permissionID, Reply: r},
+		session: asked.SessionID, project: asked.ProjectID, provider: s.ownerOf(asked.SessionID)}
 	// An empty key is a real value in ux_idem_key; omitempty on the field keeps keyless rows free of it.
 	withKey := func(p *payload) { p.IdempotencyKey = key }
 
