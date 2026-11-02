@@ -229,7 +229,7 @@ func (r *Router) Sessions(ctx context.Context) ([]Session, error) {
 	for _, m := range ms {
 		ss, err := m.P.Sessions(ctx)
 		if err != nil {
-			r.log.Warn("provider: listing sessions failed", "provider", m.Name, "err", err)
+			r.log.Warn("provider: listing sessions failed", "provider", m.Name) // fixed text: err may carry a URL
 			errs = append(errs, fmt.Errorf("%s: %w", m.Name, err))
 			continue
 		}
@@ -265,7 +265,7 @@ func (r *Router) SessionStatusMap(ctx context.Context) (map[string]string, error
 	for _, m := range ms {
 		st, err := m.P.SessionStatusMap(ctx)
 		if err != nil {
-			r.log.Warn("provider: session statuses failed", "provider", m.Name, "err", err)
+			r.log.Warn("provider: session statuses failed", "provider", m.Name) // fixed text: err may carry a URL
 			errs = append(errs, fmt.Errorf("%s: %w", m.Name, err))
 			continue
 		}

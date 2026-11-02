@@ -107,8 +107,9 @@ func TestRouterListingErrorSkipsMember(t *testing.T) {
 	if len(got) != 1 || got[0].ID != "s2" || got[0].Provider != "b" {
 		t.Fatalf("Sessions = %+v, want only s2 from b", got)
 	}
-	if !strings.Contains(log.String(), "down") {
-		t.Fatalf("log = %q, want the listing error", log.String())
+	// The member's error may carry a URL or path, so only a fixed line is logged.
+	if !strings.Contains(log.String(), `msg="provider: listing sessions failed" provider=a`) || strings.Contains(log.String(), "down") {
+		t.Fatalf("log = %q, want the fixed line without the member's error", log.String())
 	}
 }
 
@@ -238,7 +239,7 @@ func fmtErrs(m map[string]json.RawMessage) string {
 }
 
 func TestRouterStatusMapAndUnresolvedAreUnions(t *testing.T) {
-	r, a, b, _ := newRouter(t)
+	r, a, b, log := newRouter(t)
 	a.Ask("s1", "p1")
 	b.Ask("s2", "p2")
 	ctx := context.Background()
@@ -253,6 +254,9 @@ func TestRouterStatusMapAndUnresolvedAreUnions(t *testing.T) {
 	a.SessionStatusMapErr = errors.New("a down")
 	if st, err = r.SessionStatusMap(ctx); err != nil || len(st) != 1 || st["s2"] != "busy" {
 		t.Fatalf("SessionStatusMap with a down = %v, %v; want only s2", st, err)
+	}
+	if !strings.Contains(log.String(), `msg="provider: session statuses failed" provider=a`) || strings.Contains(log.String(), "down") {
+		t.Fatalf("log = %q, want the fixed line without the member's error", log.String())
 	}
 	a.UnresolvedPermissionsErr = errors.New("a down")
 	if _, err = r.UnresolvedPermissions(ctx); err == nil {
