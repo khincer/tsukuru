@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -179,8 +180,65 @@ func (r *Router) Seed(owners map[string]string) {
 func (r *Router) Owner(sessionID string) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	o, ok := r.owner[sessionID]
-	return o.member, ok
+	return r.ownerLocked(sessionID)
+}
+
+// ownerLocked is the member owning sessionID: the listed, event-claimed or seeded one, else
+// the derived one. A colliding id has none. mu is held.
+func (r *Router) ownerLocked(sessionID string) (string, bool) {
+	if r.colliding[sessionID] {
+		return "", false
+	}
+	if o, ok := r.owner[sessionID]; ok {
+		return o.member, true
+	}
+	return r.derived(sessionID)
+}
+
+// derived owns a session no listing, event or seed has claimed, such as one a log row
+// written before rows named their provider points at and that has aged out of every
+// listing: the sole configured member, else the member its id's shape names (a UUID is
+// Claude's, a ses_ prefix OpenCode's) when that member is configured. It is computed, never
+// stored, so a later claim still takes the session.
+func (r *Router) derived(sessionID string) (string, bool) {
+	if len(r.members) == 1 {
+		return r.members[0].Name, true
+	}
+	var want string
+	switch {
+	case isUUID(sessionID):
+		want = "claude"
+	case strings.HasPrefix(sessionID, "ses_"):
+		want = "opencode"
+	default:
+		return "", false
+	}
+	for _, m := range r.members {
+		if m.Name == want {
+			return want, true
+		}
+	}
+	return "", false
+}
+
+// isUUID reports whether s is a UUID in its 8-4-4-4-12 hex form, in either case.
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // available reports whether member name is connected.
@@ -239,7 +297,7 @@ func (r *Router) up() []Member {
 // route resolves the member owning sessionID.
 func (r *Router) route(sessionID string) (Provider, error) {
 	r.mu.Lock()
-	o, ok := r.owner[sessionID]
+	o, ok := r.ownerLocked(sessionID)
 	coll := r.colliding[sessionID]
 	r.mu.Unlock()
 	switch {
@@ -248,9 +306,9 @@ func (r *Router) route(sessionID string) (Provider, error) {
 	case !ok:
 		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	}
-	p, ok := r.Member(o.member)
+	p, ok := r.Member(o)
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrUnavailable, o.member)
+		return nil, fmt.Errorf("%w: %s", ErrUnavailable, o)
 	}
 	return p, nil
 }
@@ -530,14 +588,14 @@ func (r *Router) SessionErrors(ctx context.Context, sessionIDs []string) (map[st
 	var order []string
 	r.mu.Lock()
 	for _, sid := range sessionIDs {
-		o, ok := r.owner[sid]
-		if !ok || r.colliding[sid] {
+		o, ok := r.ownerLocked(sid)
+		if !ok {
 			continue
 		}
-		if _, seen := byOwner[o.member]; !seen {
-			order = append(order, o.member)
+		if _, seen := byOwner[o]; !seen {
+			order = append(order, o)
 		}
-		byOwner[o.member] = append(byOwner[o.member], sid)
+		byOwner[o] = append(byOwner[o], sid)
 	}
 	r.mu.Unlock()
 	out := map[string]json.RawMessage{}

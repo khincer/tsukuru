@@ -227,3 +227,37 @@ func TestRunReconcileIdempotentAcrossRestarts(t *testing.T) {
 		t.Fatalf("second boot changed the log:\n got %v\nwant %v", second, first)
 	}
 }
+
+// TestRunReconcilesUntaggedApprovalOfUnlistedSession: a pending approval written before rows
+// named their provider, of a session the provider no longer lists, is still expired at boot,
+// as when a single provider reconciled the whole log.
+func TestRunReconcilesUntaggedApprovalOfUnlistedSession(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "tsukuru.db")
+	st, err := events.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(map[string]string{"session_id": "old", "permission_id": "p1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Append(context.Background(), nil, events.Event{TS: time.Now().UTC().Format(time.RFC3339Nano),
+		Type: "provider.permission.asked", SessionID: "old", Payload: b}); err != nil { // no provider: NULL
+		t.Fatal(err)
+	}
+	st.Close()
+	swapProvider(t, func() (provider.Provider, error) { return fake.New(), nil })
+
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": db})
+	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	code, body := call(t, "GET", base+"/api/v1/events?from_seq=0", tok, "")
+	if code != 200 {
+		t.Fatalf("GET /events: %d %q", code, body)
+	}
+	if got, want := eventLines(t, body), []string{"provider.permission.asked", "provider.permission.replied"}; !slices.Equal(got, want) {
+		t.Fatalf("rows after startup:\n got %v\nwant %v", got, want)
+	}
+	if ids := approvals(t, base, tok); len(ids) != 0 {
+		t.Fatalf("pending approvals %v, want the untagged one expired", ids)
+	}
+}

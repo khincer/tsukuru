@@ -766,16 +766,20 @@ func TestConnectClaimsListedSessions(t *testing.T) {
 }
 
 // A member that comes up on a retry has its listing claimed before OnAvailable runs, so
-// the late recovery it triggers knows whose each session is.
+// the late recovery it triggers knows whose each session is. b is there so that a is not
+// the sole member, which would own sa before any listing.
 func TestRetryClaimsListedSessionsBeforeOnAvailable(t *testing.T) {
 	a := &flaky{Fake: fake.New(), fails: 1, err: errors.New("refused")}
 	a.AddSession(provider.Session{ID: "sa"})
 	clk := &clock{}
 	seen := make(chan string, 4)
 	var r *provider.Router
-	r = provider.NewRouter([]provider.Member{{Name: "a", P: a}}, provider.RouterOptions{
+	r = provider.NewRouter([]provider.Member{{Name: "a", P: a}, {Name: "b", P: quiet{fake.New()}}}, provider.RouterOptions{
 		After: clk.after,
-		OnAvailable: func(string) {
+		OnAvailable: func(name string) {
+			if name != "a" {
+				return
+			}
 			o, _ := r.Owner("sa")
 			seen <- o
 		},
@@ -807,5 +811,88 @@ func TestConnectListingFailureKeepsMemberAvailable(t *testing.T) {
 	}
 	if l := log.String(); strings.Count(l, `msg="provider: listing sessions failed" provider=a`) != 1 || strings.Contains(l, "secret") {
 		t.Errorf("log = %q, want one fixed line naming a", l)
+	}
+}
+
+const uuidID = "0F8FAD5B-D9CB-469F-A165-70867728950E"
+
+func TestSingleMemberOwnsUnlisted(t *testing.T) {
+	r := provider.NewRouter([]provider.Member{{Name: "a", P: fake.New()}}, provider.RouterOptions{})
+	if o, ok := r.Owner("old"); !ok || o != "a" {
+		t.Fatalf("Owner(old) = %q, %v; want the sole member a even while it is unavailable", o, ok)
+	}
+	if err := r.SendPrompt(context.Background(), "old", "hi"); !errors.Is(err, provider.ErrUnavailable) {
+		t.Fatalf("SendPrompt err = %v, want ErrUnavailable from the sole member", err)
+	}
+}
+
+func TestIdShapeOwner(t *testing.T) {
+	claude, opencode := quiet{fake.New()}, quiet{fake.New()}
+	r := provider.NewRouter([]provider.Member{{Name: "claude", P: claude}, {Name: "opencode", P: opencode}},
+		provider.RouterOptions{})
+	connect(t, r)
+	for id, want := range map[string]string{uuidID: "claude", strings.ToLower(uuidID): "claude", "ses_x": "opencode", "other": ""} {
+		o, ok := r.Owner(id)
+		if want == "" {
+			if ok {
+				t.Errorf("Owner(%s) = %q, want none", id, o)
+			}
+			continue
+		}
+		if !ok || o != want {
+			t.Errorf("Owner(%s) = %q, %v; want %s", id, o, ok, want)
+		}
+	}
+	for _, id := range []string{"0F8FAD5B-D9CB-469F-A165-70867728950", "0F8FAD5BD9CB469FA16570867728950E", "zF8FAD5B-D9CB-469F-A165-70867728950E"} {
+		if o, ok := r.Owner(id); ok {
+			t.Errorf("Owner(%s) = %q, want none for an id that is not a UUID", id, o)
+		}
+	}
+	if err := r.SendPrompt(context.Background(), "ses_x", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if got := methods(opencode.Fake); !slices.Equal(got, []string{"SendPrompt:ses_x"}) || len(claude.Calls) != 0 {
+		t.Fatalf("opencode=%v claude=%v, want the prompt at opencode only", got, methods(claude.Fake))
+	}
+
+	r2 := provider.NewRouter([]provider.Member{{Name: "claude", P: fake.New()}, {Name: "b", P: fake.New()}},
+		provider.RouterOptions{})
+	if o, ok := r2.Owner("ses_x"); ok {
+		t.Errorf("Owner(ses_x) = %q without opencode configured, want none", o)
+	}
+	if o, ok := r2.Owner(uuidID); !ok || o != "claude" {
+		t.Errorf("Owner(uuid) = %q, %v; want claude", o, ok)
+	}
+}
+
+func TestDerivedOwnerYieldsToListing(t *testing.T) {
+	claude, opencode := quiet{fake.New()}, quiet{fake.New()}
+	opencode.AddSession(provider.Session{ID: uuidID})
+	r := provider.NewRouter([]provider.Member{{Name: "claude", P: claude}, {Name: "opencode", P: opencode}},
+		provider.RouterOptions{})
+	connect(t, r)
+	if o, ok := r.Owner(uuidID); !ok || o != "opencode" {
+		t.Fatalf("Owner(uuid) = %q, %v; want the listing's opencode", o, ok)
+	}
+	if err := r.SendPrompt(context.Background(), uuidID, "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if len(claude.Calls) != 0 {
+		t.Fatalf("claude calls = %v, want none", methods(claude.Fake))
+	}
+}
+
+func TestCollidingIdStaysRefused(t *testing.T) {
+	claude, opencode := quiet{fake.New()}, quiet{fake.New()}
+	claude.AddSession(provider.Session{ID: uuidID})
+	opencode.AddSession(provider.Session{ID: uuidID})
+	r := provider.NewRouter([]provider.Member{{Name: "claude", P: claude}, {Name: "opencode", P: opencode}},
+		provider.RouterOptions{})
+	connect(t, r)
+	if o, ok := r.Owner(uuidID); ok {
+		t.Fatalf("Owner(uuid) = %q, want none for a colliding id", o)
+	}
+	if err := r.SendPrompt(context.Background(), uuidID, "hi"); !errors.Is(err, provider.ErrSessionCollision) {
+		t.Fatalf("SendPrompt err = %v, want ErrSessionCollision", err)
 	}
 }
