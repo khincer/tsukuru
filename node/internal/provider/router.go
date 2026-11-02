@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"time"
 )
 
 // ErrSessionCollision is returned (wrapped) for a session id that two members reported:
@@ -24,9 +25,43 @@ type Member struct {
 	P    Provider
 }
 
-// RouterOptions configures a Router. A nil Log discards.
+// RouterOptions configures a Router. A nil Log discards; a zero Retry is 30 s; a nil
+// After uses time.AfterFunc; a nil OnAvailable does nothing.
 type RouterOptions struct {
 	Log *slog.Logger
+	// Retry is how long after a failed Connect a member is tried again.
+	Retry time.Duration
+	// After schedules f after d; tests inject one they fire by hand.
+	After func(d time.Duration, f func()) Stopper
+	// OnAvailable is called once each time a member becomes available, in its own
+	// goroutine, once the member's events are being forwarded. No Router lock is held.
+	OnAvailable func(name string)
+}
+
+// Stopper cancels a scheduled callback; *time.Timer is one.
+type Stopper interface{ Stop() bool }
+
+// Status is a member's connection state. Reason is fixed text, never the member's error.
+type Status struct {
+	Name    string `json:"name"`
+	State   string `json:"status"` // "available" or "unavailable"
+	Reason  string `json:"reason,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
+// Unavailable reasons.
+const (
+	reasonUnreachable  = "not reachable"
+	reasonUnsupported  = "not supported on this system"
+	reasonDisconnected = "disconnected"
+)
+
+// conn is a member's connection state, guarded by Router.mu.
+type conn struct {
+	up     bool
+	reason string  // why it is unavailable; "" while up
+	logged string  // the reason last logged, so a repeated failure is not logged again
+	retry  Stopper // the scheduled retry, if any
 }
 
 // owned is who a session belongs to. A seeded owner comes from the event log and yields
@@ -39,23 +74,48 @@ type owned struct {
 // Router is a Provider over several members: session calls go to the member that owns
 // the session, listings are the union over the members.
 type Router struct {
-	members []Member // fixed at construction; read without the lock
-	log     *slog.Logger
+	members     []Member // fixed at construction; read without the lock
+	log         *slog.Logger
+	retry       time.Duration
+	after       func(time.Duration, func()) Stopper
+	onAvailable func(string)
 
-	// mu guards owner and colliding. It is never held while a member is called.
+	// mu guards owner, colliding, conns, connected and closing. It is never held while a
+	// member is called or an event is sent.
 	mu        sync.Mutex
 	owner     map[string]owned
 	colliding map[string]bool
+	conns     map[string]*conn
+	connected bool
+	closing   bool // ctx is done: no attempt starts, no retry is scheduled
+
+	// Set by Connect before any attempt starts.
+	ctx context.Context
+	out chan Event
+	wg  sync.WaitGroup // attempts and forwarders; out closes after them
 }
 
-// NewRouter returns a Router over members, in that order.
+// NewRouter returns a Router over members, in that order. Every member is unavailable
+// until Connect connects it.
 func NewRouter(members []Member, opts RouterOptions) *Router {
-	log := opts.Log
-	if log == nil {
-		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	r := &Router{members: slices.Clone(members), log: opts.Log, retry: opts.Retry, after: opts.After,
+		onAvailable: opts.OnAvailable, owner: map[string]owned{}, colliding: map[string]bool{}, conns: map[string]*conn{}}
+	if r.log == nil {
+		r.log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Router{members: slices.Clone(members), log: log,
-		owner: map[string]owned{}, colliding: map[string]bool{}}
+	if r.retry <= 0 {
+		r.retry = 30 * time.Second
+	}
+	if r.after == nil {
+		r.after = func(d time.Duration, f func()) Stopper { return time.AfterFunc(d, f) }
+	}
+	if r.onAvailable == nil {
+		r.onAvailable = func(string) {}
+	}
+	for _, m := range r.members {
+		r.conns[m.Name] = &conn{reason: reasonUnreachable}
+	}
+	return r
 }
 
 var _ Provider = (*Router)(nil)
@@ -100,9 +160,28 @@ func (r *Router) Owner(sessionID string) (string, bool) {
 	return o.member, ok
 }
 
-// available reports whether member name can take calls. Every member can until
-// connection state exists.
-func (r *Router) available(string) bool { return true }
+// available reports whether member name is connected.
+func (r *Router) available(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.conns[name]
+	return ok && c.up
+}
+
+// Statuses reports every member's connection state in construction order.
+func (r *Router) Statuses() []Status {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]Status, 0, len(r.members))
+	for _, m := range r.members {
+		s := Status{Name: m.Name, State: "unavailable", Reason: r.conns[m.Name].reason}
+		if r.conns[m.Name].up {
+			s.State = "available"
+		}
+		out = append(out, s)
+	}
+	return out
+}
 
 // Member returns the named member when it is available.
 func (r *Router) Member(name string) (Provider, bool) {
@@ -169,9 +248,116 @@ func (r *Router) Capabilities() Capabilities {
 	return c
 }
 
-// Connect is not implemented yet.
-func (r *Router) Connect(context.Context) (<-chan Event, error) {
-	return nil, errors.New("provider: router Connect not implemented")
+// Connect connects every member once, concurrently, and returns once each had its
+// attempt; a member that failed is retried every Retry until ctx is done, and one whose
+// stream closes while ctx is live is marked disconnected and not retried. A member's
+// failure never fails Connect. The returned stream merges the members' events, each
+// tagged with its member and claiming its session; it closes once ctx is done and every
+// member's stream has closed.
+func (r *Router) Connect(ctx context.Context) (<-chan Event, error) {
+	r.mu.Lock()
+	if r.connected {
+		r.mu.Unlock()
+		return nil, errors.New("provider: router already connected")
+	}
+	r.connected = true
+	r.ctx, r.out = ctx, make(chan Event)
+	r.mu.Unlock()
+
+	var first sync.WaitGroup
+	for _, m := range r.members {
+		first.Go(func() { r.attempt(m) })
+	}
+	first.Wait()
+
+	go func() {
+		<-ctx.Done()
+		r.mu.Lock()
+		r.closing = true
+		for _, c := range r.conns {
+			if c.retry != nil {
+				c.retry.Stop()
+				c.retry = nil
+			}
+		}
+		r.mu.Unlock()
+		r.wg.Wait() // no attempt can start once closing is set, so Wait races no Add
+		close(r.out)
+	}()
+	return r.out, nil
+}
+
+// attempt connects m once: on success it starts m's forwarder and calls OnAvailable; on
+// failure it marks m unavailable and schedules the next attempt.
+func (r *Router) attempt(m Member) {
+	r.mu.Lock()
+	if r.closing || r.ctx.Err() != nil {
+		r.mu.Unlock()
+		return
+	}
+	r.wg.Add(1)
+	r.conns[m.Name].retry = nil
+	r.mu.Unlock()
+
+	ch, err := m.P.Connect(r.ctx)
+	if err != nil {
+		reason := reasonUnreachable
+		if errors.Is(err, errors.ErrUnsupported) {
+			reason = reasonUnsupported
+		}
+		r.down(m.Name, reason)
+		r.mu.Lock()
+		if !r.closing {
+			r.conns[m.Name].retry = r.after(r.retry, func() { r.attempt(m) })
+		}
+		r.mu.Unlock()
+		r.wg.Done()
+		return
+	}
+	r.mu.Lock()
+	c := r.conns[m.Name]
+	c.up, c.reason, c.logged = true, "", ""
+	r.mu.Unlock()
+	go r.forward(m.Name, ch)
+	go r.onAvailable(m.Name)
+}
+
+// down marks member name unavailable for reason, logging only a change of reason. The
+// line is fixed text: a member's error may carry a URL or a path.
+func (r *Router) down(name, reason string) {
+	r.mu.Lock()
+	c := r.conns[name]
+	c.up, c.reason = false, reason
+	changed := c.logged != reason
+	c.logged = reason
+	r.mu.Unlock()
+	if changed {
+		r.log.Warn("provider unavailable", "provider", name, "reason", reason)
+	}
+}
+
+// forward copies member name's events to the merged stream, tagged and claimed, until
+// the member's stream closes. Once ctx is done, events are drained rather than sent, so
+// a consumer that stopped reading cannot hold the stream open. It holds no lock while
+// sending.
+func (r *Router) forward(name string, ch <-chan Event) {
+	defer r.wg.Done()
+	for ev := range ch {
+		ev.Provider = name
+		if ev.SessionID != "" {
+			r.claim(ev.SessionID, name) // a colliding id is still forwarded: only routing is refused
+		}
+		select {
+		case r.out <- ev:
+		case <-r.ctx.Done():
+			for range ch {
+			}
+			return
+		}
+	}
+	if r.ctx.Err() == nil {
+		r.down(name, reasonDisconnected)
+	}
 }
 
 func (r *Router) ReplyPermission(ctx context.Context, sessionID, permissionID string, rep Reply) error {
