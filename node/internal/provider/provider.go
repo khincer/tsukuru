@@ -83,9 +83,8 @@ type Session struct {
 	Directory string `json:"directory"`
 	Title     string `json:"title"`
 	Updated   int64  `json:"updated"`
-	// Provider is the member name, set by the Router, never by an adapter. omitempty
-	// until the API contract lists the field.
-	Provider string `json:"provider,omitempty"`
+	// Provider is the member name, set by the Router, never by an adapter.
+	Provider string `json:"provider"`
 }
 
 // Usage is what a provider reports a session has consumed. A field the provider did not

@@ -38,7 +38,7 @@ operation it asks for. `fake` answers without a real agent; drop
 with `$env:NAME = 'value'` before the command rather than with the POSIX prefix.
 
 Supported OpenCode versions: 1.x >= 1.18.33, < 2.0.0 and 2.x >= 2.0.29, < 3.0.0. Anything
-else is refused at startup, and the error names both ranges.
+else is refused: OpenCode is then listed unavailable and the Node runs without it.
 
 To run against OpenCode 2.x, start `opencode serve` with `OPENCODE_SERVER_PASSWORD` set and
 give the Node the same value in `TSUKURU_OPENCODE_PASSWORD` (2.x prints no password when the
@@ -57,7 +57,7 @@ reads or stores Claude credential files. It only reads the session transcripts u
 is drawn here; check Anthropic's current terms for your use.
 
 Supported Claude Code versions: `>= 2.1.310, < 3.0.0` (verified on 2.1.312). Anything else
-is refused at startup with one message, and the Node exits 1 before it binds.
+is refused: Claude is then listed unavailable and the Node runs without it.
 
 The Claude Code provider is Windows-only for now: the Node owns the agent's whole process
 tree with a Windows Job Object, the only implementation, so on any other OS it refuses to
@@ -66,7 +66,7 @@ cross-platform.
 
 | Variable | Meaning |
 |---|---|
-| `TSUKURU_PROVIDER` | `claude` selects this provider (`opencode` is the default, `fake` is the demo). Any other value exits 2. |
+| `TSUKURU_PROVIDER` | unset runs every available provider (`claude`, `opencode`); set to one name to run only that one; `fake` is the demo. Any other value exits 2. |
 | `TSUKURU_CLAUDE_BIN` | The `claude` executable; default is the `claude` found on `PATH`. It must be the native executable: a `.cmd` or `.bat` file, such as npm's `claude.cmd` shim, is refused. |
 | `TSUKURU_CLAUDE_PERMISSION_MODE` | `default` or `acceptEdits` (unset means `default`, which asks for every decision). Anything else, including `bypassPermissions`, exits 2 before the store opens. Read only when the provider is `claude`. |
 | `CLAUDE_CONFIG_DIR` | Where Claude keeps its config and transcripts; default `~/.claude`. |

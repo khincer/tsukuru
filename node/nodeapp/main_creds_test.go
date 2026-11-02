@@ -321,7 +321,8 @@ func TestSecretsStayOffLogsEventsAndErrors(t *testing.T) {
 	errs.WriteString(wrong + bad + used + unauth + badTok)
 
 	// Give the log rows to scan, then pin the head: an exchange appends nothing.
-	if c, _ := call(t, "POST", api1+"/sessions/s1/prompt", cred, `{"text":"hi"}`); c != 202 {
+	sessions(t, base, cred)
+	if c, _ := call(t, "POST", api1+"/sessions/ses_demo/prompt", cred, `{"text":"hi"}`); c != 202 {
 		t.Fatalf("prompt: %d", c)
 	}
 	eventually(t, func() bool { return headSeq(t, path) > 0 })

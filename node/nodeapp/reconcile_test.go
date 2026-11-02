@@ -18,7 +18,7 @@ import (
 )
 
 // ghost writes one permission.asked row with no reply and no command into path: the card a
-// Node that died left behind.
+// Node that died left behind. It is the fake's row, so the Router knows whose it is.
 func ghost(t *testing.T, path, session, pid string) {
 	t.Helper()
 	st, err := events.Open(path)
@@ -31,7 +31,7 @@ func ghost(t *testing.T, path, session, pid string) {
 		t.Fatal(err)
 	}
 	if _, err := st.Append(context.Background(), nil, events.Event{TS: time.Now().UTC().Format(time.RFC3339Nano),
-		Type: "provider.permission.asked", SessionID: session, Payload: b}); err != nil {
+		Type: "provider.permission.asked", SessionID: session, Provider: "fake", Payload: b}); err != nil {
 		t.Fatal(err)
 	}
 }

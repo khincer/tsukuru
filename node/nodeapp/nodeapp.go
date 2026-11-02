@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"tsukuru/node/internal/api"
@@ -42,10 +43,33 @@ var heartbeatEvery = 5 * time.Second
 // version is the build version, set with -ldflags "-X tsukuru/node/nodeapp.version=1.2.3".
 var version = "dev"
 
-// newProvider builds the provider TSUKURU_PROVIDER selects. It is a variable so a
-// test can substitute one that observes the startup order.
-var newProvider = func() (provider.Provider, error) {
-	switch config.Provider() {
+// routerRetry is how long after a failed Connect a provider is tried again. It is a
+// variable so a test can shorten it.
+var routerRetry = 30 * time.Second
+
+// newProvider builds a Router over the providers config.Providers names, in that order,
+// with opts. It is a variable so a test can substitute members that observe the startup
+// order. Its error is only ever invalid configuration: a provider that cannot connect is
+// the Router's business, not a refusal.
+var newProvider = func(opts provider.RouterOptions) (*provider.Router, error) {
+	names, err := config.Providers()
+	if err != nil {
+		return nil, err
+	}
+	members := make([]provider.Member, 0, len(names))
+	for _, name := range names {
+		p, err := newMember(name)
+		if err != nil {
+			return nil, err
+		}
+		members = append(members, provider.Member{Name: name, P: p})
+	}
+	return provider.NewRouter(members, opts), nil
+}
+
+// newMember builds the one provider called name.
+func newMember(name string) (provider.Provider, error) {
+	switch name {
 	case "fake":
 		f := fake.New()
 		// One session, so a fresh client opens onto something instead of an empty list.
@@ -62,6 +86,12 @@ var newProvider = func() (provider.Provider, error) {
 		return claude.New(claude.Config{PermissionMode: mode}), nil
 	}
 	return opencode.New(opencode.NewConfig(config.OpenCodeURL(), config.OpenCodePassword()))
+}
+
+// lateRecovery is what a member that comes up after startup is recovered with.
+type lateRecovery struct {
+	ctx context.Context
+	svc *commands.Service
 }
 
 // newService builds the command service. It is a variable for the same reason newProvider
@@ -280,26 +310,37 @@ func Run(ctx context.Context, o Options) int {
 		}
 		webTree = webFS(web)
 	}
-	// An unknown provider name is refused here, before the store opens: it used to run OpenCode.
-	providerName, err := config.CheckProvider()
-	if err != nil {
-		return refuse(err)
-	}
-	// What /node/config reports of the provider's settings: only the selected provider's.
-	var claudeMode, openCodeURL string
-	switch providerName {
-	case "claude":
-		if claudeMode, err = config.ClaudePermissionMode(); err != nil {
-			return refuse(err)
+	// newProvider refuses an unknown provider name and a bad claude permission mode here,
+	// before the store opens. The Router is built before the service, so a member that comes
+	// up later reaches the service through late, which is set once the service exists.
+	var late atomic.Pointer[lateRecovery]
+	p, err := newProvider(provider.RouterOptions{Log: log, Retry: routerRetry, OnAvailable: func(name string) {
+		// Before the service exists the startup RunRecovery and ReconcileApprovals cover the
+		// member; once shutdown began there is nothing left to recover into.
+		l := late.Load()
+		if l == nil || l.ctx.Err() != nil {
+			return
 		}
-	case "opencode":
-		openCodeURL = config.OpenCodeURL() // api serves its origin only
-	}
-	// newProvider validates the claude permission mode (and only for claude), so a bad value
-	// is refused here too, before the store opens.
-	p, err := newProvider()
+		if err := l.svc.RecoverMember(l.ctx, name); err != nil {
+			log.Error("recovery", "provider", name) // fixed text: the error can carry the provider's URL
+		}
+	}})
 	if err != nil {
 		return refuse(err)
+	}
+	// What /node/config reports of the providers' settings: each configured member's own.
+	var members []string
+	var claudeMode, openCodeURL string
+	for _, s := range p.Statuses() {
+		members = append(members, s.Name)
+		switch s.Name {
+		case "claude":
+			if claudeMode, err = config.ClaudePermissionMode(); err != nil {
+				return refuse(err)
+			}
+		case "opencode":
+			openCodeURL = config.OpenCodeURL() // api serves its origin only
+		}
 	}
 
 	// 2. The store.
@@ -374,16 +415,35 @@ func Run(ctx context.Context, o Options) int {
 		}
 	}
 
-	// 4. Connect and reconcile BEFORE listening: an unreachable OpenCode leaves nothing
-	// bound and prints no token, and no client ever sees an unrecovered log.
-	ch, err := p.Connect(root)
+	// 4. Seed, connect and reconcile BEFORE listening: no client ever sees an unrecovered
+	// log. The log's owners are seeded first, so recovery knows whose each row is before any
+	// member reports. Connect never fails for a provider that is down: that one is logged
+	// once by the Router and retried in the background, and the Node starts without it.
+	owners, err := st.SessionProviders(root)
 	if err != nil {
 		if code, ok := lost(); ok {
 			return code
 		}
-		return fail("provider", err)
+		return fail("session providers", err)
+	}
+	p.Seed(owners)
+	ch, err := p.Connect(root)
+	if err != nil { // only a second Connect fails, never a provider that is down
+		return fail("connect", err)
+	}
+	if code, ok := lost(); ok {
+		return code
+	}
+	// /node names the first provider that came up now, or none.
+	var providerName string
+	if up := p.Available(); len(up) > 0 {
+		providerName = up[0]
 	}
 	svc := newService(st, p, creds)
+	// From here a member that comes up late is recovered and reconciled on its own, even one
+	// that comes up while the startup pass below runs. One that came up during Connect may be
+	// recovered twice: both passes take the service's lock and are idempotent.
+	late.Store(&lateRecovery{ctx: root, svc: svc})
 	// Recovery trouble caused by the provider must not hold the Node hostage: the stranded
 	// command is left exactly as it is and the next start retries it, so this is logged and
 	// startup continues. RecoveryTimeout is left zero, which is its 10s default — the same
@@ -416,7 +476,8 @@ func Run(ctx context.Context, o Options) int {
 	go func() { runErr <- svc.Run(root, ch) }()
 	h := api.New(api.Config{Port: l.Addr().(*net.TCPAddr).Port, Token: tok, ExtraOrigins: origins, PublicOrigin: public, Web: webTree, Log: log,
 		NodeID: nodeID, Version: nodeVersion, StartedAt: startedAt, ProviderName: providerName, Creds: creds,
-		ListenAddr: l.Addr().String(), WebEmbedded: o.Web != nil, ClaudePermissionMode: claudeMode, OpenCodeURL: openCodeURL}, svc, st, p)
+		ListenAddr: l.Addr().String(), WebEmbedded: o.Web != nil, Members: members, ClaudePermissionMode: claudeMode,
+		OpenCodeURL: openCodeURL}, svc, st, p)
 	srv := newHTTPServer(h, root)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()

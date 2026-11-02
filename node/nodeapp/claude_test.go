@@ -19,8 +19,6 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-const claudeRefusal = "Claude Code version not supported; Tsukuru needs >= 2.1.310, < 3.0.0 (check TSUKURU_CLAUDE_BIN)"
-
 // stubBin activates the ccstub for children of this test and returns the binary to name in
 // TSUKURU_CLAUDE_BIN (this test binary) and the stub's log path.
 func stubBin(t *testing.T, sc ccstub.Script) (bin, log string) {
@@ -102,54 +100,41 @@ func TestRunClaudeSelectedReportsNonDurableOnNode(t *testing.T) {
 	}
 }
 
-// A version outside the range is a Connect refusal: exit 1 before anything binds, with the one
-// refusal text, no token and no pairing line, and without the version it rejected.
-func TestRunClaudeVersionRefusalExit1BeforeBind(t *testing.T) {
+// A version outside the range is a Connect refusal: the Node still binds and serves, with
+// claude listed unavailable under a fixed reason, and never logs the version it rejected.
+func TestRunClaudeVersionRefusalStillServes(t *testing.T) {
 	bin, _ := stubBin(t, ccstub.Script{Version: "2.1.309 (Claude Code)"})
-	addr := freeAddr(t)
-	n := start(t, claudeEnv(t, bin, map[string]string{"TSUKURU_ADDR": addr}))
-	if code := n.exit(); code != 1 {
-		t.Fatalf("exit %d, want 1; stderr:\n%s", code, n.out)
+	n := start(t, claudeEnv(t, bin, nil))
+	if got := providerStates(t, n); got["claude"] != "unavailable/not reachable" {
+		t.Errorf("providers = %v, want claude unavailable", got)
 	}
 	out := n.out.String()
-	if !strings.Contains(out, claudeRefusal) {
-		t.Errorf("the refusal text is missing:\n%s", out)
+	if !strings.Contains(out, `msg="provider unavailable" provider=claude`) {
+		t.Errorf("the unavailable line is missing:\n%s", out)
 	}
-	for _, bad := range []string{"2.1.309", "tsukuru: open", "tsukuru: pair", "#code=", fixedToken} {
+	for _, bad := range []string{"2.1.309", fixedToken} {
 		if strings.Contains(out, bad) {
 			t.Errorf("output contains %q:\n%s", bad, out)
 		}
-	}
-	if !refused(addr) {
-		t.Error("something listens on the chosen port")
 	}
 }
 
 // A .cmd shim is refused before any process is started: the stub's log is never created, so not
-// even the version probe ran. The text names npm's shim and never the path it was given.
+// even the version probe ran. The Node still serves without claude and never logs the path.
 func TestRunClaudeShimRefusedBeforeSpawn(t *testing.T) {
 	_, log := stubBin(t, ccstub.Script{})
 	dir := t.TempDir()
 	shim := filepath.Join(dir, "claude.CMD")
-	addr := freeAddr(t)
-	n := start(t, claudeEnv(t, shim, map[string]string{"TSUKURU_ADDR": addr}))
-	if code := n.exit(); code != 1 {
-		t.Fatalf("exit %d, want 1; stderr:\n%s", code, n.out)
+	n := start(t, claudeEnv(t, shim, nil))
+	if got := providerStates(t, n); got["claude"] != "unavailable/not reachable" {
+		t.Errorf("providers = %v, want claude unavailable", got)
 	}
 	out := n.out.String()
-	if !strings.Contains(out, "claude.cmd") || strings.Contains(out, dir) {
-		t.Errorf("the refusal must name npm's claude.cmd and no path:\n%s", out)
-	}
-	for _, bad := range []string{"tsukuru: open", "tsukuru: pair", "#code=", fixedToken} {
-		if strings.Contains(out, bad) {
-			t.Errorf("output contains %q:\n%s", bad, out)
-		}
+	if strings.Contains(out, dir) || strings.Contains(out, fixedToken) {
+		t.Errorf("the output names the path or the token:\n%s", out)
 	}
 	if _, err := os.Stat(log); err == nil {
 		t.Error("the stub ran: a shim must be refused before any spawn")
-	}
-	if !refused(addr) {
-		t.Error("something listens on the chosen port")
 	}
 }
 
@@ -177,6 +162,7 @@ func TestClaudeBinOverrideSpawnsStub(t *testing.T) {
 	}
 	n := start(t, claudeEnv(t, bin, map[string]string{"CLAUDE_CONFIG_DIR": cfg, "TSUKURU_CLAUDE_PERMISSION_MODE": "acceptEdits"}))
 	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	sessions(t, base, tok) // a client lists before it prompts: the listing tells the Node whose the session is
 	if code, body := call(t, "POST", base+"/api/v1/sessions/"+sid+"/prompt", tok, `{"text":"hello stub"}`); code != 202 {
 		t.Fatalf("POST prompt: %d %s", code, body)
 	}

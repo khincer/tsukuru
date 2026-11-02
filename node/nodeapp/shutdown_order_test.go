@@ -81,6 +81,7 @@ func TestShutdownTimeoutKeepsStoreOpenAndLeaseHeld(t *testing.T) {
 		<-release // a provider call that outlives the shutdown budget
 		return nil, nil
 	}
+	f.AddSession(provider.Session{ID: "s1"})
 	swapProvider(t, func() (provider.Provider, error) { return f, nil })
 	dir, err := os.MkdirTemp("", "tsukuru-keepstore")
 	if err != nil {
@@ -90,6 +91,7 @@ func TestShutdownTimeoutKeepsStoreOpenAndLeaseHeld(t *testing.T) {
 	path := filepath.Join(dir, "t.db")
 	n := start(t, map[string]string{"TSUKURU_DB_PATH": path})
 	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	sessions(t, base, tok)
 	call(t, "POST", base+"/api/v1/sessions/s1/prompt", tok, `{"text":"hi"}`)
 	eventually(t, func() bool { return len(approvals(t, base, tok)) == 1 })
 	db := rawDB(t, path)

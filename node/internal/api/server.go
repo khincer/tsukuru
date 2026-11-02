@@ -40,15 +40,16 @@ type Config struct {
 	// What GET /node reports: the persisted node id, the build version and the process start.
 	NodeID, Version string
 	StartedAt       time.Time
-	ProviderName    string // the active provider's name; its capabilities are read from the provider itself
+	ProviderName    string // the first provider available at startup, or ""; capabilities are read from the provider itself
 
 	// What GET /node/config reports beyond what it derives from the fields above. None of
 	// these is ever rendered by String, GoString or LogValue, and OpenCodeURL is served as
 	// its origin only (it is the one that could carry a credential).
-	ListenAddr           string // the bound loopback address
-	WebEmbedded          bool   // Web is the embedder's FS, not TSUKURU_WEB_DIR
-	ClaudePermissionMode string // reported only when ProviderName is claude
-	OpenCodeURL          string // reported, as an origin, only when ProviderName is opencode
+	ListenAddr           string   // the bound loopback address
+	WebEmbedded          bool     // Web is the embedder's FS, not TSUKURU_WEB_DIR
+	Members              []string // the configured provider names, available or not
+	ClaudePermissionMode string   // reported only when claude is one of Members
+	OpenCodeURL          string   // reported, as an origin, only when opencode is one of Members
 
 	// Creds adds per-device credentials to the static token; nil accepts the static token only.
 	// It is never rendered by String, GoString or LogValue.

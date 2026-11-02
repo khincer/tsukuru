@@ -34,15 +34,27 @@ func TestNodeConfigEndpoint(t *testing.T) {
 	}{
 		"opencode, public URL, web dir": {func(c *Config) {
 			c.ProviderName, c.OpenCodeURL, c.ClaudePermissionMode = "opencode", "http://127.0.0.1:4096", "acceptEdits"
+			c.Members = []string{"opencode"}
 			c.PublicOrigin, c.Web = "https://box.ts.net", fstest.MapFS{"index.html": {Data: []byte("x")}}
 		}, `{"listen_addr":"127.0.0.1:7878","public_url":"https://box.ts.net","allowed_origins":["http://app.example:5173"],"static_token":true,"web_client":"directory","claude_permission_mode":null,"opencode_url":"http://127.0.0.1:4096"}`},
 		"claude, embedded web": {func(c *Config) {
 			c.ProviderName, c.ClaudePermissionMode, c.OpenCodeURL = "claude", "acceptEdits", "http://127.0.0.1:4096"
+			c.Members = []string{"claude"}
 			c.Web, c.WebEmbedded = fstest.MapFS{"index.html": {Data: []byte("x")}}, true
 		}, `{"listen_addr":"127.0.0.1:7878","public_url":null,"allowed_origins":["http://app.example:5173"],"static_token":true,"web_client":"embedded","claude_permission_mode":"acceptEdits","opencode_url":null}`},
 		"fake, no web, no extra origins": {func(c *Config) {
 			c.ExtraOrigins, c.ClaudePermissionMode, c.OpenCodeURL = nil, "default", "http://127.0.0.1:4096"
+			c.Members = []string{"fake"}
 		}, `{"listen_addr":"127.0.0.1:7878","public_url":null,"allowed_origins":[],"static_token":true,"web_client":"none","claude_permission_mode":null,"opencode_url":null}`},
+		// Each configured member's setting is reported, whichever of them came up first.
+		"claude and opencode, opencode first available": {func(c *Config) {
+			c.ProviderName, c.ClaudePermissionMode, c.OpenCodeURL = "opencode", "acceptEdits", "http://127.0.0.1:4096"
+			c.Members = []string{"claude", "opencode"}
+		}, `{"listen_addr":"127.0.0.1:7878","public_url":null,"allowed_origins":["http://app.example:5173"],"static_token":true,"web_client":"none","claude_permission_mode":"acceptEdits","opencode_url":"http://127.0.0.1:4096"}`},
+		"claude and opencode, none available": {func(c *Config) {
+			c.ProviderName, c.ClaudePermissionMode, c.OpenCodeURL = "", "default", "http://127.0.0.1:4096"
+			c.Members = []string{"claude", "opencode"}
+		}, `{"listen_addr":"127.0.0.1:7878","public_url":null,"allowed_origins":["http://app.example:5173"],"static_token":true,"web_client":"none","claude_permission_mode":"default","opencode_url":"http://127.0.0.1:4096"}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := configRig(t, tc.mut)
@@ -96,7 +108,7 @@ func TestNodeConfigOpenCodeURLIsReducedToItsOrigin(t *testing.T) {
 		"":                         nil,
 	} {
 		g := configRig(t, func(c *Config) {
-			c.ProviderName, c.OpenCodeURL = "opencode", raw
+			c.ProviderName, c.OpenCodeURL, c.Members = "opencode", raw, []string{"opencode"}
 			c.Log = slog.New(slog.NewTextHandler(&logs, nil))
 		})
 		rec := g.call("GET", "/node/config", "")
@@ -116,7 +128,9 @@ func TestNodeConfigOpenCodeURLIsReducedToItsOrigin(t *testing.T) {
 }
 
 func TestNodeConfigAuthAndHost(t *testing.T) {
-	g := configRig(t, func(c *Config) { c.ProviderName, c.OpenCodeURL = "opencode", "http://127.0.0.1:4096" })
+	g := configRig(t, func(c *Config) {
+		c.ProviderName, c.OpenCodeURL, c.Members = "opencode", "http://127.0.0.1:4096", []string{"opencode"}
+	})
 	for _, kv := range [][]string{{"Authorization", ""}, {"Authorization", "Bearer wrong"}} {
 		rec := g.call("GET", "/node/config", "", kv...)
 		g.wantErr(rec, 401, "unauthorized")

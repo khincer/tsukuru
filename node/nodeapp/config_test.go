@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,9 +20,20 @@ import (
 func TestRunEffectiveConfigNeverCarriesASecret(t *testing.T) {
 	const sentinel = "S3NT1NELs3cr3t"
 	token := sentinel + "_0123456789abcdefghijklmnop" // passes the TSUKURU_TOKEN format
-	for _, prov := range []string{"opencode", "claude", "fake"} {
-		t.Run(prov, func(t *testing.T) {
-			swapProvider(t, func() (provider.Provider, error) { return fake.New(), nil })
+	for _, prov := range []string{"opencode", "claude", "fake", ""} {
+		t.Run("["+prov+"]", func(t *testing.T) {
+			// Fakes named like the members TSUKURU_PROVIDER selects (both when unset).
+			names := []string{prov}
+			if prov == "" {
+				names = []string{"claude", "opencode"}
+			}
+			swapMembers(t, func() ([]provider.Member, error) {
+				var ms []provider.Member
+				for _, name := range names {
+					ms = append(ms, provider.Member{Name: name, P: fake.New()})
+				}
+				return ms, nil
+			})
 			db := filepath.Join(t.TempDir(), "dbdir-marker", "tsukuru.db")
 			n := start(t, map[string]string{
 				"TSUKURU_PROVIDER":               prov,
@@ -66,10 +78,10 @@ func TestRunEffectiveConfigNeverCarriesASecret(t *testing.T) {
 			}
 			_, port, _ := net.SplitHostPort(strings.TrimPrefix(base, "http://"))
 			wantURL, wantMode := any(nil), any(nil)
-			switch prov {
-			case "opencode":
+			if slices.Contains(names, "opencode") {
 				wantURL = "http://127.0.0.1:4096"
-			case "claude":
+			}
+			if slices.Contains(names, "claude") {
 				wantMode = "acceptEdits"
 			}
 			if len(m) != 7 || m["listen_addr"] != "127.0.0.1:"+port || m["static_token"] != true || m["web_client"] != "none" ||

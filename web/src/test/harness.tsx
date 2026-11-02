@@ -90,6 +90,7 @@ export const one = (
   directory: 'src/web',
   title: 'i18n work',
   updated: 0,
+  provider: 'fake',
   ...over,
   // the fixture takes plain strings so the call sites read as data; the schema is a narrower union
   status: (over.status ?? 'idle') as Session['status'],

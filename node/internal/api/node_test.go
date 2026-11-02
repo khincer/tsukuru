@@ -159,12 +159,16 @@ func TestNodeInfoMissingProviderFailsResponseValidation(t *testing.T) {
 	if err := schematest.Valid(t, "NodeInfo", []byte(full)); err != nil {
 		t.Errorf("a complete NodeInfo was refused: %v", err)
 	}
+	// A Node with no provider available at startup names none.
+	none := `{` + base + `,"provider":{"name":"","capabilities":{` + caps + `,"usage":true}}}`
+	if err := schematest.Valid(t, "NodeInfo", []byte(none)); err != nil {
+		t.Errorf("a NodeInfo naming no provider was refused: %v", err)
+	}
 	for name, bad := range map[string]string{
 		"missing capability": `{` + base + `,"provider":{"name":"fake","capabilities":{"start_session":false}}}`,
 		"missing usage":      `{` + base + `,"provider":{"name":"fake","capabilities":{` + caps + `}}}`,
 		"extra capability":   `{` + base + `,"provider":{"name":"fake","capabilities":{` + caps + `,"usage":true,"x":true}}}`,
 		"extra provider key": `{` + base + `,"provider":{"name":"fake","version":"1","capabilities":{` + caps + `,"usage":true}}}`,
-		"empty name":         `{` + base + `,"provider":{"name":"","capabilities":{` + caps + `,"usage":true}}}`,
 	} {
 		if schematest.Valid(t, "NodeInfo", []byte(bad)) == nil {
 			t.Errorf("%s: NodeInfo accepted it", name)

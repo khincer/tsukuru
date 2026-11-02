@@ -151,7 +151,7 @@ describe('reducer snapshot/stream overlap', () => {
     const s0 = reducer(initialState, { type: 'events', events: upto10 })
     const res: SessionsResponse = {
       as_of_seq: 10,
-      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, status: 'busy' }],
+      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, provider: 'fake', status: 'busy' }],
     }
     const s1 = reducer(s0, { type: 'sessions', res })
     const s2 = reducer(s1, {
@@ -183,7 +183,7 @@ describe('reducer status merge', () => {
   it('keeps snapshot status when a later event has a lower seq', () => {
     const res: SessionsResponse = {
       as_of_seq: 100,
-      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, status: 'idle' }],
+      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, provider: 'fake', status: 'idle' }],
     }
     const s0 = reducer(initialState, { type: 'sessions', res })
     const s1 = reducer(s0, { type: 'events', events: [mk.status(50, 's1', 'busy')] })
@@ -195,15 +195,15 @@ describe('reducer status merge', () => {
     const s0 = reducer(initialState, { type: 'events', events: [mk.status(10, 's1', 'busy')] })
     const older: SessionsResponse = {
       as_of_seq: 8,
-      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, status: 'idle' }],
+      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, provider: 'fake', status: 'idle' }],
     }
     const same: SessionsResponse = {
       as_of_seq: 10,
-      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, status: 'idle' }],
+      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, provider: 'fake', status: 'idle' }],
     }
     const newer: SessionsResponse = {
       as_of_seq: 11,
-      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, status: 'idle' }],
+      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, provider: 'fake', status: 'idle' }],
     }
 
     expect(reducer(s0, { type: 'sessions', res: older }).status.s1!).toEqual({ value: 'busy', seq: 10 })
@@ -217,7 +217,7 @@ describe('reducer sessions action', () => {
     const s0 = reducer(initialState, { type: 'events', events: [mk.status(5, 's1', 'busy')] })
     const res: SessionsResponse = {
       as_of_seq: 3,
-      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, status: 'idle' }],
+      sessions: [{ id: 's1', project_id: 'p', directory: 'd', title: 't', updated: 0, provider: 'fake', status: 'idle' }],
     }
     const s1 = reducer(s0, { type: 'sessions', res })
 

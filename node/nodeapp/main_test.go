@@ -253,10 +253,30 @@ func refused(addr string) bool {
 	return err != nil
 }
 
+// swapProvider makes f's provider the Node's only member, named "fake" like the provider
+// the environment selects.
 func swapProvider(t *testing.T, f func() (provider.Provider, error)) {
 	t.Helper()
+	swapMembers(t, func() ([]provider.Member, error) {
+		p, err := f()
+		if err != nil {
+			return nil, err
+		}
+		return []provider.Member{{Name: "fake", P: p}}, nil
+	})
+}
+
+// swapMembers makes f's members the Node's Router, built with the options Run passes.
+func swapMembers(t *testing.T, f func() ([]provider.Member, error)) {
+	t.Helper()
 	old := newProvider
-	newProvider = f
+	newProvider = func(opts provider.RouterOptions) (*provider.Router, error) {
+		ms, err := f()
+		if err != nil {
+			return nil, err
+		}
+		return provider.NewRouter(ms, opts), nil
+	}
 	t.Cleanup(func() { newProvider = old })
 }
 
@@ -286,13 +306,15 @@ func TestRunFake(t *testing.T) {
 	if code, _ := call(t, "GET", api+"/approvals", tok, ""); code != 200 {
 		t.Errorf("token: status %d, want 200", code)
 	}
-	// The Service is wired: a prompt makes the fake ask, Run ingests it, the API lists it.
-	if code, _ := call(t, "POST", api+"/sessions/s1/prompt", tok, `{"text":"hi"}`); code != 202 {
+	// The Service is wired: a prompt makes the fake ask, Run ingests it, the API lists it. The
+	// session is listed first, as a client does: the listing tells the Node whose it is.
+	sessions(t, base, tok)
+	if code, _ := call(t, "POST", api+"/sessions/ses_demo/prompt", tok, `{"text":"hi"}`); code != 202 {
 		t.Fatalf("prompt: status %d, want 202", code)
 	}
 	eventually(t, func() bool { return len(approvals(t, base, tok)) == 1 })
-	if ids := approvals(t, base, tok); ids[0] != "s1" {
-		t.Errorf("approval session %q, want s1", ids[0])
+	if ids := approvals(t, base, tok); ids[0] != "ses_demo" {
+		t.Errorf("approval session %q, want ses_demo", ids[0])
 	}
 	if c := strings.Count(n.out.String(), tok); c != 0 {
 		t.Errorf("token appears %d times on stderr, want 0 (a token is never printed)", c)
@@ -559,7 +581,7 @@ func TestRunServesWeb(t *testing.T) {
 // to open. It is seeded once, at provider construction: an Ask for the very same id must
 // not grow the list, or every request would carry a new duplicate.
 func TestRunSeedsDemoSession(t *testing.T) {
-	want := provider.Session{ID: "ses_demo", ProjectID: "fake", Directory: ".", Title: "demo"}
+	want := provider.Session{ID: "ses_demo", ProjectID: "fake", Directory: ".", Title: "demo", Provider: "fake"}
 	n := start(t, nil)
 	base, tok, _ := strings.Cut(n.url(), "/#token=")
 
@@ -768,52 +790,44 @@ func TestRunOpenCodeBadURLExit2(t *testing.T) {
 	}
 }
 
-func TestRunOpenCodeDownFailsFast(t *testing.T) {
-	addr := freeAddr(t)
-	n := start(t, map[string]string{
-		"TSUKURU_PROVIDER": "opencode", "TSUKURU_ADDR": addr, "TSUKURU_OPENCODE_URL": "http://" + freeAddr(t),
-	})
-	if code := n.exit(); code != 1 {
-		t.Fatalf("exit %d, want 1; stderr:\n%s", code, n.out)
+// An OpenCode that is not listening no longer stops the Node: it binds and serves, lists
+// opencode unavailable, and never logs the address it could not reach.
+func TestRunOpenCodeDownStillServes(t *testing.T) {
+	ocAddr := freeAddr(t)
+	n := start(t, map[string]string{"TSUKURU_PROVIDER": "opencode", "TSUKURU_OPENCODE_URL": "http://" + ocAddr})
+	if got := providerStates(t, n); got["opencode"] != "unavailable/not reachable" {
+		t.Errorf("providers = %v, want opencode unavailable", got)
 	}
-	if s := n.out.String(); strings.Contains(s, "#token=") || urlRe.MatchString(s) {
-		t.Errorf("a URL or token was printed:\n%s", s)
-	}
-	if !refused(addr) {
-		t.Error("something listens on the chosen port")
+	if s := n.out.String(); strings.Contains(s, ocAddr) || strings.Contains(s, fixedToken) {
+		t.Errorf("the address or the token was printed:\n%s", s)
 	}
 }
 
-// A real OpenCode adapter against a server outside both supported ranges must fail the
-// version gate at startup: exit 1, the gate error naming both ranges in the log, nothing
-// bound, no URL, token or password printed.
-func TestRunRefusedProviderExits1(t *testing.T) {
+// A real OpenCode adapter against a server outside both supported ranges is refused by the
+// version gate: the Node still serves with opencode unavailable, and its log carries the
+// fixed line only, never the URL or the password.
+func TestRunRefusedProviderIsUnavailable(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"healthy":true,"version":"3.0.0"}`))
 	}))
 	defer srv.Close()
-	swapProvider(t, func() (provider.Provider, error) {
-		return opencode.New(opencode.NewConfig(srv.URL, "s3cret"))
+	swapMembers(t, func() ([]provider.Member, error) {
+		p, err := opencode.New(opencode.NewConfig(srv.URL, "s3cret"))
+		return []provider.Member{{Name: "opencode", P: p}}, err
 	})
-	addr := freeAddr(t)
-	n := start(t, map[string]string{"TSUKURU_ADDR": addr})
-	if code := n.exit(); code != 1 {
-		t.Fatalf("exit %d, want 1; stderr:\n%s", code, n.out)
+	n := start(t, nil)
+	if got := providerStates(t, n); got["opencode"] != "unavailable/not reachable" {
+		t.Errorf("providers = %v, want opencode unavailable", got)
 	}
 	out := n.out.String()
-	for _, want := range []string{"msg=provider", ">= 1.18.33, < 2.0.0", ">= 2.0.29, < 3.0.0"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("output lacks %q:\n%s", want, out)
-		}
+	if !strings.Contains(out, `msg="provider unavailable" provider=opencode reason="not reachable"`) {
+		t.Errorf("the unavailable line is missing:\n%s", out)
 	}
-	for _, bad := range []string{"tsukuru: open", "tsukuru: pair", "#code=", "token=", "s3cret"} {
+	for _, bad := range []string{strings.TrimPrefix(srv.URL, "http://"), "s3cret", "3.0.0"} {
 		if strings.Contains(out, bad) {
 			t.Errorf("output contains %q:\n%s", bad, out)
 		}
-	}
-	if !refused(addr) {
-		t.Error("something listens on the chosen port")
 	}
 }
 
@@ -868,6 +882,13 @@ func TestRunConnectBeforeListen(t *testing.T) {
 // is impossible.
 func stranded(t *testing.T, path, session, pid, cmdID string) {
 	t.Helper()
+	strandedFor(t, path, "fake", session, pid, cmdID)
+}
+
+// strandedFor is stranded with every row tagged as member prov's, the way the Node writes
+// them: the Router seeds the session's owner from the log, so recovery knows whose it is.
+func strandedFor(t *testing.T, path, prov, session, pid, cmdID string) {
+	t.Helper()
 	st, err := events.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -881,7 +902,7 @@ func stranded(t *testing.T, path, session, pid, cmdID string) {
 			t.Fatal(err)
 		}
 	}
-	put(events.Event{TS: ts, Type: "provider.permission.asked", SessionID: session,
+	put(events.Event{TS: ts, Type: "provider.permission.asked", SessionID: session, Provider: prov,
 		Payload: []byte(`{"session_id":"` + session + `","permission_id":"` + pid + `"}`)})
 	for _, state := range []string{"REQUESTED", "ACCEPTED", "DISPATCHED"} {
 		b, err := json.Marshal(map[string]any{"command_id": cmdID, "kind": "reply_permission",
@@ -889,7 +910,7 @@ func stranded(t *testing.T, path, session, pid, cmdID string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		put(events.Event{TS: ts, Type: "command.transitioned", SessionID: session, CorrelationID: cmdID, Payload: b})
+		put(events.Event{TS: ts, Type: "command.transitioned", SessionID: session, CorrelationID: cmdID, Provider: prov, Payload: b})
 	}
 }
 
@@ -1262,18 +1283,19 @@ func TestRunListenFailsExit1(t *testing.T) {
 	}
 }
 
-// closedStream is a provider whose event stream ends while the node is still running.
-type closedStream struct{ *fake.Fake }
-
-func (closedStream) Connect(context.Context) (<-chan provider.Event, error) {
-	ch := make(chan provider.Event)
-	close(ch)
-	return ch, nil
-}
-
+// TestRunServiceExitIsFatal: Service.Run stops early only when the store fails, and that
+// stops the Node. A provider whose stream ends no longer can: the Router marks it
+// disconnected and keeps the merged stream open. A trigger makes the next event's write fail.
 func TestRunServiceExitIsFatal(t *testing.T) {
-	swapProvider(t, func() (provider.Provider, error) { return closedStream{fake.New()}, nil })
-	n := start(t, nil)
+	f := fake.New()
+	swapProvider(t, func() (provider.Provider, error) { return f, nil })
+	path := dbFile(t)
+	n := start(t, map[string]string{"TSUKURU_DB_PATH": path})
+	n.open()
+	if _, err := rawDB(t, path).Exec(`CREATE TRIGGER refuse BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	f.Ask("s1", "p1")
 	if code := n.exit(); code != 1 {
 		t.Errorf("exit %d when Service.Run returned before shutdown, want 1", code)
 	}
@@ -1322,6 +1344,7 @@ func TestRunShutdownTimeoutExits1(t *testing.T) {
 		<-release // a provider call that outlives the shutdown budget
 		return nil, nil
 	}
+	f.AddSession(provider.Session{ID: "s1"})
 	swapProvider(t, func() (provider.Provider, error) { return f, nil })
 	db, err := os.MkdirTemp("", "tsukuru-shutdown")
 	if err != nil {
@@ -1331,6 +1354,7 @@ func TestRunShutdownTimeoutExits1(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(db) })
 	n := start(t, map[string]string{"TSUKURU_DB_PATH": filepath.Join(db, "t.db")})
 	base, tok, _ := strings.Cut(n.url(), "/#token=")
+	sessions(t, base, tok)
 	call(t, "POST", base+"/api/v1/sessions/s1/prompt", tok, `{"text":"hi"}`)
 	eventually(t, func() bool { return len(approvals(t, base, tok)) == 1 })
 	go call2(base+"/api/v1/approvals/p-1/reply", tok)
@@ -1973,5 +1997,123 @@ func TestRunNodeReportsTheProviderName(t *testing.T) {
 	caps, _ := p["capabilities"].(map[string]any)
 	if p["name"] != "fake" || len(caps) != 6 || caps["usage"] != true || caps["permissions_durable"] != true {
 		t.Errorf("provider = %v", m["provider"])
+	}
+}
+
+// providerStates reads GET /providers from a running Node as name -> "status/reason".
+func providerStates(t *testing.T, n *node) map[string]string {
+	t.Helper()
+	base := strings.TrimSuffix(n.open(), "/")
+	code, body := call(t, "GET", base+"/api/v1/providers", n.tok, "")
+	var r struct {
+		Providers []struct{ Name, Status, Reason string }
+	}
+	if code != 200 || json.Unmarshal([]byte(body), &r) != nil {
+		t.Fatalf("GET /providers: %d %q", code, body)
+	}
+	out := map[string]string{}
+	for _, p := range r.Providers {
+		out[p.Name] = p.Status + "/" + p.Reason
+	}
+	return out
+}
+
+// TestRunStartsWithNoProvider: with TSUKURU_PROVIDER unset and neither provider there, the
+// Node still binds and serves, reports both unavailable, and exits only when cancelled.
+func TestRunStartsWithNoProvider(t *testing.T) {
+	ocAddr := freeAddr(t)
+	n := start(t, map[string]string{
+		"TSUKURU_PROVIDER": "", "TSUKURU_CLAUDE_BIN": filepath.Join(t.TempDir(), "no-claude.exe"),
+		"CLAUDE_CONFIG_DIR": t.TempDir(), "TSUKURU_OPENCODE_URL": "http://" + ocAddr,
+	})
+	n.open()
+	got := providerStates(t, n)
+	if len(got) != 2 || !strings.HasPrefix(got["claude"], "unavailable/") || got["opencode"] != "unavailable/not reachable" {
+		t.Errorf("providers = %v, want claude and opencode both unavailable", got)
+	}
+	select {
+	case <-n.done:
+		t.Fatalf("run returned %d before it was cancelled; stderr:\n%s", n.code, n.out)
+	default:
+	}
+	out := n.out.String()
+	if strings.Count(out, `msg="provider unavailable"`) != 2 || strings.Contains(out, ocAddr) {
+		t.Errorf("want one fixed line per unavailable provider and no address:\n%s", out)
+	}
+	n.cancel()
+	if code := n.exit(); code != 0 {
+		t.Errorf("exit %d after cancel, want 0; stderr:\n%s", code, n.out)
+	}
+}
+
+// unreachable is a member whose Connect always fails, the way a provider that is not
+// running does.
+type unreachable struct{ *fake.Fake }
+
+func (unreachable) Connect(context.Context) (<-chan provider.Event, error) {
+	return nil, errors.New("connection refused")
+}
+
+// TestNodeProviderIsFirstAvailable: /node names the first member that came up at startup,
+// not the first one configured, and /providers lists both in their configured order.
+func TestNodeProviderIsFirstAvailable(t *testing.T) {
+	swapMembers(t, func() ([]provider.Member, error) {
+		return []provider.Member{{Name: "a", P: unreachable{fake.New()}}, {Name: "b", P: fake.New()}}, nil
+	})
+	n := start(t, nil)
+	p, _ := nodeInfo(t, n)["provider"].(map[string]any)
+	if p["name"] != "b" {
+		t.Errorf("/node provider = %v, want b", p["name"])
+	}
+	if got := providerStates(t, n); len(got) != 2 || got["a"] != "unavailable/not reachable" || got["b"] != "available/" {
+		t.Errorf("providers = %v", got)
+	}
+}
+
+// TestLateMemberIsRecovered: a provider that is down at startup and comes up on a later
+// retry gets its stranded command recovered then, without a restart.
+func TestLateMemberIsRecovered(t *testing.T) {
+	old := routerRetry
+	routerRetry = 50 * time.Millisecond
+	t.Cleanup(func() { routerRetry = old })
+	stub := ocstub.New("s3cret")
+	defer stub.Close()
+	stub.SetHealthy(false)
+	db := filepath.Join(t.TempDir(), "tsukuru.db")
+	strandedFor(t, db, "opencode", "s1", "p1", "cmd-1")
+	n := start(t, map[string]string{
+		"TSUKURU_PROVIDER": "opencode", "TSUKURU_OPENCODE_URL": stub.URL(), "TSUKURU_OPENCODE_PASSWORD": "s3cret",
+		"TSUKURU_DB_PATH": db,
+	})
+	if got := providerStates(t, n); got["opencode"] != "unavailable/not reachable" {
+		t.Fatalf("providers = %v, want opencode unavailable at startup", got)
+	}
+	base := strings.TrimSuffix(n.open(), "/")
+	lines := func() []string {
+		code, body := call(t, "GET", base+"/api/v1/events?from_seq=0", n.tok, "")
+		if code != 200 {
+			t.Fatalf("GET /events: %d %q", code, body)
+		}
+		return eventLines(t, body)
+	}
+	if got := lines(); len(got) != 4 {
+		t.Fatalf("recovered while the provider was down: %v", got)
+	}
+	stub.SetHealthy(true)
+	want := []string{
+		"provider.permission.asked",
+		"cmd-1 command.transitioned:REQUESTED",
+		"cmd-1 command.transitioned:ACCEPTED",
+		"cmd-1 command.transitioned:DISPATCHED",
+		"cmd-1 command.transitioned:ACKNOWLEDGED",
+		"cmd-1 command.transitioned:EXECUTING",
+		"cmd-1 command.transitioned:SUCCEEDED",
+	}
+	n.eventually(func() bool { return slices.Equal(lines(), want) })
+	if got := providerStates(t, n); got["opencode"] != "available/" {
+		t.Errorf("providers = %v, want opencode available", got)
+	}
+	if strings.Contains(n.out.String(), "s3cret") {
+		t.Errorf("the password reached the log:\n%s", n.out)
 	}
 }

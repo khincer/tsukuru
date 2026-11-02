@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,6 +65,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "GET", prefix+"/ws", h.ws)
 	route(m, "GET", prefix+"/approvals", h.approvals)
 	route(m, "POST", prefix+"/approvals/{permission_id}/reply", h.reply)
+	route(m, "GET", prefix+"/providers", h.providers)
 	route(m, "GET", prefix+"/sessions", h.sessions)
 	route(m, "GET", prefix+"/sessions/{session_id}/commands", h.sessionCommands)
 	route(m, "GET", prefix+"/sessions/{session_id}/messages", h.messages)
@@ -133,12 +135,12 @@ func nodeConfigOf(c Config) nodeConfig {
 			nc.WebClient = "embedded"
 		}
 	}
-	switch c.ProviderName {
-	case "claude":
-		if c.ClaudePermissionMode != "" {
-			nc.ClaudePermissionMode = &c.ClaudePermissionMode
-		}
-	case "opencode":
+	// Every configured provider's setting, not only the first available one's: which of them
+	// came up first must not hide the other's.
+	if slices.Contains(c.Members, "claude") && c.ClaudePermissionMode != "" {
+		nc.ClaudePermissionMode = &c.ClaudePermissionMode
+	}
+	if slices.Contains(c.Members, "opencode") {
 		nc.OpenCodeURL = originOf(c.OpenCodeURL)
 	}
 	return nc
@@ -453,6 +455,21 @@ func (h *handlers) reply(w http.ResponseWriter, r *http.Request) {
 		State     string `json:"state"`
 		Reason    string `json:"reason,omitempty"`
 	}{id, p.State, p.Reason})
+}
+
+// statuser is what GET /providers reads; the Router is one.
+type statuser interface{ Statuses() []provider.Status }
+
+// providers reports every configured provider's connection state in its configured order.
+// A provider that is not a Router has no members to report, so the list is empty.
+func (h *handlers) providers(w http.ResponseWriter, r *http.Request) {
+	out := []provider.Status{}
+	if s, ok := h.p.(statuser); ok {
+		out = append(out, s.Statuses()...)
+	}
+	writeJSON(w, 200, struct {
+		Providers []provider.Status `json:"providers"`
+	}{out})
 }
 
 func (h *handlers) sessions(w http.ResponseWriter, r *http.Request) {

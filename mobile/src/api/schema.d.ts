@@ -41,6 +41,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every configured provider with its connection state, in configured order
+         * @description A provider that is down is listed as unavailable with a fixed reason, never its error, and is retried in the background; the Node runs without it until it comes up.
+         */
+        get: operations["listProviders"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions": {
         parameters: {
             query?: never;
@@ -444,6 +464,10 @@ export interface components {
             version: string;
             /** Format: date-time */
             started_at: string;
+            /**
+             * @deprecated
+             * @description The first provider available at startup; use GET /api/v1/providers for every one
+             */
             provider: components["schemas"]["ProviderInfo"];
         };
         /** @description The Node's effective configuration. Carries no secret, credential or filesystem path. */
@@ -462,18 +486,32 @@ export interface components {
              */
             web_client: "embedded" | "directory" | "none";
             /**
-             * @description The Claude permission mode; null unless the provider is claude
+             * @description The Claude permission mode; null unless claude is a configured provider
              * @enum {string|null}
              */
             claude_permission_mode: "default" | "acceptEdits" | null;
-            /** @description The OpenCode server as scheme://host only; null unless the provider is opencode */
+            /** @description The OpenCode server as scheme://host only; null unless opencode is a configured provider */
             opencode_url: string | null;
         };
         /** @description The agent provider this Node runs. Carries no credential, path or backend version. */
         ProviderInfo: {
-            /** @description The provider name, e.g. fake, opencode or claude */
+            /** @description The provider name, e.g. fake, opencode or claude; empty when none was available at startup */
             name: string;
             capabilities: components["schemas"]["Capabilities"];
+        };
+        /** @description One configured provider's connection state. Carries no error, credential, URL or path. */
+        ProviderStatus: {
+            /** @description The provider name, e.g. opencode or claude */
+            name: string;
+            /** @enum {string} */
+            status: "available" | "unavailable";
+            /** @description Why it is unavailable, as fixed text; absent while available */
+            reason?: string;
+            /** @description The provider's version */
+            version?: string;
+        };
+        ProvidersResponse: {
+            providers: components["schemas"]["ProviderStatus"][];
         };
         /** @description What the provider can do; the Node reads these to choose its recovery rule */
         Capabilities: {
@@ -536,6 +574,8 @@ export interface components {
             directory: string;
             title: string;
             updated: number;
+            /** @description The provider the session belongs to */
+            provider: string;
             /** @enum {string} */
             status: "busy" | "idle" | "unknown";
         };
@@ -642,6 +682,8 @@ export interface components {
             session_id?: string;
             correlation_id?: string;
             causation_id?: number;
+            /** @description The provider the row belongs to; absent when none */
+            provider?: string;
             payload: Record<string, unknown>;
         };
         EventCommandTransitioned: {
@@ -859,6 +901,29 @@ export interface operations {
             413: components["responses"]["Error"];
             415: components["responses"]["Error"];
             422: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    listProviders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The providers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvidersResponse"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
             500: components["responses"]["Error"];
         };
     };
