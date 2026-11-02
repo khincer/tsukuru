@@ -32,8 +32,9 @@ for a revocable credential it keeps in `localStorage`, so a reload lands straigh
 back in the app, and **Sign out** in the bar revokes that credential on the Node.
 An expired or killed code shows the client's generic `LINK_USED` notice: print a
 new pair line and open it. Then pick `ses_demo`, send a prompt, and Approve the
-operation it asks for. `fake` answers without a real agent; drop
-`TSUKURU_PROVIDER` to drive OpenCode instead. Node as `web/package.json`
+operation it asks for. `fake` answers without a real agent; unset
+`TSUKURU_PROVIDER` to run every available provider (Claude Code and OpenCode), or set
+it to one name to run only that one. Node as `web/package.json`
 `engines` asks (22.22.2+, 24.15+ or 26+), and in PowerShell set the two variables
 with `$env:NAME = 'value'` before the command rather than with the POSIX prefix.
 
@@ -48,7 +49,8 @@ variable is set). With a missing or wrong password OpenCode is listed unavailabl
 
 ## Claude Code
 
-`TSUKURU_PROVIDER=claude` drives Claude Code instead of OpenCode. The Node drives your
+The Node drives Claude Code whenever `claude` is among the providers it runs, which it is
+by default; `TSUKURU_PROVIDER=claude` runs only Claude Code. The Node drives your
 own locally installed, logged-in Claude Code CLI, on your own machine, for your own use:
 it starts `claude` itself, one process per active session, and talks to it over its
 stream-json protocol. Anthropic does not allow third-party products to offer claude.ai
@@ -71,7 +73,7 @@ cross-platform.
 |---|---|
 | `TSUKURU_PROVIDER` | unset runs every available provider (`claude`, `opencode`); set to one name to run only that one; `fake` is the demo. Any other value exits 2. |
 | `TSUKURU_CLAUDE_BIN` | The `claude` executable; default is the `claude` found on `PATH`. It must be the native executable: a `.cmd` or `.bat` file, such as npm's `claude.cmd` shim, is refused: Claude is then listed unavailable with the reason "not supported on this system". |
-| `TSUKURU_CLAUDE_PERMISSION_MODE` | `default` or `acceptEdits` (unset means `default`, which asks for every decision). Anything else, including `bypassPermissions`, exits 2 before the store opens. Read only when the provider is `claude`. |
+| `TSUKURU_CLAUDE_PERMISSION_MODE` | `default` or `acceptEdits` (unset means `default`, which asks for every decision). Anything else, including `bypassPermissions`, exits 2 before the store opens. Read and validated whenever `claude` is among the providers (the default), so an invalid value exits 2 even if you only use OpenCode; set `TSUKURU_PROVIDER=opencode` to skip Claude. |
 | `CLAUDE_CONFIG_DIR` | Where Claude keeps its config and transcripts; default `~/.claude`. |
 
 What to expect:

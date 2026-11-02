@@ -507,7 +507,7 @@ export interface components {
             status: "available" | "unavailable";
             /** @description Why it is unavailable, as fixed text, never the provider's error: not reachable, not supported on this system, unsupported version, credential rejected or disconnected; absent while available */
             reason?: string;
-            /** @description The provider's version */
+            /** @description The provider's version, when known */
             version?: string;
         };
         ProvidersResponse: {
