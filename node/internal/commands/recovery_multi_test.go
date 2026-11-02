@@ -376,3 +376,43 @@ func TestRecoverMemberWhileRunning(t *testing.T) {
 	}
 	wantTrail(t, m.st, pb, Requested, Accepted, Dispatched, Failed)
 }
+
+// A member whose recovery failed is not reconciled: the stranded DISPATCHED command keeps its
+// approval card, exactly as nodeapp skips ReconcileApprovals after a failed RunRecovery.
+func TestRecoverMemberSkipsReconcileAfterFailedRecovery(t *testing.T) {
+	boom := errors.New("a's status endpoint is down")
+	m := newMulti(t, false)
+	pa := m.strand(t, nil, "sa", "pa", "a", Requested, Accepted, Dispatched) // a does not list pa
+	m.a.SessionStatusMapErr = boom
+	if err := m.svc.RecoverMember(ctx, "a"); !errors.Is(err, boom) {
+		t.Fatalf("RecoverMember = %v, want the recovery error", err)
+	}
+	wantTrail(t, m.st, pa, Requested, Accepted, Dispatched)
+	if rows := rowsOf(t, m.st, "provider.permission.replied"); len(rows) != 0 {
+		t.Fatalf("reconcile expired %d approvals after a failed recovery", len(rows))
+	}
+	if got := pendingIDs(t, m.st); !reflect.DeepEqual(got, []string{"pa"}) {
+		t.Fatalf("pending = %v, want [pa]", got)
+	}
+}
+
+// A command whose rows predate provider tagging takes the provider of the event that advances it.
+func TestIngestTagsUntaggedCommandWithEventProvider(t *testing.T) {
+	m := newMulti(t, false)
+	id := m.strand(t, nil, "sb", "pb", "", Requested, Accepted, Dispatched, Acknowledged)
+	head, _ := m.st.Head(ctx)
+	if err := m.svc.Ingest(ctx, provider.Event{Type: provider.SessionStatus, SessionID: "sb", Provider: "b",
+		Raw: []byte(`{"status":{"type":"idle"}}`)}); err != nil {
+		t.Fatal(err)
+	}
+	wantTrail(t, m.st, id, Requested, Accepted, Dispatched, Acknowledged, Executing, Succeeded)
+	evs, err := m.st.ReadN(ctx, head, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Provider != "b" {
+			t.Errorf("seq %d %s provider %q, want b", e.Seq, e.Type, e.Provider)
+		}
+	}
+}

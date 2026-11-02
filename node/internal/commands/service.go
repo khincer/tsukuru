@@ -294,6 +294,9 @@ func (s *Service) Ingest(ctx context.Context, ev provider.Event) error {
 		return err
 	}
 	for _, c := range cs { // every row for this event, bridge rows included, cites its row e
+		// A command whose rows predate provider tagging takes the provider of the event that
+		// advances it: its session's provider is now known.
+		c.provider = cmp.Or(c.provider, ev.Provider)
 		if err := s.advance(ctx, tx, c, ev, e); err != nil {
 			return err
 		}
@@ -429,7 +432,7 @@ func (s *Service) RunRecovery(ctx context.Context) error {
 // OnAvailable), so it may run while Run is ingesting: it takes mu like every writer, and
 // ingests nothing and never waits on the event stream while holding it, so it cannot
 // deadlock with Ingest. It does nothing and returns nil when the provider has no members or
-// name is not available now. Both steps run even if the first fails; the errors are joined.
+// name is not available now. A failed recovery returns its error without reconciling.
 func (s *Service) RecoverMember(ctx context.Context, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -437,7 +440,13 @@ func (s *Service) RecoverMember(ctx context.Context, name string) error {
 	if !ok {
 		return nil
 	}
-	return errors.Join(s.forMember(ctx, m, name, s.recoverWith), s.forMember(ctx, m, name, s.reconcileWith))
+	// Reconcile only after a clean recovery, the rule nodeapp applies at startup: a command a
+	// failed recovery left DISPATCHED keeps its permission pending, and expiring it would take
+	// the approval card away while the command stays open.
+	if err := s.forMember(ctx, m, name, s.recoverWith); err != nil {
+		return err
+	}
+	return s.forMember(ctx, m, name, s.reconcileWith)
 }
 
 // forMember runs run over the rows member name owns, against that member alone, and
