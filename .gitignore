@@ -3,4 +3,5 @@
 .atl
 *.exe
 .codegraph/
+.superpowers/
 *.syso
