@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,16 +42,14 @@ type orderProbe struct {
 	addr  string
 	mu    sync.Mutex
 	calls []string
-	bound atomic.Bool
+	bound []bool
 }
 
 func (o *orderProbe) note(name string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.calls = append(o.calls, name)
-	if !refused(o.addr) {
-		o.bound.Store(true)
-	}
+	o.bound = append(o.bound, !refused(o.addr))
 }
 
 func (o *orderProbe) Connect(ctx context.Context) (<-chan provider.Event, error) {
@@ -92,13 +89,20 @@ func TestRunStartupOrderConnectRecoveryReconcileListen(t *testing.T) {
 		t.Fatalf("GET /events: %d %q", code, body)
 	}
 	o.mu.Lock()
-	got := slices.Clone(o.calls)
+	got, bound := slices.Clone(o.calls), slices.Clone(o.bound)
 	o.mu.Unlock()
+	// The fake connects during the first Connect pass, so the Router's OnAvailable may also run
+	// RecoverMember once the late hook is installed. Startup recovery already left nothing
+	// stranded, so that pass adds only its reconcile query, at any time: it is idempotent and
+	// takes the service lock, so only the startup sequence before it is held to an order.
 	want := []string{"connect", "unresolved", "status", "errors", "unresolved"}
-	if !slices.Equal(got, want) {
+	if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
 		t.Fatalf("provider calls during startup:\n got %v\nwant %v (connect, recovery's three queries, the reconcile's)", got, want)
 	}
-	if o.bound.Load() {
+	if late := got[len(want):]; len(late) > 1 || (len(late) == 1 && late[0] != "unresolved") {
+		t.Fatalf("calls after startup: %v, want at most the late pass's one reconcile query", late)
+	}
+	if slices.Contains(bound[:len(want)], true) {
 		t.Error("the port was bound while startup was still talking to the provider")
 	}
 	if rows := eventLines(t, body); !slices.Contains(rows, "provider.permission.replied") {
