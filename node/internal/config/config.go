@@ -51,6 +51,20 @@ func CheckProvider() (string, error) {
 	return "", fmt.Errorf("TSUKURU_PROVIDER %q is not supported; use one of: %s", name, strings.Join(providers, ", "))
 }
 
+// Providers returns the providers the Node runs: every real one (claude, opencode) when
+// TSUKURU_PROVIDER is unset, only the named one when it is set. The fake is never part of
+// the default set. An unsupported value is the same error CheckProvider returns.
+func Providers() ([]string, error) {
+	if os.Getenv("TSUKURU_PROVIDER") == "" {
+		return []string{"claude", "opencode"}, nil
+	}
+	name, err := CheckProvider()
+	if err != nil {
+		return nil, err
+	}
+	return []string{name}, nil
+}
+
 // claudeModes are the TSUKURU_CLAUDE_PERMISSION_MODE values the Node accepts. Anything that
 // skips the human (bypassPermissions, dontAsk, auto, plan) is deliberately absent.
 var claudeModes = []string{"default", "acceptEdits"}

@@ -238,6 +238,39 @@ func TestCheckProvider(t *testing.T) {
 	}
 }
 
+func TestProvidersUnsetMeansAll(t *testing.T) {
+	t.Setenv("TSUKURU_PROVIDER", "")
+	got, err := Providers()
+	if err != nil || !slices.Equal(got, []string{"claude", "opencode"}) {
+		t.Errorf("Providers() = %v, %v; want [claude opencode]", got, err)
+	}
+}
+
+func TestProvidersSetMeansOnly(t *testing.T) {
+	for _, name := range []string{"opencode", "fake", "claude"} {
+		t.Setenv("TSUKURU_PROVIDER", name)
+		got, err := Providers()
+		if err != nil || !slices.Equal(got, []string{name}) {
+			t.Errorf("Providers(%q) = %v, %v; want [%s]", name, got, err, name)
+		}
+	}
+}
+
+func TestProvidersRejectsUnknown(t *testing.T) {
+	for _, in := range []string{"Claude", "codex"} {
+		t.Setenv("TSUKURU_PROVIDER", in)
+		_, err := Providers()
+		if err == nil {
+			t.Fatalf("Providers(%q) accepted it", in)
+		}
+		for _, w := range []string{"TSUKURU_PROVIDER", "opencode", "fake", "claude"} {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("the error for %q does not name %q: %v", in, w, err)
+			}
+		}
+	}
+}
+
 func TestClaudePermissionMode(t *testing.T) {
 	for in, want := range map[string]string{"": "default", "default": "default", "acceptEdits": "acceptEdits"} {
 		t.Setenv("TSUKURU_CLAUDE_PERMISSION_MODE", in)
