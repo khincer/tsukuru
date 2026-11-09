@@ -37,12 +37,14 @@ type V2 struct {
 	usage   map[string]seededUsage // cost and tokens per session; absent = zeros
 	errs    map[string]string      // error of that idle message, "" = none
 	runs    map[string]int         // runs Finish ended per session; the n-th makes a new idle message id
+	dirs    map[string]string      // location.directory a session was created in; absent = /stub
+	failNew int                    // status POST /api/session answers with, 0 = none
 	subs    map[chan string]struct{}
 }
 
 // NewV2 starts a v2 stub. An empty password disables auth.
 func NewV2(password string) *V2 {
-	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, outcome: map[string]string{}, usage: map[string]seededUsage{}, errs: map[string]string{}, runs: map[string]int{}, clash: map[string]bool{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
+	s := &V2{done: make(chan struct{}), pending: map[string]string{}, history: map[string]int{}, outcome: map[string]string{}, usage: map[string]seededUsage{}, errs: map[string]string{}, runs: map[string]int{}, dirs: map[string]string{}, clash: map[string]bool{}, active: map[string]bool{}, subs: map[chan string]struct{}{}}
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/info", s.info)
 	api.HandleFunc("GET /api/session", s.listSessions)
@@ -146,10 +148,14 @@ type seededUsage struct {
 // session is the Session.Info the stub serves for id (mu held).
 func (s *V2) session(id string) map[string]any {
 	u := s.usage[id]
+	dir := s.dirs[id]
+	if dir == "" {
+		dir = "/stub"
+	}
 	return map[string]any{"id": id, "projectID": "prj_stub", "title": "Session " + id, "cost": u.cost,
 		"tokens":   map[string]any{"input": u.input, "output": u.output, "reasoning": u.reasoning, "cache": map[string]int{"read": u.cacheRead, "write": u.cacheWrite}},
 		"time":     map[string]int{"created": 1, "updated": 2},
-		"location": map[string]string{"directory": "/stub"}}
+		"location": map[string]string{"directory": dir}}
 }
 
 func (s *V2) listSessions(w http.ResponseWriter, r *http.Request) {
@@ -177,17 +183,35 @@ func (s *V2) getSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"data": info})
 }
 
+// createSession answers session.create: a new listed session, in body.location.directory when
+// one is given (served back as its location), else in /stub.
 func (s *V2) createSession(w http.ResponseWriter, r *http.Request) {
-	var body json.RawMessage
+	var body struct {
+		Location *struct {
+			Directory string `json:"directory"`
+		} `json:"location"`
+	}
 	json.NewDecoder(r.Body).Decode(&body)
 	s.mu.Lock()
+	if s.failNew != 0 {
+		code := s.failNew
+		s.mu.Unlock()
+		writeJSON(w, code, map[string]string{"_tag": "StubFailure"})
+		return
+	}
 	s.seq++
 	id := "ses_" + strconv.Itoa(s.seq)
 	s.know(id)
+	if body.Location != nil && body.Location.Directory != "" {
+		s.dirs[id] = body.Location.Directory
+	}
 	info := s.session(id)
 	s.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"data": info})
 }
+
+// FailCreate makes POST /api/session answer status; 0 restores it.
+func (s *V2) FailCreate(status int) { s.mu.Lock(); s.failNew = status; s.mu.Unlock() }
 
 func (s *V2) listActive(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()

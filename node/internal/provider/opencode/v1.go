@@ -62,8 +62,8 @@ func (v1) usage(context.Context, string) (*provider.Usage, error) {
 	return nil, fmt.Errorf("opencode: usage: %w", errors.ErrUnsupported)
 }
 
-func (v v1) createSession(ctx context.Context, rules []Rule) (string, error) {
-	return v.CreateSession(ctx, rules)
+func (v v1) createSession(ctx context.Context, dir string, rules []Rule) (string, error) {
+	return v.CreateSession(ctx, dir, rules)
 }
 
 // lastError is the error of the last message when it is an assistant message with a

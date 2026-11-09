@@ -16,7 +16,7 @@ func TestCapabilitiesConstantBeforeConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := provider.Capabilities{PermissionsDurable: true, Transcripts: true}
+	want := provider.Capabilities{StartSession: true, PermissionsDurable: true, Transcripts: true}
 	if got := a.Capabilities(); got != want {
 		t.Fatalf("Capabilities() before Connect = %+v, want %+v", got, want)
 	}
@@ -31,7 +31,7 @@ func TestCapabilitiesQueuedPromptsV2True(t *testing.T) {
 	if _, err := a.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	want := provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true, Usage: true}
+	want := provider.Capabilities{StartSession: true, PermissionsDurable: true, Transcripts: true, QueuedPrompts: true, Usage: true}
 	if got := a.Capabilities(); got != want {
 		t.Fatalf("Capabilities() after v2 Connect = %+v, want %+v", got, want)
 	}
@@ -46,7 +46,7 @@ func TestCapabilitiesQueuedPromptsV1False(t *testing.T) {
 	if _, err := a.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	want := provider.Capabilities{PermissionsDurable: true, Transcripts: true}
+	want := provider.Capabilities{StartSession: true, PermissionsDurable: true, Transcripts: true}
 	if got := a.Capabilities(); got != want {
 		t.Fatalf("Capabilities() after v1 Connect = %+v, want %+v", got, want)
 	}
@@ -62,7 +62,7 @@ func TestCapabilitiesNoIO(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := a.Capabilities(); !got.PermissionsDurable || !got.Transcripts || got.StartSession || got.AlwaysReply {
+			if got := a.Capabilities(); !got.PermissionsDurable || !got.Transcripts || !got.StartSession || got.AlwaysReply {
 				t.Fatalf("Capabilities() = %+v", got)
 			}
 		})

@@ -212,12 +212,22 @@ func (c *client) Abort(ctx context.Context, sid string) error {
 	return c.call(ctx, "POST", "/session/"+url.PathEscape(sid)+"/abort", nil, nil)
 }
 
-// CreateSession creates a session whose permission rules force the given actions.
-func (c *client) CreateSession(ctx context.Context, rules []Rule) (string, error) {
+// CreateSession creates a session whose permission rules force the given actions, scoped to
+// dir by the directory query parameter when dir is not "" (OpenCode 1.x scopes requests that
+// way; unverified live for session creation). The error then names the path with its query,
+// so a caller that passes a folder must not surface it.
+func (c *client) CreateSession(ctx context.Context, dir string, rules []Rule) (string, error) {
 	var s struct {
 		ID string `json:"id"`
 	}
-	err := c.call(ctx, "POST", "/session", map[string]any{"permission": rules}, &s)
+	if rules == nil {
+		rules = []Rule{}
+	}
+	path := "/session"
+	if dir != "" {
+		path += "?directory=" + url.QueryEscape(dir)
+	}
+	err := c.call(ctx, "POST", path, map[string]any{"permission": rules}, &s)
 	return s.ID, err
 }
 

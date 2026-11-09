@@ -28,7 +28,8 @@ type backend interface {
 	prompt(ctx context.Context, sid, text string) error
 	interrupt(ctx context.Context, sid string) error
 	messages(ctx context.Context, sid string, limit int) ([]provider.Message, error)
-	createSession(ctx context.Context, rules []Rule) (string, error)
+	// createSession creates a session with the given rules, bound to dir when it is not "".
+	createSession(ctx context.Context, dir string, rules []Rule) (string, error)
 	// usage reads the session's provider-reported totals. A backend without them returns
 	// errors.ErrUnsupported without any request.
 	usage(ctx context.Context, sid string) (*provider.Usage, error)
