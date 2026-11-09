@@ -1,9 +1,13 @@
 package api
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"tsukuru/node/internal/folders"
@@ -100,4 +104,97 @@ func (h *handlers) dirs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, out)
+}
+
+// suggestion is one folder agents already worked in that is not yet a project.
+type suggestion struct {
+	Path     string         `json:"path"`
+	Name     string         `json:"name"`
+	Sessions map[string]int `json:"sessions"`
+	Git      bool           `json:"git"`
+}
+
+// suggestions lifts the folder of every listed session to its repository root, groups the
+// sessions by that folder's key and drops registered folders and folders that are gone. A
+// session folder that is relative, UNC, a device path or on a network drive is never read.
+func (h *handlers) suggestions(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	ps, err := h.st.Projects(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	ss, err := h.listSessions(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	added := map[string]bool{}
+	for _, p := range ps {
+		added[p.Key] = true
+	}
+	type dir struct {
+		path   string
+		counts map[string]int
+	}
+	byDir := map[string]*dir{} // keyed by the session folder's key: each folder is lifted once
+	var order []string
+	for _, s := range ss {
+		d, err := projects.Clean(s.Directory)
+		if err != nil {
+			continue
+		}
+		k := projects.Key(d)
+		if byDir[k] == nil {
+			byDir[k] = &dir{d, map[string]int{}}
+			order = append(order, k)
+		}
+		byDir[k].counts[s.Provider]++
+	}
+	var out []suggestion
+	err = h.fsg.Run(ctx, func() {
+		at := map[string]int{}
+		for _, k := range order {
+			d := byDir[k]
+			if folders.Remote(d.path) {
+				continue
+			}
+			root, git := folders.GitRoot(d.path)
+			rk := projects.Key(root)
+			if added[rk] {
+				continue
+			}
+			i, seen := at[rk]
+			if !seen {
+				if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+					continue
+				}
+				i = len(out)
+				at[rk] = i
+				out = append(out, suggestion{Path: root, Name: projects.DefaultName(root), Sessions: map[string]int{}, Git: git})
+			}
+			for p, n := range d.counts {
+				out[i].Sessions[p] += n
+			}
+		}
+	})
+	if err != nil {
+		writeErr(w, 503, "folder_busy", msgFolderBusy)
+		return
+	}
+	total := func(s suggestion) (n int) {
+		for _, c := range s.Sessions {
+			n += c
+		}
+		return n
+	}
+	slices.SortFunc(out, func(a, b suggestion) int {
+		return cmp.Or(cmp.Compare(total(b), total(a)), strings.Compare(projects.Key(a.Path), projects.Key(b.Path)))
+	})
+	if out == nil {
+		out = []suggestion{}
+	}
+	writeJSON(w, 200, struct {
+		Suggestions []suggestion `json:"suggestions"`
+	}{out})
 }

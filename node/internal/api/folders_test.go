@@ -3,12 +3,14 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/folders"
+	"tsukuru/node/internal/provider"
 	"tsukuru/node/internal/provider/fake"
 )
 
@@ -183,4 +186,151 @@ func TestDirsBusyIs503(t *testing.T) {
 		h.dirs(rec, httptest.NewRequest("GET", base+"/api/v1"+p, nil))
 		g.wantErr(rec, 503, "folder_busy")
 	}
+	rec := httptest.NewRecorder()
+	h.suggestions(rec, httptest.NewRequest("GET", base+"/api/v1/projects/suggestions", nil))
+	g.wantErr(rec, 503, "folder_busy")
+}
+
+type suggestionBody struct {
+	Path     string         `json:"path"`
+	Name     string         `json:"name"`
+	Sessions map[string]int `json:"sessions"`
+	Git      bool           `json:"git"`
+}
+
+func (g *rig) suggestions() []suggestionBody {
+	g.t.Helper()
+	rec := g.call("GET", "/projects/suggestions", "")
+	g.want(rec, 200, "SuggestionsResponse")
+	var b struct {
+		Suggestions []suggestionBody `json:"suggestions"`
+	}
+	decode(g.t, rec, &b)
+	return b.Suggestions
+}
+
+// repo makes a folder holding .git under a fresh temp dir.
+func repo(t *testing.T, name string) string {
+	t.Helper()
+	d := mkdir(t, name)
+	if err := os.Mkdir(filepath.Join(d, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestSuggestionsLiftToRepoRoot(t *testing.T) {
+	g := newRig(t)
+	r := repo(t, "champions-draw")
+	web := filepath.Join(r, "web", "src")
+	if err := os.MkdirAll(web, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g.f.AddSession(provider.Session{ID: "s1", Directory: r, Provider: "claude"})
+	g.f.AddSession(provider.Session{ID: "s2", Directory: web, Provider: "claude"})
+	g.f.AddSession(provider.Session{ID: "s3", Directory: filepath.Join(r, "web"), Provider: "opencode"})
+	got := g.suggestions()
+	if len(got) != 1 {
+		t.Fatalf("suggestions %+v, want one for the repository", got)
+	}
+	s := got[0]
+	if s.Path != r || s.Name != "Champions Draw" || !s.Git || s.Sessions["claude"] != 2 || s.Sessions["opencode"] != 1 || len(s.Sessions) != 2 {
+		t.Fatalf("suggestion %+v, want %q, its default name, git, claude 2 and opencode 1", s, r)
+	}
+}
+
+func TestSuggestionsNonGitFolder(t *testing.T) {
+	g := newRig(t)
+	d := mkdir(t, "scratch")
+	if root, ok := folders.GitRoot(d); ok {
+		t.Skipf("the temp dir is inside a repository (%s)", root)
+	}
+	g.f.AddSession(provider.Session{ID: "s1", Directory: d, Provider: "claude"})
+	if got := g.suggestions(); len(got) != 1 || got[0].Path != d || got[0].Git {
+		t.Fatalf("suggestions %+v, want the folder itself with git false", got)
+	}
+}
+
+func TestSuggestionsExcludeAdded(t *testing.T) {
+	g := newRig(t)
+	r := repo(t, "added")
+	other := repo(t, "other")
+	g.addProject(r)
+	sub := filepath.Join(r, "pkg")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spelled := sub
+	if runtime.GOOS == "windows" {
+		spelled = strings.ToUpper(sub)
+	}
+	g.f.AddSession(provider.Session{ID: "s1", Directory: spelled, Provider: "claude"})
+	g.f.AddSession(provider.Session{ID: "s2", Directory: other, Provider: "claude"})
+	if got := g.suggestions(); len(got) != 1 || got[0].Path != other {
+		t.Fatalf("suggestions %+v, want only %q: the added folder is never suggested", got, other)
+	}
+}
+
+func TestSuggestionsSkipBadDirs(t *testing.T) {
+	g := newRig(t)
+	gone := filepath.Join(t.TempDir(), "gone")
+	if _, ok := folders.GitRoot(gone); ok {
+		t.Skip("the temp dir is inside a repository")
+	}
+	dirs := []string{"", "rel/dir", gone}
+	if runtime.GOOS == "windows" {
+		dirs = append(dirs, `\\server\share\repo`, `\\?\C:\x`)
+	}
+	for i, d := range dirs {
+		g.f.AddSession(provider.Session{ID: "s" + strconv.Itoa(i), Directory: d, Provider: "claude"})
+	}
+	rec := g.call("GET", "/projects/suggestions", "")
+	g.want(rec, 200, "SuggestionsResponse")
+	if !strings.Contains(rec.Body.String(), `"suggestions":[]`) {
+		t.Fatalf("bad session folders suggested something: %s", rec.Body)
+	}
+}
+
+func TestSuggestionsOrder(t *testing.T) {
+	g := newRig(t)
+	busy, b, a := repo(t, "busy"), repo(t, "b"), repo(t, "a")
+	for i, d := range []string{busy, b, busy, a, busy} {
+		g.f.AddSession(provider.Session{ID: "s" + strconv.Itoa(i), Directory: d, Provider: "claude"})
+	}
+	got := g.suggestions()
+	if len(got) != 3 || got[0].Path != busy || got[0].Sessions["claude"] != 3 {
+		t.Fatalf("suggestions %+v, want the busiest first", got)
+	}
+	if strings.ToLower(got[1].Path) > strings.ToLower(got[2].Path) {
+		t.Fatalf("ties are by path: %q before %q", got[1].Path, got[2].Path)
+	}
+}
+
+func TestSuggestionsProviderFailureIs502(t *testing.T) {
+	g := newRig(t)
+	g.f.SessionsErr = errors.New("listing down")
+	g.wantErr(g.call("GET", "/projects/suggestions", ""), 502, "provider_error")
+}
+
+func TestSuggestionsRouteDoesNotCollide(t *testing.T) {
+	g := newRig(t)
+	p := g.addProject(mkdir(t, "kept"))
+	g.suggestions()
+	for _, m := range []string{"PATCH", "DELETE", "POST", "PUT"} {
+		rec := g.call(m, "/projects/suggestions", `{"name":"x"}`, "Content-Type", "application/json")
+		g.wantErr(rec, 405, "method_not_allowed")
+		if a := rec.Header().Get("Allow"); a != "GET" {
+			t.Errorf("%s: Allow %q, want GET", m, a)
+		}
+	}
+	if list := g.listProjects(); len(list) != 1 || list[0].ID != p.ID || list[0].Name != "Kept" {
+		t.Fatalf("a request to /projects/suggestions touched a project: %+v", list)
+	}
+	g.want(g.call("GET", "/projects/"+p.ID+"/sessions", ""), 200, "SessionsResponse")
+	g.want(g.call("DELETE", "/projects/"+p.ID, ""), 204, "")
+}
+
+func TestSuggestionsNeedTheToken(t *testing.T) {
+	g := newRig(t)
+	g.wantErr(g.call("GET", "/projects/suggestions", "", "Authorization", ""), 401, "unauthorized")
 }

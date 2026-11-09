@@ -142,6 +142,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Folders where agents already worked that are not projects yet
+         * @description Every session of an available provider is lifted to its Git repository root (the nearest of its folder and its ancestors holding .git, up to the volume root), so sessions in repo/web suggest repo; a folder with no repository above it is suggested as itself with git false. Sessions are grouped by that folder (compared like project paths) and counted per provider. A registered folder is never suggested, nor a folder that no longer exists. Session folders that are relative, UNC, device paths or on a network drive are skipped unread. Sorted by total sessions, most first, then by path. A failed provider listing is 502; a folder read that is slow or already running too many times is 503 folder_busy.
+         */
+        get: operations["listProjectSuggestions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}": {
         parameters: {
             query?: never;
@@ -704,6 +724,21 @@ export interface components {
             /** @description Trimmed */
             name: string;
         };
+        Suggestion: {
+            /** @description Absolute path of the suggested folder */
+            path: string;
+            /** @description The default project name for this folder */
+            name: string;
+            /** @description Sessions per provider name in this folder or below it; a provider with none is absent */
+            sessions: {
+                [key: string]: number;
+            };
+            /** @description The folder is a Git repository root */
+            git: boolean;
+        };
+        SuggestionsResponse: {
+            suggestions: components["schemas"]["Suggestion"][];
+        };
         DirEntry: {
             /** @description The folder name; a volume root is named by its path */
             name: string;
@@ -1204,6 +1239,31 @@ export interface operations {
             413: components["responses"]["Error"];
             415: components["responses"]["Error"];
             500: components["responses"]["Error"];
+        };
+    };
+    listProjectSuggestions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The suggestions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuggestionsResponse"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+            503: components["responses"]["Error"];
         };
     };
     deleteProject: {
