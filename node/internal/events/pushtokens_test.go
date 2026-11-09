@@ -176,7 +176,7 @@ func TestMigration007KeepsData(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v6.db")
 	s := open(t, path)
 	id := mkCred(t, s, "A")
-	if _, err := s.db.Exec(`DROP TABLE push_token; ALTER TABLE events DROP COLUMN provider; PRAGMA user_version = 6`); err != nil {
+	if _, err := s.db.Exec(`DROP TABLE projects; DROP TABLE push_token; ALTER TABLE events DROP COLUMN provider; PRAGMA user_version = 6`); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
