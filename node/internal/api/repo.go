@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -82,6 +83,13 @@ const (
 )
 
 var errRepoOutput = errors.New("output too long")
+
+// ghProgram is the gh looked up on PATH (a test points it at a fake); ghTimeout bounds its one call,
+// which may reach the network.
+var (
+	ghProgram = "gh"
+	ghTimeout = 5 * time.Second
+)
 
 // repoSummary is RepoSummary in protocol/openapi.yaml. Every field but Git is filled only when its
 // own call succeeds, so a failing sub-call leaves its field absent and never fails the response.
@@ -191,6 +199,8 @@ func (h *handlers) projectRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := repoSummary{Git: true}
+	gh := make(chan string, 1) // gh may reach the network: it runs beside the git calls
+	go func() { gh <- ghUser(ctx, dir) }()
 	if v, err := repoGit(ctx, dir, "remote", "get-url", "origin"); err == nil {
 		if o, ok := cleanOrigin(v); ok {
 			s.Origin = h.label(o)
@@ -227,7 +237,31 @@ func (h *handlers) projectRepo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.GitHubUser = <-gh
 	writeJSON(w, 200, s)
+}
+
+// ghLogin is a GitHub login: anything else gh prints (a token, an error, a prompt) is dropped.
+var ghLogin = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
+
+// ghUser is the login gh is signed in as, or "" when gh is not on PATH, is signed out, fails, is
+// slow or prints anything but a login. No token is passed to it, its stderr is discarded and its
+// output is reduced to the login, so nothing else it knows can reach an answer or a log.
+func ghUser(ctx context.Context, dir string) string {
+	path, err := exec.LookPath(ghProgram)
+	if err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, ghTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "api", "user", "--jq", ".login")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1")
+	v, err := bounded(cmd)
+	if err != nil || !ghLogin.MatchString(v) {
+		return ""
+	}
+	return v
 }
 
 // stashCount is the number of `git stash list` entries, counted without listing them: 0 when the
