@@ -75,9 +75,10 @@ export function SessionScreen({ session, events, status, commands, approvals, re
           <span className="row-dir">{session.directory}</span>
           <SessionUsage sessionId={session.id} state={status[session.id]?.value} />
         </div>
-        {/* An empty project_id cannot round-trip through a hash, so that row gets no way back. */}
-        {session.project_id ? (
-          <a className="link" href={projectHref(session.project_id)}>
+        {/* The way back is the Tsukuru project the Node put the session in; project_id is the
+            provider's own stamp and names no screen here. A session in no project goes home. */}
+        {session.project ? (
+          <a className="link" href={projectHref(session.project)}>
             Back to project
           </a>
         ) : null}
@@ -613,7 +614,7 @@ function DiffFileView({ file, code }: { file: DiffFile; code: string }) {
   )
 }
 
-export function ChangesTab({ session }: { session: Session }) {
+export function ChangesTab({ session, summary = 'Changes' }: { session: Session; summary?: string }) {
   const [open, setOpen] = useState(false)
   const [nonce, setNonce] = useState(0) // Refresh: a new read of the same tree
   const [tree, setTree] = useState<GitStatus | null>(null)
@@ -660,7 +661,7 @@ export function ChangesTab({ session }: { session: Session }) {
   const codes = new Map(files.map((f) => [unquotePath(f.path), f.status]))
   return (
     <details className="changes" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>Changes</summary>
+      <summary>{summary}</summary>
       <div className="changes-body">
         <div className="changes-actions">
           <button type="button" className="quiet" disabled={loading} onClick={() => setNonce((n) => n + 1)}>

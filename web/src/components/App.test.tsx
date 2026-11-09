@@ -886,6 +886,26 @@ it('a failed project read says why and Retry reads it again', async () => {
   expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
   expect(sideCalls.filter((c) => c.url === '/api/v1/projects')).toHaveLength(2)
 })
+it('removing a project goes home and re-reads the projects, the sessions and the approvals', async () => {
+  const sideCalls = stubSide({ projects: [json(200, { as_of_seq: 0, projects: [SIDE_PROJECT] }), json(200, { as_of_seq: 0, projects: [] })] })
+  const { calls } = boot(snap(0, [one()]), approvalsRes(0), new Response(null, { status: 204 }), snap(0, [one({ project: null })]), approvalsRes(0))
+  onProject()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.click(await screen.findByRole('button', { name: 'Remove' }))
+  await u.click(screen.getByRole('button', { name: 'Remove project' }))
+
+  await waitFor(() => expect(location.hash).toBe('#/'))
+  await waitFor(() => expect(sideCalls.filter((c) => c.url === '/api/v1/projects')).toHaveLength(2))
+  expect(calls.map((c) => [c.method, c.url])).toEqual([
+    ['GET', '/api/v1/sessions'],
+    ['GET', '/api/v1/approvals?state=pending'],
+    ['DELETE', '/api/v1/projects/p1'],
+    ['GET', '/api/v1/sessions'],
+    ['GET', '/api/v1/approvals?state=pending'],
+  ])
+})
 it('renders the title and the directory as text, never as markup', async () => {
   const xss = '<img src=x onerror=alert(1)><script>x()</script>'
   boot(snap(0, [one({ title: xss, directory: xss })]), approvalsRes(0))
@@ -924,7 +944,7 @@ it('the count follows the snapshot, not the asked event', async () => {
   expect(screen.queryByText(/pending/)).toBeNull()
   expect(calls).toHaveLength(3)
 
-  const pending = { permission_id: 'per_1', session_id: 's1', asked_seq: 1 }
+  const pending = { permission_id: 'per_1', session_id: 's1', asked_seq: 1, project: 'p1' }
   await openGate(() => refetch.open({ as_of_seq: 1, approvals: [pending] }))
 
   expect(await screen.findByText('1 pending')).toBeInTheDocument()

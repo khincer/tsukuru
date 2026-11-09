@@ -103,13 +103,14 @@ export const one = (
 })
 export const snap = (asOf: number, rows: ReturnType<typeof one>[]) => json(200, { as_of_seq: asOf, sessions: rows })
 
-export const approvalsFor = (asOf: number, sessionId: string, n: number) =>
+export const approvalsFor = (asOf: number, sessionId: string, n: number, project: string | null = 'p1') =>
   json(200, {
     as_of_seq: asOf,
     approvals: Array.from({ length: n }, (_, i) => ({
       permission_id: `per_${i}`,
       session_id: sessionId,
       asked_seq: 1,
+      project,
     })),
   })
 

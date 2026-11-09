@@ -264,6 +264,7 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
           loaded={loaded}
           projects={projects}
           refetch={() => void loaders.approvals()}
+          onProjects={() => void Promise.all([loaders.projects(), loaders.sessions(), loaders.approvals()])}
           onSignOut={beginSignOut}
           signingOut={signingOut}
         />
@@ -285,6 +286,7 @@ function Screens({
   loaded,
   projects,
   refetch,
+  onProjects,
   onSignOut,
   signingOut,
 }: {
@@ -293,6 +295,8 @@ function Screens({
   loaded: boolean
   projects: ProjectSummary[] | null
   refetch: () => void
+  /** A project was added, renamed or removed: re-read the list and the membership it decides. */
+  onProjects: () => void
   onSignOut: () => Promise<void>
   signingOut: boolean
 }) {
@@ -346,19 +350,25 @@ function Screens({
       )
     case 'project': {
       const found = projects.find((p) => p.id === route.id)
-      const project = found ? held(found) : undefined
-      return project ? (
+      if (!found) return <NotFound />
+      const project = held(found)
+      return (
         <ProjectScreen
-          project={project}
+          key={found.id}
+          project={found}
+          sessions={project.sessions}
           status={state.status}
           approvals={state.approvals}
           events={state.events}
-          showRoot
+          refetch={refetch}
+          onChanged={onProjects}
+          onRemoved={() => {
+            location.hash = '#/'
+            onProjects()
+          }}
         >
           {commands(project)}
         </ProjectScreen>
-      ) : (
-        <NotFound />
       )
     }
     case 'session': {
