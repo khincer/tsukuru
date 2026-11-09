@@ -227,6 +227,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/repo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The repository summary of a project, read-only
+         * @description Runs read-only git calls (and `gh api user --jq .login` when gh is on PATH) in the project's folder, each with its own timeout and output cap. Nothing is fetched, so ahead and behind reflect the last fetch; nothing is written. Every field but git is filled only when its own call succeeds: a failing sub-call leaves its field absent and never fails the response. origin never carries a credential: userinfo, query and fragment are removed, and scp-style user@host:path is shown as host/path. A folder that is not a work tree is 200 {"git": false}. An unregistered id is 404 unknown_project and git absent from PATH 503 git_unavailable.
+         */
+        get: operations["getProjectRepo"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{session_id}/commands": {
         parameters: {
             query?: never;
@@ -656,6 +676,45 @@ export interface components {
             truncated: boolean;
             /** @description True when the session's directory is not a git work tree; every other field is then empty */
             not_git_repo: boolean;
+        };
+        /** @description Every field but git is absent when its own read failed or does not apply */
+        RepoSummary: {
+            /** @description False when the folder is not a git work tree; nothing else is then present */
+            git: boolean;
+            /** @description `git remote get-url origin` with any credential removed (no userinfo, query or fragment); scp-style is host/path */
+            origin?: string;
+            /** @description The current branch (also an unborn one); absent on a detached HEAD */
+            branch?: string;
+            /** @description The upstream (e.g. origin/main), else init.defaultBranch; absent when neither gives one */
+            base?: string;
+            /** @description Commits on HEAD not on the upstream */
+            ahead?: number;
+            /** @description Commits on the upstream not on HEAD */
+            behind?: number;
+            /** @description The commit identity from git config; absent when neither key is set */
+            identity?: {
+                name?: string;
+                email?: string;
+            };
+            /** @description The login gh is signed in as; absent when gh is not on PATH */
+            github_user?: string;
+            /** @description The number of `git stash list` entries */
+            stashes?: number;
+            /** @description The newest tag reachable from HEAD; absent when there is none */
+            tags?: string;
+            /** @description HEAD's commit; absent before the first commit */
+            last_commit?: {
+                /** @description The short hash */
+                hash: string;
+                subject: string;
+                /** @description The author name */
+                author: string;
+                /**
+                 * Format: date-time
+                 * @description The author time
+                 */
+                time: string;
+            };
         };
         Approval: {
             permission_id: string;
@@ -1430,6 +1489,33 @@ export interface operations {
             404: components["responses"]["Error"];
             500: components["responses"]["Error"];
             502: components["responses"]["Error"];
+        };
+    };
+    getProjectRepo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The repository summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoSummary"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["Error"];
         };
     };
     listSessionCommands: {

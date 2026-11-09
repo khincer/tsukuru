@@ -281,6 +281,28 @@ paths:
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{project_id}/repo:
+    get:
+      operationId: getProjectRepo
+      summary: The repository summary of a project, read-only
+      description: >-
+        Runs read-only git calls (and `gh api user --jq .login` when gh is on PATH) in the project's
+        folder, each with its own timeout and output cap. Nothing is fetched, so ahead and behind
+        reflect the last fetch; nothing is written. Every field but git is filled only when its own
+        call succeeds: a failing sub-call leaves its field absent and never fails the response. origin
+        never carries a credential: userinfo, query and fragment are removed, and scp-style
+        user@host:path is shown as host/path. A folder that is not a work tree is 200 {"git": false}.
+        An unregistered id is 404 unknown_project and git absent from PATH 503 git_unavailable.
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200': {description: The repository summary, content: {application/json: {schema: {$ref: '#/components/schemas/RepoSummary'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
   /api/v1/sessions/{session_id}/commands:
     get:
       operationId: listSessionCommands
@@ -760,6 +782,38 @@ components:
         not_git_repo:
           type: boolean
           description: True when the session's directory is not a git work tree; every other field is then empty
+    RepoSummary:
+      type: object
+      additionalProperties: false
+      required: [git]
+      description: Every field but git is absent when its own read failed or does not apply
+      properties:
+        git: {type: boolean, description: False when the folder is not a git work tree; nothing else is then present}
+        origin: {type: string, minLength: 1, description: "`git remote get-url origin` with any credential removed (no userinfo, query or fragment); scp-style is host/path"}
+        branch: {type: string, minLength: 1, description: The current branch (also an unborn one); absent on a detached HEAD}
+        base: {type: string, minLength: 1, description: "The upstream (e.g. origin/main), else init.defaultBranch; absent when neither gives one"}
+        ahead: {type: integer, minimum: 0, description: Commits on HEAD not on the upstream, as of the last fetch; absent without an upstream}
+        behind: {type: integer, minimum: 0, description: Commits on the upstream not on HEAD, as of the last fetch; absent without an upstream}
+        identity:
+          type: object
+          additionalProperties: false
+          description: The commit identity from git config; absent when neither key is set
+          properties:
+            name: {type: string, minLength: 1}
+            email: {type: string, minLength: 1}
+        github_user: {type: string, minLength: 1, maxLength: 39, pattern: '^[A-Za-z0-9-]+$', description: The login gh is signed in as; absent when gh is not on PATH, signed out or slow}
+        stashes: {type: integer, minimum: 0, description: The number of `git stash list` entries}
+        tags: {type: string, minLength: 1, description: The newest tag reachable from HEAD; absent when there is none}
+        last_commit:
+          type: object
+          additionalProperties: false
+          required: [hash, subject, author, time]
+          description: HEAD's commit; absent before the first commit
+          properties:
+            hash: {type: string, minLength: 1, description: The short hash}
+            subject: {type: string}
+            author: {type: string, description: The author name}
+            time: {type: string, format: date-time, description: The author time, UTC}
     Approval:
       type: object
       additionalProperties: false
