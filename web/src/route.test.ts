@@ -1,6 +1,6 @@
 import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { parseRoute, projectHref, sessionHref, useRoute } from './route'
+import { addHref, parseRoute, projectHref, sessionHref, useRoute } from './route'
 
 beforeEach(() => {
   history.replaceState(null, '', '/')
@@ -44,11 +44,18 @@ describe('approvals route', () => {
   })
 })
 
-describe('activity route', () => {
-  it('reads #/activity and nothing longer', () => {
-    expect(parseRoute('#/activity')).toEqual({ name: 'activity' })
+describe('activity route (removed)', () => {
+  it('an old #/activity link lands on the projects home', () => {
+    expect(parseRoute('#/activity')).toEqual({ name: 'projects' })
     expect(parseRoute('#/activity/x')).toEqual({ name: 'notfound' })
-    expect(parseRoute('#/activity/')).toEqual({ name: 'notfound' })
+  })
+})
+
+describe('add project route', () => {
+  it('reads #/add and nothing longer', () => {
+    expect(parseRoute('#/add')).toEqual({ name: 'add' })
+    expect(parseRoute('#/add/x')).toEqual({ name: 'notfound' })
+    expect(addHref).toBe('#/add')
   })
 })
 

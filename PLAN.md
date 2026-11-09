@@ -482,6 +482,18 @@ A direct change, no SDD record. Each commit is green on its own.
   socket closes 1008 and the probe 401s) no longer shows "Node restarted": `signOutNow` claims the
   sign-out before the revoke goes out and sets the final message after it.
 
+### Projects and multiple providers — `feat/projects` (local branch, not pushed)
+
+Spec `docs/superpowers/specs/2026-11-02-projects-multi-provider-design.md`; one plan per slice under
+`docs/superpowers/plans/` (2026-11-02 and 2026-11-09-*), each with its own deviations.
+
+- Slices 1–5 (Node): provider router, projects store and API, suggestions and folder browser,
+  `CreateSession`, repository summary.
+- Slice 6 (web, `2026-11-09-project-web-ui.md`): project-first navigation and screens.
+  - Deviation (user-approved in the spec): the primary navigation is Projects, Approvals, Settings.
+    The Activity tab and its route are removed (`#/activity` lands on Projects); the activity lives
+    on as each project's Recent activity cell. `design.md` §8 is updated in the same change.
+
 ### Repository
 
 - `AGENTS.md`, `design.md`, `README.md` (quickstart, dev mode, security notes).

@@ -310,10 +310,7 @@ Desktop:
 │ TSUKURU                                             │
 ├──────────────┬─────────────────────────────────────┤
 │ Projects     │                                     │
-│ Agents       │                                     │
 │ Approvals    │             Content                 │
-│ Activity     │                                     │
-│ Usage        │                                     │
 │              │                                     │
 │ Settings     │                                     │
 └──────────────┴─────────────────────────────────────┘
@@ -323,11 +320,15 @@ Mobile navigation should prioritize:
 
 ```text
 Projects
-Activity
 Approvals
-Usage
 Settings
 ```
+
+Projects are the home and the core of navigation: a project's agents, its approvals, its changes and
+the top of its chronicle all live on the project screen (§9). There is no separate Activity tab — a
+chronicle without its project answers "what happened" without "where", so the recent activity is a
+cell of each project instead (§14.1). Usage returns as a project or session fact, not as a tab. Each
+item carries a line icon (§18) beside its word, never instead of it.
 
 Settings stays last on mobile too: it is rarely the reason the phone came out, but signing out and
 revoking a lost device must never need a desktop.

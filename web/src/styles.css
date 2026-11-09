@@ -168,8 +168,30 @@ body {
 }
 
 .nav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   color: var(--muted);
   text-decoration: none;
+}
+
+/* design.md 18: line icons take the colour of the text beside them and never shrink in a row. */
+.icon {
+  flex: none;
+}
+
+/* A provider: its neutral symbol and its name, muted, like every other piece of metadata. */
+.provider {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.provider-count {
+  font-variant-numeric: tabular-nums;
 }
 
 /* The current item is told by weight and underline, never by colour alone and never by the accent. */

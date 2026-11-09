@@ -8,7 +8,6 @@ import { commandTraces } from '../state/trace'
 import { useEventStream } from '../stream/useEventStream'
 import { getToken, isSessionOnly, subscribe } from '../token/token'
 import { groupProjects, ProjectScreen, ProjectsScreen, type Project } from './ProjectScreens'
-import { ActivityScreen } from './ActivityScreen'
 import { ApprovalsScreen } from './ApprovalsScreen'
 import { Nav } from './Nav'
 import { SettingsScreen } from './SettingsScreen'
@@ -309,8 +308,6 @@ function Screens({
   switch (route.name) {
     case 'notfound':
       return <NotFound />
-    case 'activity':
-      return <ActivityScreen sessions={state.sessions} events={state.events} />
     case 'approvals':
       return (
         <ApprovalsScreen
@@ -320,6 +317,7 @@ function Screens({
           refetch={refetch}
         />
       )
+    case 'add': // the add screen lands in its own task; until then the home stands in
     case 'projects':
       // One project is the whole world. An operator with a single checkout should not click through
       // an index of one, so the skip is the point of the route, not a shortcut in it.

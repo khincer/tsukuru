@@ -162,9 +162,6 @@ export function ProjectScreen({
           <section className="cell cell--wide" aria-label="Recent activity">
             <h3 className="cell-name">Recent activity</h3>
             <Feed rows={recent} />
-            <a className="link" href="#/activity">
-              All activity
-            </a>
           </section>
         ) : null}
       </div>

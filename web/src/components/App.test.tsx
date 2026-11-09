@@ -1105,26 +1105,18 @@ it('the approvals route renders the inbox and marks only Approvals current', asy
   expect(within(nav).getByRole('link', { name: 'Projects' })).not.toHaveAttribute('aria-current')
 })
 
-it('a route change to #/activity renders the log and focuses its h2', async () => {
-  boot(snap(0, [one()]), approvalsRes(0))
-  render(<App />)
-  await loaded()
-
-  await goto('#/activity')
-
-  const main = screen.getByRole('main')
-  expect(within(main).getByRole('heading', { level: 2, name: 'Activity' })).toHaveFocus()
-  expect(within(main).queryByText('That address holds nothing.')).toBeNull()
-})
-
-it('#/activity marks only the Activity item current', async () => {
+it('an old #/activity bookmark lands on Projects: the Activity tab is gone', async () => {
   boot(snap(0, [one()]), approvalsRes(0))
   history.replaceState(null, '', '/#/activity')
   render(<App />)
+  await loaded()
 
+  const main = screen.getByRole('main')
+  expect(within(main).queryByText('That address holds nothing.')).toBeNull()
+  expect(within(main).queryByRole('heading', { name: 'Activity' })).toBeNull()
   const nav = screen.getByRole('navigation', { name: 'Primary' })
-  await waitFor(() => expect(within(nav).getByRole('link', { name: 'Activity' })).toHaveAttribute('aria-current', 'page'))
-  expect(within(nav).getAllByRole('link').filter((a) => a.hasAttribute('aria-current'))).toHaveLength(1)
+  expect(within(nav).queryByRole('link', { name: 'Activity' })).toBeNull()
+  expect(within(nav).getByRole('link', { name: 'Projects' })).toHaveAttribute('aria-current', 'page')
 })
 
 // --- the project command list --------------------------------------------------------

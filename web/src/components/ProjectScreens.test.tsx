@@ -79,13 +79,13 @@ it('the agents cell is wide only when its content is: three sessions or more', (
   expect(cellNamed('Agents').classList.contains('cell--wide')).toBe(true)
 })
 
-it('recent activity holds the top of the chronicle, this project only, and links to the rest', () => {
+it('recent activity holds the top of the chronicle, this project only', () => {
   const events = [...Array.from({ length: 8 }, (_, i) => event(i + 1, 's1')), event(9, 'other')]
   show(project(1), { events })
   const cell = cellNamed('Recent activity')
   const seqs = Array.from(cell.querySelectorAll('li.entry')).map((li) => li.getAttribute('data-seq'))
   expect(seqs).toEqual(['4', '5', '6', '7', '8'])
-  expect(within(cell).getByRole('link', { name: 'All activity' })).toHaveAttribute('href', '#/activity')
+  expect(within(cell).queryByRole('link', { name: 'All activity' })).toBeNull()
 })
 
 it('a project with no events has no activity cell: an empty cell is filler', () => {
