@@ -39,7 +39,14 @@ afterEach(() => {
 
 const show = (
   sessions: Session[],
-  opts: { busy?: string[]; approvals?: Approval[]; events?: Event[]; onChanged?: () => void; onRemoved?: () => void } = {},
+  opts: {
+    busy?: string[]
+    approvals?: Approval[]
+    events?: Event[]
+    onChanged?: () => void
+    onRemoved?: () => void
+    onStarted?: (id: string) => void
+  } = {},
 ) => {
   const status = Object.fromEntries(sessions.map((s) => [s.id, { value: opts.busy?.includes(s.id) ? 'busy' : 'idle' }]))
   return render(
@@ -52,6 +59,7 @@ const show = (
       refetch={() => {}}
       onChanged={opts.onChanged ?? (() => {})}
       onRemoved={opts.onRemoved ?? (() => {})}
+      onStarted={opts.onStarted ?? (() => {})}
     />,
   )
 }
@@ -292,4 +300,32 @@ it('a project with no events has no activity cell: an empty cell is filler', () 
   stubQueuedFetch()
   show([member(1)])
   expect(screen.queryByRole('region', { name: 'Recent activity' })).toBeNull()
+})
+
+it('New session opens the sheet under the header; Cancel closes it and gives focus back', async () => {
+  stubQueuedFetch()
+  const u = userEvent.setup()
+  show([member(1)])
+
+  const open = screen.getByRole('button', { name: 'New session' })
+  await u.click(open)
+  expect(screen.getByRole('dialog', { name: 'New session' })).toBeInTheDocument()
+  expect(open).toHaveAttribute('aria-expanded', 'true')
+  await u.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(open).toHaveFocus()
+})
+
+it('a started session is handed up with its id', async () => {
+  stubQueuedFetch(json(202, { session_id: 'ses_9' }))
+  const onStarted = vi.fn()
+  const u = userEvent.setup()
+  show([], { onStarted })
+
+  await u.click(screen.getByRole('button', { name: 'New session' }))
+  await screen.findByRole('radio', { name: /Fake/ })
+  await u.type(screen.getByRole('textbox', { name: 'First prompt' }), 'go')
+  await u.click(screen.getByRole('button', { name: 'Start' }))
+
+  await waitFor(() => expect(onStarted).toHaveBeenCalledWith('ses_9'))
 })

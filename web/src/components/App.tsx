@@ -265,6 +265,12 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
           projects={projects}
           refetch={() => void loaders.approvals()}
           onProjects={() => void Promise.all([loaders.projects(), loaders.sessions(), loaders.approvals()])}
+          onStarted={async (sid) => {
+            // The session route answers from the held snapshot, so the new id must be in it before the
+            // route moves there; a coalesced read queued now starts after any read already in flight.
+            await loaders.sessions()
+            location.hash = sessionHref(sid)
+          }}
           onSignOut={beginSignOut}
           signingOut={signingOut}
         />
@@ -287,6 +293,7 @@ function Screens({
   projects,
   refetch,
   onProjects,
+  onStarted,
   onSignOut,
   signingOut,
 }: {
@@ -297,6 +304,8 @@ function Screens({
   refetch: () => void
   /** A project was added, renamed or removed: re-read the list and the membership it decides. */
   onProjects: () => void
+  /** A session was started: open it once the snapshot holds it. */
+  onStarted: (sessionId: string) => Promise<void>
   onSignOut: () => Promise<void>
   signingOut: boolean
 }) {
@@ -366,6 +375,7 @@ function Screens({
             location.hash = '#/'
             onProjects()
           }}
+          onStarted={onStarted}
         >
           {commands(project)}
         </ProjectScreen>

@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { api, ApiError, type GitStatus, type ProjectSummary, type RepoSummary } from '../api/client'
 import type { components } from '../api/schema'
 import { sessionHref } from '../route'
 import { parseDiff } from '../state/diff'
 import { age, plural, subfolder, type Status } from './projectModel'
-import { BackIcon, FolderIcon, GitIcon, PencilIcon, ProviderBadge, TrashIcon } from './icons'
+import { BackIcon, FolderIcon, GitIcon, PencilIcon, PlusIcon, ProviderBadge, TrashIcon } from './icons'
+import { NewSessionSheet } from './NewSession'
 import { Approvals, ChangesTab, chronicle, Feed } from './SessionScreen'
 import { errorText } from './ui'
 
@@ -76,8 +77,7 @@ export function ProjectScreen({
   refetch,
   onChanged,
   onRemoved,
-  actions,
-  sheet,
+  onStarted,
   children,
 }: {
   project: ProjectSummary
@@ -92,14 +92,18 @@ export function ProjectScreen({
   onChanged: () => void
   /** The project was removed: leave the screen. */
   onRemoved: () => void
-  /** Extra header actions (New session). */
-  actions?: ReactNode
-  /** A sheet shown under the header (the new session sheet). */
-  sheet?: ReactNode
+  /** A session was started here: open it. */
+  onStarted: (sessionId: string) => void | Promise<void>
   children?: ReactNode
 }) {
   const [repo, setRepo] = useState<RepoSummary | null>(null)
   const [repoError, setRepoError] = useState<string | null>(null)
+  const [sheet, setSheet] = useState(false)
+  const opener = useRef<HTMLButtonElement>(null)
+  const closeSheet = () => {
+    setSheet(false)
+    opener.current?.focus()
+  }
 
   useEffect(() => {
     let stale = false
@@ -130,7 +134,23 @@ export function ProjectScreen({
 
   return (
     <section className="project">
-      <ProjectHeader project={project} onChanged={onChanged} onRemoved={onRemoved} actions={actions}>
+      <ProjectHeader
+        project={project}
+        onChanged={onChanged}
+        onRemoved={onRemoved}
+        actions={
+          <button
+            type="button"
+            className="button"
+            ref={opener}
+            aria-expanded={sheet}
+            onClick={() => setSheet((open) => !open)}
+          >
+            <PlusIcon />
+            <span>New session</span>
+          </button>
+        }
+      >
         <p className="project-summary">
           {repo?.branch ? (
             <span className="project-branch">
@@ -141,7 +161,7 @@ export function ProjectScreen({
           <span>{`${plural(sessions.length, 'session', 'sessions')} · ${waiting} waiting · ${working} working`}</span>
         </p>
       </ProjectHeader>
-      {sheet}
+      {sheet ? <NewSessionSheet projectId={project.id} onCancel={closeSheet} onStarted={onStarted} /> : null}
       <div className="bento">
         <section
           className={mine.length > 0 ? 'cell cell--wide' : 'cell'}

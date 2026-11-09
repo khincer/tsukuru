@@ -906,6 +906,31 @@ it('removing a project goes home and re-reads the projects, the sessions and the
     ['GET', '/api/v1/approvals?state=pending'],
   ])
 })
+it('starting a session from a project opens it once the sessions snapshot holds it', async () => {
+  const { calls } = boot(
+    snap(0, [one()]),
+    approvalsRes(0),
+    json(202, { session_id: 'ses_9' }),
+    snap(1, [one(), one({ id: 'ses_9', title: 'fresh start' })]),
+  )
+  onProject()
+  const u = userEvent.setup()
+  render(<App />)
+
+  await u.click(await screen.findByRole('button', { name: 'New session' }))
+  await screen.findByRole('radio', { name: /Fake/ })
+  await u.type(screen.getByRole('textbox', { name: 'First prompt' }), 'go')
+  await u.click(screen.getByRole('button', { name: 'Start' }))
+
+  expect(await screen.findByRole('heading', { level: 2, name: 'fresh start' })).toBeInTheDocument()
+  expect(location.hash).toBe('#/sessions/ses_9')
+  expect(calls.map((c) => [c.method, c.url])).toEqual([
+    ['GET', '/api/v1/sessions'],
+    ['GET', '/api/v1/approvals?state=pending'],
+    ['POST', '/api/v1/projects/p1/sessions'],
+    ['GET', '/api/v1/sessions'],
+  ])
+})
 it('renders the title and the directory as text, never as markup', async () => {
   const xss = '<img src=x onerror=alert(1)><script>x()</script>'
   boot(snap(0, [one({ title: xss, directory: xss })]), approvalsRes(0))
