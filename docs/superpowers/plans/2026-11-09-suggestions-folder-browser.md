@@ -156,6 +156,9 @@ The folder browser lets any paired device list folder names on the Node's disk (
 - **Suggestions drop missing folders**: a lifted folder that no longer exists is not suggested, since adding it would be a 400.
 - **Suggestion order**: total sessions descending, then path key (the spec names no order).
 - **Root names**: the home entry is named after its folder; a drive root is named `C:\` (its path).
+- **First failing runs**: Tasks 4 and 5 first failed to compile (`h.fsg undefined`, `h.suggestions undefined`) because their busy tests call the handler directly, not with the 404 the plan expected; after the handler, they failed on the missing `DirsResponse` schema and the unknown error codes.
+- **Symlink tests on Windows**: `TestListLinkNotFollowedForGit` and `TestListLinkToFileHidden` skip where creating a symlink needs a privilege the account lacks; they run on Linux CI. The junction test runs on Windows without a privilege.
+- **Busy suggestions**: `TestDirsBusyIs503` also pins the 503 of `GET /projects/suggestions`.
 
 ## Out of this slice
 
