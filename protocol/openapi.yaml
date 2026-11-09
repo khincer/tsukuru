@@ -370,6 +370,32 @@ paths:
         '500': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
+  /api/v1/fs/dirs:
+    get:
+      operationId: listDirs
+      summary: The subfolders of one folder on the Node's disk, read-only
+      description: >-
+        Without path: the user's home folder, then the local drive roots (never a network drive), with
+        path and parent null. With path (absolute; on Windows a drive-letter path): its subfolders,
+        folders only and never a file name, sorted by name case-insensitively, at most 500 with
+        truncated true when cut. Nothing inside a folder is read except to test for .git; a symbolic
+        link or junction is listed by name when its target is a folder and always has git false.
+        project_id is the registered project whose folder is exactly that entry. parent is the folder
+        above, null at a volume root. An empty, relative, UNC or device path, or a repeated path, is
+        400; a missing path, a file, an unreadable folder or a network drive is 404 unknown_folder; a
+        listing that is slow or already running too many times is 503 folder_busy. No error message
+        echoes the path, and the path is never logged.
+      security: [{bearer: []}]
+      parameters:
+        - {name: path, in: query, required: false, schema: {type: string}}
+      responses:
+        '200': {description: The folders, content: {application/json: {schema: {$ref: '#/components/schemas/DirsResponse'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
   /api/v1/node:
     get:
       operationId: getNode
@@ -539,7 +565,7 @@ components:
               type: string
               enum: [bad_request, unauthorized, host_forbidden, origin_forbidden, not_found, method_not_allowed,
                 unsupported_media_type, payload_too_large, unknown_permission, unknown_command, idempotency_key_reused, provider_error,
-                too_many_connections, invalid_code, credential_required, git_unavailable, unknown_project, project_exists, internal]
+                too_many_connections, invalid_code, credential_required, git_unavailable, unknown_project, project_exists, unknown_folder, folder_busy, internal]
             message: {type: string, minLength: 1}
     ExchangeRequest:
       type: object
@@ -765,6 +791,24 @@ components:
       required: [name]
       properties:
         name: {type: string, minLength: 1, maxLength: 80, description: Trimmed}
+    DirEntry:
+      type: object
+      additionalProperties: false
+      required: [name, path, git, project_id]
+      properties:
+        name: {type: string, minLength: 1, description: The folder name; a volume root is named by its path}
+        path: {type: string, minLength: 1, description: Absolute path of the folder}
+        git: {type: boolean, description: The folder holds .git; always false for a link}
+        project_id: {type: [string, 'null'], pattern: '^prj-[0-9a-f]{16}$', description: The registered project at exactly this folder}
+    DirsResponse:
+      type: object
+      additionalProperties: false
+      required: [path, parent, entries, truncated]
+      properties:
+        path: {type: [string, 'null'], minLength: 1, description: The listed folder; null for the roots}
+        parent: {type: [string, 'null'], minLength: 1, description: The folder above; null at a volume root and for the roots}
+        entries: {type: array, maxItems: 500, items: {$ref: '#/components/schemas/DirEntry'}}
+        truncated: {type: boolean, description: More than 500 folders; the first 500 by name are kept}
     SessionsResponse:
       type: object
       additionalProperties: false

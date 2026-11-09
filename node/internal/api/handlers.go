@@ -23,6 +23,7 @@ import (
 
 	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
+	"tsukuru/node/internal/folders"
 	"tsukuru/node/internal/provider"
 )
 
@@ -50,6 +51,8 @@ type handlers struct {
 	origins      []string        // the library's origin patterns
 	writeTimeout time.Duration
 	ping         time.Duration
+
+	fsg *folders.Gate // bounds the disk reads of the browse routes
 }
 
 // New builds the REST and WS API over the service, the store and the provider.
@@ -79,6 +82,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "POST", prefix+"/sessions/{session_id}/prompt", h.prompt)
 	route(m, "POST", prefix+"/sessions/{session_id}/abort", h.abort)
 	route(m, "GET", prefix+"/git/status", h.gitStatus)
+	route(m, "GET", prefix+"/fs/dirs", h.dirs)
 	if h.creds != nil { // the carve-out in auth exists only together with this route
 		route(m, "POST", prefix+"/auth/exchange", h.exchange)
 		route(m, "POST", prefix+"/auth/pairing-code", h.pairingCode)
@@ -99,7 +103,8 @@ func newHandlers(c Config, svc *commands.Service, st *events.Store, p provider.P
 		sem:          make(chan struct{}, cmp.Or(c.MaxConns, 16)),
 		origins:      originPatterns(c),
 		writeTimeout: cmp.Or(c.WriteTimeout, 10*time.Second),
-		ping:         cmp.Or(c.PingInterval, 25*time.Second)}
+		ping:         cmp.Or(c.PingInterval, 25*time.Second),
+		fsg:          folders.NewGate(fsSlots, fsTimeout)}
 }
 
 // node reports who this Node is and which provider it runs: the identity, the provider

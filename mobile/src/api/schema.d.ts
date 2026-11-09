@@ -323,6 +323,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/fs/dirs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The subfolders of one folder on the Node's disk, read-only
+         * @description Without path: the user's home folder, then the local drive roots (never a network drive), with path and parent null. With path (absolute; on Windows a drive-letter path): its subfolders, folders only and never a file name, sorted by name case-insensitively, at most 500 with truncated true when cut. Nothing inside a folder is read except to test for .git; a symbolic link or junction is listed by name when its target is a folder and always has git false. project_id is the registered project whose folder is exactly that entry. parent is the folder above, null at a volume root. An empty, relative, UNC or device path, or a repeated path, is 400; a missing path, a file, an unreadable folder or a network drive is 404 unknown_folder; a listing that is slow or already running too many times is 503 folder_busy. No error message echoes the path, and the path is never logged.
+         */
+        get: operations["listDirs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/node": {
         parameters: {
             query?: never;
@@ -489,7 +509,7 @@ export interface components {
         Error: {
             error: {
                 /** @enum {string} */
-                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "credential_required" | "git_unavailable" | "unknown_project" | "project_exists" | "internal";
+                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "credential_required" | "git_unavailable" | "unknown_project" | "project_exists" | "unknown_folder" | "folder_busy" | "internal";
                 message: string;
             };
         };
@@ -683,6 +703,25 @@ export interface components {
         RenameProjectRequest: {
             /** @description Trimmed */
             name: string;
+        };
+        DirEntry: {
+            /** @description The folder name; a volume root is named by its path */
+            name: string;
+            /** @description Absolute path of the folder */
+            path: string;
+            /** @description The folder holds .git; always false for a link */
+            git: boolean;
+            /** @description The registered project at exactly this folder */
+            project_id: string | null;
+        };
+        DirsResponse: {
+            /** @description The listed folder; null for the roots */
+            path: string | null;
+            /** @description The folder above; null at a volume root and for the roots */
+            parent: string | null;
+            entries: components["schemas"]["DirEntry"][];
+            /** @description More than 500 folders; the first 500 by name are kept */
+            truncated: boolean;
         };
         SessionsResponse: {
             as_of_seq: number;
@@ -1458,6 +1497,34 @@ export interface operations {
             404: components["responses"]["Error"];
             500: components["responses"]["Error"];
             502: components["responses"]["Error"];
+            503: components["responses"]["Error"];
+        };
+    };
+    listDirs: {
+        parameters: {
+            query?: {
+                path?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The folders */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DirsResponse"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
             503: components["responses"]["Error"];
         };
     };
