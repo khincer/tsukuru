@@ -37,6 +37,15 @@ func buildArgv(sessionID, mode string) ([]string, error) {
 	if !uuidRe.MatchString(sessionID) {
 		return nil, provider.ErrSessionNotFound
 	}
+	return argv(mode, "--resume", sessionID)
+}
+
+// buildNewArgv is the argument list of a child that starts a new session: the resume list
+// without --resume, so the CLI mints the id and reports it in system/init.
+func buildNewArgv(mode string) ([]string, error) { return argv(mode) }
+
+// argv is the fixed list with resume (nothing, or --resume and a validated id) in place.
+func argv(mode string, resume ...string) ([]string, error) {
 	switch mode {
 	case "", "default":
 		mode = "default"
@@ -44,10 +53,9 @@ func buildArgv(sessionID, mode string) ([]string, error) {
 	default:
 		return nil, errMode
 	}
-	return []string{
-		"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-		"--resume", sessionID, "--permission-mode", mode, "--permission-prompt-tool", "stdio",
-	}, nil
+	out := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"}
+	out = append(out, resume...)
+	return append(out, "--permission-mode", mode, "--permission-prompt-tool", "stdio"), nil
 }
 
 // hostSessionVars are set by a host that is itself a Claude Code session

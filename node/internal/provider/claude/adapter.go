@@ -104,7 +104,11 @@ type Adapter struct {
 	shutdownGrace time.Duration
 	abortGrace    time.Duration
 	lateWait      time.Duration
+	initWait      time.Duration // how long a new session's child may take to report its id (create.go)
 	afterFunc     func(time.Duration, func()) stopper
+
+	down     chan struct{} // closed when shutdown begins: a child still waiting for init is ended
+	downOnce sync.Once
 
 	pump *pump
 	scan *sessionScan // lists the on-disk transcripts (sessions.go)
@@ -137,8 +141,8 @@ func New(cfg Config) *Adapter {
 		mode: cfg.PermissionMode, getenv: os.Getenv, lookPath: exec.LookPath,
 		newSession: newStdio, pump: newPump(), scan: newSessionScan(os.Getenv),
 		idleReap: idle, exitGrace: exitGrace, shutdownGrace: shutdownGrace, abortGrace: abort, lateWait: late,
-		afterFunc: realAfterFunc,
-		procs:     map[string]*proc{}, errs: map[string]json.RawMessage{}, perms: map[string]*perm{},
+		initWait: defaultInitWait, afterFunc: realAfterFunc, down: make(chan struct{}),
+		procs: map[string]*proc{}, errs: map[string]json.RawMessage{}, perms: map[string]*perm{},
 	}
 	// A session may start only where its transcript says it lives (sessions.go).
 	a.locate = func(ctx context.Context, sid string) (string, error) { return a.scan.locate(ctx, sid) }
@@ -155,10 +159,11 @@ func newStdio(cfg spawnConfig) (ccSession, error) {
 	return s, nil
 }
 
-// Capabilities are constant: permissions die with the child, transcripts are on
-// disk, and a prompt sent to a busy child is queued (live check L6).
+// Capabilities are constant: a new session can be started (create.go), permissions die
+// with the child, transcripts are on disk, and a prompt sent to a busy child is queued
+// (live check L6).
 func (a *Adapter) Capabilities() provider.Capabilities {
-	return provider.Capabilities{Transcripts: true, QueuedPrompts: true, Usage: true}
+	return provider.Capabilities{StartSession: true, Transcripts: true, QueuedPrompts: true, Usage: true}
 }
 
 // Connect resolves the binary (refusing a .cmd/.bat shim) and gates its version
@@ -196,6 +201,7 @@ func (a *Adapter) start(ctx context.Context) <-chan provider.Event {
 // shutdown ends every child: stdin closed, killed after the shutdown grace,
 // then waited for. Nothing is spawned once it has begun.
 func (a *Adapter) shutdown() {
+	a.downOnce.Do(func() { close(a.down) })
 	a.mu.Lock()
 	a.closing = true
 	all := make([]*proc, 0, len(a.procs))
@@ -560,11 +566,6 @@ func (a *Adapter) SessionErrors(_ context.Context, ids []string) (map[string]jso
 		}
 	}
 	return m, nil
-}
-
-// CreateSession is not offered yet.
-func (a *Adapter) CreateSession(context.Context, string, string) (string, error) {
-	return "", errors.ErrUnsupported
 }
 
 // Sessions lists the newest transcripts on disk (see sessions.go).
