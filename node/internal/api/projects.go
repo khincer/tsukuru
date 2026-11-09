@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"tsukuru/node/internal/commands"
@@ -249,6 +250,52 @@ func (h *handlers) writeSessions(w http.ResponseWriter, r *http.Request, only st
 		AsOf     int64         `json:"as_of_seq"`
 		Sessions []sessionView `json:"sessions"`
 	}{asOf, out})
+}
+
+// createSession starts a session on the named provider in the project's folder. The folder is
+// never taken from the request: it is the registered project's path, so a paired device can
+// start agents only where the user added a project. Neither the prompt nor the folder appears
+// in an answer or a log line.
+func (h *handlers) createSession(w http.ResponseWriter, r *http.Request) {
+	key, ok := idemKey(w, r)
+	if !ok {
+		return
+	}
+	var b struct {
+		Provider string `json:"provider"`
+		Prompt   string `json:"prompt"`
+	}
+	if !readJSON(w, r, &b) {
+		return
+	}
+	if b.Provider == "" {
+		writeErr(w, 400, "bad_request", "provider must be named")
+		return
+	}
+	if strings.TrimSpace(b.Prompt) == "" {
+		writeErr(w, 400, "bad_request", "prompt must not be empty")
+		return
+	}
+	p, found, err := h.st.Project(r.Context(), r.PathValue("project_id"))
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if !found {
+		writeErr(w, 404, "unknown_project", "no such project")
+		return
+	}
+	id, again, err := h.svc.CreateSessionKeyed(detached(r), key, b.Provider, p.ID, p.Path, b.Prompt)
+	markReplayed(w, again)
+	if errors.Is(err, commands.ErrNoProvider) {
+		writeErr(w, 409, "provider_unavailable", "provider cannot start a session now")
+		return
+	}
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 202, map[string]string{"session_id": id})
 }
 
 func (h *handlers) projectSessions(w http.ResponseWriter, r *http.Request) {

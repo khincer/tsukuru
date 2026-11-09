@@ -196,7 +196,11 @@ export interface paths {
          */
         get: operations["listProjectSessions"];
         put?: never;
-        post?: never;
+        /**
+         * Start a session on the named provider in the project's folder, with its first prompt
+         * @description The folder is always the registered project's path; the request cannot name another, so a paired device can start agents only in folders the user added. The prompt is required (400 when empty after trimming) and is recorded as the new session's first node.prompt row, whose payload names this project. An unregistered id is 404 unknown_project. A provider that is not configured, is unavailable or cannot start sessions (capability start_session) is 409 provider_unavailable with a fixed text. A provider failure is 502 provider_error: when the session was created but its prompt failed, the session exists and a node.error row records the failure. With an Idempotency-Key, a repeat of the same provider and prompt is a replay: the provider is not called again and the response is 202 with the first session_id and Idempotency-Replayed: true. A key whose first call created no session is not consumed, so a retry with it creates. The same key with a different provider, prompt, project or endpoint is 422 idempotency_key_reused.
+         */
+        post: operations["createProjectSession"];
         delete?: never;
         options?: never;
         head?: never;
@@ -529,7 +533,7 @@ export interface components {
         Error: {
             error: {
                 /** @enum {string} */
-                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "credential_required" | "git_unavailable" | "unknown_project" | "project_exists" | "unknown_folder" | "folder_busy" | "internal";
+                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "credential_required" | "git_unavailable" | "unknown_project" | "project_exists" | "unknown_folder" | "folder_busy" | "provider_unavailable" | "internal";
                 message: string;
             };
         };
@@ -851,6 +855,15 @@ export interface components {
         };
         PromptRequest: {
             text: string;
+        };
+        CreateSessionRequest: {
+            /** @description A provider name as GET /providers lists it */
+            provider: string;
+            /** @description The first message; not only whitespace */
+            prompt: string;
+        };
+        CreateSessionResponse: {
+            session_id: string;
         };
         Event: components["schemas"]["EventCommandTransitioned"] | components["schemas"]["EventPermissionAsked"] | components["schemas"]["EventPermissionReplied"] | components["schemas"]["EventSessionStatus"] | components["schemas"]["EventSessionError"] | components["schemas"]["EventNodePrompt"] | components["schemas"]["EventNodeAbort"] | components["schemas"]["EventNodeError"];
         EventEnvelope: {
@@ -1348,6 +1361,46 @@ export interface operations {
             401: components["responses"]["Error"];
             403: components["responses"]["Error"];
             404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+        };
+    };
+    createProjectSession: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Makes a retry safe. A repeat of the same request with the same key is a replay, and a different request with that key is 422. Keys are global to the node, never expire, and are stored verbatim. They are visible in /events and the command trace and are not a secret: never put sensitive data in one. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description The session exists and its first prompt was delivered; the run is not awaited */
+            202: {
+                headers: {
+                    "Idempotency-Replayed": components["headers"]["IdempotencyReplayed"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateSessionResponse"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            415: components["responses"]["Error"];
+            422: components["responses"]["Error"];
             500: components["responses"]["Error"];
             502: components["responses"]["Error"];
         };
