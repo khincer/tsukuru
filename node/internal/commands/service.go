@@ -821,10 +821,8 @@ func (s *Service) PromptKeyed(ctx context.Context, key, sessionID, text string) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	origin, replayed, err := s.replay(ctx, key, "node.prompt", func(e events.Event) bool {
-		var p struct { // payload has no text field
-			Text string `json:"text"`
-		}
-		return e.SessionID == sessionID && json.Unmarshal(e.Payload, &p) == nil && p.Text == text
+		var p promptPayload // a row with Project was stored by a creation: another kind of request
+		return e.SessionID == sessionID && json.Unmarshal(e.Payload, &p) == nil && p.Text == text && p.Project == ""
 	})
 	if err != nil {
 		return "", false, err

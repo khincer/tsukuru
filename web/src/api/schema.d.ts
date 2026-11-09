@@ -982,6 +982,8 @@ export interface components {
         NodePromptPayload: {
             session_id: string;
             text: string;
+            /** @description Set only on the first prompt of a session the Node created (POST /projects/{project_id}/sessions): the Tsukuru project it was created in. */
+            project?: string;
             idempotency_key?: components["schemas"]["IdempotencyKey"];
         };
         NodeAbortPayload: {

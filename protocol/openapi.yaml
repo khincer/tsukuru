@@ -1124,6 +1124,12 @@ components:
       properties:
         session_id: {type: string, minLength: 1}
         text: {type: string}
+        project:
+          type: string
+          minLength: 1
+          description: >-
+            Set only on the first prompt of a session the Node created (POST /projects/{project_id}/sessions):
+            the Tsukuru project it was created in.
         idempotency_key: {$ref: '#/components/schemas/IdempotencyKey'}
     NodeAbortPayload:
       type: object

@@ -126,6 +126,16 @@ func TestEventBranchesValid(t *testing.T) {
 	}
 }
 
+// The first prompt of a session the Node created names the Tsukuru project it was created in.
+func TestNodePromptCarriesCreatedProject(t *testing.T) {
+	if err := valid(t, "Event", event("node.prompt", `{"session_id":"s","text":"hi","project":"prj-1","idempotency_key":"k"}`)); err != nil {
+		t.Fatalf("node.prompt with project: %v", err)
+	}
+	if valid(t, "Event", event("node.prompt", `{"session_id":"s","text":"hi","project":""}`)) == nil {
+		t.Fatal("node.prompt accepted an empty project")
+	}
+}
+
 func TestEventIsOneOf(t *testing.T) {
 	schemas, _ := schematest.Doc(t)["components"].(map[string]any)["schemas"].(map[string]any)
 	ev, _ := schemas["Event"].(map[string]any)
