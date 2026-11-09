@@ -44,11 +44,11 @@
   - Fake: `StartSession: true`; `CreateSession` records `Call{Method: "CreateSession", Dir, Text}`, lists a new session `fake-ses-N` with `Directory: dir`, then runs `OnPrompt` like `SendPrompt`; `CreateSessionErr` fails it before anything is added.
   - Claude and OpenCode: `CreateSession` answers `errors.ErrUnsupported` until Tasks 3 and 4; their capability stays false.
 
-- [ ] **Step 1: Write the failing tests** `TestRouterCreateSessionOnClaims` (the id routes a later `SendPrompt` to the creator), `TestRouterCreateSessionOnRefuses` (unknown, down, no capability → `ErrUnavailable`, member not called), `TestRouterCreateSessionPartialClaims` (id + error still claimed), `TestFakeCreateSession`, `TestFakeCreateSessionErr`.
-- [ ] **Step 2: Run** `go test -count=1 ./internal/provider/...` — expect FAIL: `CreateSessionOn undefined`.
-- [ ] **Step 3: Implement**; update the capability expectations (`node_test.go`, `capabilities` tests).
-- [ ] **Step 4: Run** `go build ./... && go test -count=1 ./...` — expect PASS.
-- [ ] **Step 5: Commit** `feat(provider): add session creation to the provider contract`.
+- [x] **Step 1: Write the failing tests** `TestRouterCreateSessionOnClaims` (the id routes a later `SendPrompt` to the creator), `TestRouterCreateSessionOnRefuses` (unknown, down, no capability → `ErrUnavailable`, member not called), `TestRouterCreateSessionPartialClaims` (id + error still claimed), `TestFakeCreateSession`, `TestFakeCreateSessionErr`.
+- [x] **Step 2: Run** `go test -count=1 ./internal/provider/...` — expect FAIL: `CreateSessionOn undefined`.
+- [x] **Step 3: Implement**; update the capability expectations (`node_test.go`, `capabilities` tests).
+- [x] **Step 4: Run** `go build ./... && go test -count=1 ./...` — expect PASS.
+- [x] **Step 5: Commit** `feat(provider): add session creation to the provider contract`.
 
 ---
 
@@ -68,11 +68,11 @@
     4. An id: `node.prompt` `{session_id, text, project, idempotency_key}` under a new `op-` id, the row's provider the owner; an error with the id adds `node.error` (`op: prompt`) citing it and returns `ErrProvider` with the id.
   - `PromptKeyed` no longer replays a key stored by a creation (a row with `project`): it is `ErrIdempotencyConflict`.
 
-- [ ] **Step 1: Write the failing tests** `TestCreateSessionKeyedRecordsPrompt`, `TestCreateSessionKeyedReplay`, `TestCreateSessionKeyedConflict` (other prompt, other project, other provider, a prompt key, a create key reused on `/prompt`), `TestCreateSessionFailureConsumesNoKey`, `TestCreateSessionPartialFailure`, `TestCreateSessionNoProvider`, plus the payload schema check.
-- [ ] **Step 2: Run** `go test -count=1 ./internal/commands/ -run CreateSession` — expect FAIL: `CreateSessionKeyed undefined`.
-- [ ] **Step 3: Implement**, update `NodePromptPayload`, regenerate types.
-- [ ] **Step 4: Run** `go test -count=1 ./...` — expect PASS.
-- [ ] **Step 5: Commit** `feat(commands): record the first prompt of a created session`.
+- [x] **Step 1: Write the failing tests** `TestCreateSessionKeyedRecordsPrompt`, `TestCreateSessionKeyedReplay`, `TestCreateSessionKeyedConflict` (other prompt, other project, other provider, a prompt key, a create key reused on `/prompt`), `TestCreateSessionFailureConsumesNoKey`, `TestCreateSessionPartialFailure`, `TestCreateSessionNoProvider`, plus the payload schema check.
+- [x] **Step 2: Run** `go test -count=1 ./internal/commands/ -run CreateSession` — expect FAIL: `CreateSessionKeyed undefined`.
+- [x] **Step 3: Implement**, update `NodePromptPayload`, regenerate types.
+- [x] **Step 4: Run** `go test -count=1 ./...` — expect PASS.
+- [x] **Step 5: Commit** `feat(commands): record the first prompt of a created session`.
 
 ---
 
@@ -89,11 +89,11 @@
   - `Capabilities.StartSession: true`.
   - `ccstub.Log.Dir`: the working directory the stub ran in.
 
-- [ ] **Step 1: Write the failing tests** (fake children) `TestCreateSessionSpawnsNewInDir`, `TestCreateSessionAskBeforeInit`, `TestCreateSessionInitTimeout`, `TestCreateSessionChildEndsBeforeInit`, `TestCreateSessionBadInitID`, `TestCreateSessionErrorsAreFixed`, `TestCreateSessionWhileClosing`, `TestArgvNewSession`; (ccstub, Windows) `TestStubCreateSession` (argv without `--resume`, cwd is the folder, busy then idle), `TestStubCreateSessionAskBeforeInit`, `TestStubCreateSessionAskWithoutInit`; `TestLogRecordsDir` in `ccstub`.
-- [ ] **Step 2: Run** `go test -count=1 ./internal/provider/claude/...` — expect FAIL.
-- [ ] **Step 3: Implement**.
-- [ ] **Step 4: Run** — expect PASS.
-- [ ] **Step 5: Commit** `feat(claude): start a new session in a folder`.
+- [x] **Step 1: Write the failing tests** (fake children) `TestCreateSessionSpawnsNewInDir`, `TestCreateSessionAskBeforeInit`, `TestCreateSessionInitTimeout`, `TestCreateSessionChildEndsBeforeInit`, `TestCreateSessionBadInitID`, `TestCreateSessionErrorsAreFixed`, `TestCreateSessionWhileClosing`, `TestArgvNewSession`; (ccstub, Windows) `TestStubCreateSession` (argv without `--resume`, cwd is the folder, busy then idle), `TestStubCreateSessionAskBeforeInit`, `TestStubCreateSessionAskWithoutInit`; `TestLogRecordsDir` in `ccstub`.
+- [x] **Step 2: Run** `go test -count=1 ./internal/provider/claude/...` — expect FAIL.
+- [x] **Step 3: Implement**.
+- [x] **Step 4: Run** — expect PASS.
+- [x] **Step 5: Commit** `feat(claude): start a new session in a folder`.
 
 ---
 
@@ -110,11 +110,11 @@
   - `Capabilities.StartSession: true`.
   - ocstub v2 serves `location.directory` of a created session; ocstub v1 lists the `directory` query value of a created session.
 
-- [ ] **Step 1: Write the failing tests** `TestV2CreateSessionInDir` (body validates against the 2.0.29 subset, listed directory), `TestCreateSessionV2SendsPrompt`, `TestCreateSessionV2PromptFails` (id + fixed error), `TestCreateSessionV1`, `TestCreateSessionV1ErrorHidesDirectory`, capability test update.
-- [ ] **Step 2: Run** `go test -count=1 ./internal/provider/opencode/...` — expect FAIL.
-- [ ] **Step 3: Implement**.
-- [ ] **Step 4: Run** — expect PASS.
-- [ ] **Step 5: Commit** `feat(opencode): start a new session in a folder`.
+- [x] **Step 1: Write the failing tests** `TestV2CreateSessionInDir` (body validates against the 2.0.29 subset, listed directory), `TestCreateSessionV2SendsPrompt`, `TestCreateSessionV2PromptFails` (id + fixed error), `TestCreateSessionV1`, `TestCreateSessionV1ErrorHidesDirectory`, capability test update.
+- [x] **Step 2: Run** `go test -count=1 ./internal/provider/opencode/...` — expect FAIL.
+- [x] **Step 3: Implement**.
+- [x] **Step 4: Run** — expect PASS.
+- [x] **Step 5: Commit** `feat(opencode): start a new session in a folder`.
 
 ---
 
@@ -130,17 +130,29 @@
   - 400 `bad_request`: no provider ("provider must be named"), a prompt empty after trimming ("prompt must not be empty"), a bad body or key; 404 `unknown_project`; 409 `provider_unavailable` "provider cannot start a session now"; 422 `idempotency_key_reused`; 502 `provider_error`.
   - `GET` and `POST` share the path (`routes`).
 
-- [ ] **Step 1: Write the failing tests** `TestCreateSession` (202, schema-valid, the session listed under the project), `TestCreateSessionUsesProjectPath`, `TestCreateSessionUnknownProject`, `TestCreateSessionRejects`, `TestCreateSessionProviderUnavailable` (unknown name, down member, no capability), `TestCreateSessionIdempotent`, `TestCreateSessionEchoesNothing`, `TestCreateSessionNeedsTheToken`.
-- [ ] **Step 2: Run** `go test -count=1 ./internal/api/ -run CreateSession` — expect FAIL: 405.
-- [ ] **Step 3: Implement**, update `openapi.yaml`, regenerate types.
-- [ ] **Step 4: Run** every gate in Global Constraints plus `desktop/` (`go vet -tags stubweb ./...`, `go test -count=1 -tags stubweb ./...`), `web/` (`npm run typecheck`, `npm test`, `npm run build`), `mobile/` (`npm run typecheck`, `npm test`) and the LF check — expect PASS.
-- [ ] **Step 5: Commit** `feat(api): start a session in a project`.
+- [x] **Step 1: Write the failing tests** `TestCreateSession` (202, schema-valid, the session listed under the project), `TestCreateSessionUsesProjectPath`, `TestCreateSessionUnknownProject`, `TestCreateSessionRejects`, `TestCreateSessionProviderUnavailable` (unknown name, down member, no capability), `TestCreateSessionIdempotent`, `TestCreateSessionEchoesNothing`, `TestCreateSessionNeedsTheToken`.
+- [x] **Step 2: Run** `go test -count=1 ./internal/api/ -run CreateSession` — expect FAIL: 405.
+- [x] **Step 3: Implement**, update `openapi.yaml`, regenerate types.
+- [x] **Step 4: Run** every gate in Global Constraints plus `desktop/` (`go vet -tags stubweb ./...`, `go test -count=1 -tags stubweb ./...`), `web/` (`npm run typecheck`, `npm test`, `npm run build`), `mobile/` (`npm run typecheck`, `npm test`) and the LF check — expect PASS.
+- [x] **Step 5: Commit** `feat(api): start a session in a project`.
 
 ---
 
 ## Deviations
 
-- (filled in as the tasks land)
+- **Capability name**: the spec names a `CreateSession` capability. The existing `start_session` flag ("can create a new session") already meant this and was false everywhere, so it is reused instead of adding a second flag: it is now true for the fake, Claude and OpenCode (1.x and 2.x). `GET /node` reports the Router's OR, so a client checks `start_session` there; whether one named provider can start sessions is answered by the 409 of the create route.
+- **Router method**: `Provider.CreateSession` takes no provider name, so the Router adds `CreateSessionOn(ctx, name, dir, prompt)`; its own `CreateSession` works only with one configured member. The Service requires a Router to create (a bare provider is `ErrNoProvider`), which production always uses.
+- **Event log**: no new event type. The first prompt is a `node.prompt` row of the new session, written after the provider call (the id does not exist before it), with an optional payload field `project` (the Tsukuru project id) marking it as a creation. While the row is written the Service still holds `mu`, so the new session's provider events are ingested after it, as for any prompt. A `node.prompt` replay on `/prompt` refuses a key stored by a creation (422), and a creation refuses a prompt's key.
+- **Keys of failed creations**: a creation that yields no session writes nothing and does not consume its `Idempotency-Key` (a retry creates); `/prompt` and `/abort` consume a key even when they fail. A session that exists although its prompt failed (OpenCode) is recorded with a `node.error` and its key is consumed: its replay answers 502 again.
+- **Error codes**: the 409 is `provider_unavailable` ("provider cannot start a session now") for an unknown, unavailable or incapable provider alike; a missing provider name is 400 `bad_request` ("provider must be named"). A 502 is `provider_error` as on `/prompt`.
+- **Claude, permission before `init`** (unverified live): whether a fresh session's CLI can send a permission request before `system`/`init` was not checked against the real CLI. The adapter keeps up to 256 lifecycle messages read before `init` and delivers them under the new id once `init` arrives (`TestStubCreateSessionAskBeforeInit`); a CLI that asks and then waits for the answer without ever sending `init` is killed when the 20 s wait ends, with a fixed error and no event (`TestStubCreateSessionAskWithoutInit`). Such an ask cannot be answered before the id is known, so if the real CLI does this, creating a session whose first action needs approval would always fail: check it live.
+- **Claude, first user frame** (unverified live): the frame of a new session carries `"session_id":""`, as the resume frame carries the resumed id.
+- **OpenCode 2.x permissions**: the create body carries `"permissions":[]`, the empty list the adapter already sends for no rules, so the server's own permission config applies.
+- **OpenCode 1.x** (unverified live, no 1.x install): `POST /session?directory=<dir>` with `{"permission":[]}`, then `prompt_async`. The query string would appear in the client's error text, so every creation error is fixed text.
+- **Renamed helper**: the OpenCode adapter's existing `CreateSession(ctx, rules)` (tests and the live check only) is `CreateSessionWithRules`, since `CreateSession` is now the `Provider` method.
+- **ccstub**: logs the working directory (`Log.Dir`); its `Init` line is already emitted after the first user frame, which is what the adapter relies on.
+- **First failing runs**: every task first failed to compile (`CreateSessionOn undefined`, `CreateSessionKeyed undefined`, `a.initWait undefined`, `stub.FailCreate undefined`) rather than on an assertion; Task 5 failed on 405 (no route). Task 3's `TestCreateSessionWhileClosing` then failed once for a test bug (the create call shared the adapter's lifetime context); the rig now passes a separate context, as the Service does.
+- **Web flake**: one run of `npm test` in `web/` failed `AddPhone.test.tsx` (a countdown test) while the mobile and desktop suites ran in parallel; it passed alone and in a full rerun. Only `schema.d.ts` changed in `web/`.
 
 ## Out of this slice
 
