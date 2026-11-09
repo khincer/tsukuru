@@ -182,6 +182,23 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{project_id}/sessions:
+    get:
+      operationId: listProjectSessions
+      summary: The sessions of one project, from every provider, with status and provider
+      description: >-
+        The same envelope as listSessions, keeping only the sessions that belong to this project (the
+        deepest registered folder holding their directory). An unregistered id is 404 unknown_project.
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200': {description: Sessions at as_of_seq, content: {application/json: {schema: {$ref: '#/components/schemas/SessionsResponse'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
   /api/v1/projects/{project_id}/commands:
     get:
       operationId: listProjectCommands
@@ -658,7 +675,7 @@ components:
     Approval:
       type: object
       additionalProperties: false
-      required: [permission_id, session_id, asked_seq]
+      required: [permission_id, session_id, asked_seq, project]
       properties:
         permission_id: {type: string, minLength: 1}
         session_id: {type: string, minLength: 1}
@@ -666,6 +683,7 @@ components:
         raw: {type: object}
         command_id: {type: string, minLength: 1}
         command_state: {$ref: '#/components/schemas/CommandState'}
+        project: {type: [string, "null"], description: "The Tsukuru project of the session, or null when the session is in no project or the provider does not list it (the inbox groups those under Other folders)"}
     ApprovalsResponse:
       type: object
       additionalProperties: false
@@ -690,7 +708,7 @@ components:
     Session:
       type: object
       additionalProperties: false
-      required: [id, project_id, directory, title, updated, provider, status]
+      required: [id, project_id, directory, title, updated, provider, status, project]
       properties:
         id: {type: string, minLength: 1}
         project_id: {type: string}
@@ -699,6 +717,7 @@ components:
         updated: {type: integer, minimum: 0}
         provider: {type: string, description: The provider the session belongs to}
         status: {type: string, enum: [busy, idle, unknown]}
+        project: {type: [string, "null"], description: "The Tsukuru project the session belongs to (the deepest registered folder holding its directory), or null. project_id is the provider's own stamp."}
     Project:
       type: object
       additionalProperties: false

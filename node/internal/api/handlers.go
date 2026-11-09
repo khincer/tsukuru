@@ -72,6 +72,7 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "GET", prefix+"/sessions/{session_id}/usage", h.usage)
 	routes(m, prefix+"/projects", map[string]http.HandlerFunc{"GET": h.listProjects, "POST": h.createProject})
 	routes(m, prefix+"/projects/{project_id}", map[string]http.HandlerFunc{"PATCH": h.renameProject, "DELETE": h.deleteProject})
+	route(m, "GET", prefix+"/projects/{project_id}/sessions", h.projectSessions)
 	route(m, "GET", prefix+"/projects/{project_id}/commands", h.projectCommands)
 	route(m, "GET", prefix+"/events", h.eventsPage)
 	route(m, "GET", prefix+"/commands/{command_id}", h.command)
@@ -406,14 +407,36 @@ func (h *handlers) approvals(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "state must be pending")
 		return
 	}
-	asOf, out, err := h.st.Pending(r.Context())
+	ctx := r.Context()
+	asOf, pending, err := h.st.Pending(ctx)
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
+	ps, err := h.st.Projects(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	// An approval is never hidden: when the listing fails, every one is served with project
+	// null (the inbox's "Other folders") rather than the request failing.
+	ss, err := h.p.Sessions(ctx)
+	if err != nil {
+		h.log.Warn("approvals: listing sessions failed") // fixed text: err may carry a URL
+		ss = nil
+	}
+	of := membership(rootsOf(ps), ss)
+	type view struct {
+		events.Approval
+		Project *string `json:"project"`
+	}
+	out := make([]view, len(pending))
+	for i, a := range pending {
+		out[i] = view{a, projectOf(of, a.SessionID)}
+	}
 	writeJSON(w, 200, struct {
-		AsOf      int64             `json:"as_of_seq"`
-		Approvals []events.Approval `json:"approvals"`
+		AsOf      int64  `json:"as_of_seq"`
+		Approvals []view `json:"approvals"`
 	}{asOf, out})
 }
 
@@ -475,32 +498,7 @@ func (h *handlers) providers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) sessions(w http.ResponseWriter, r *http.Request) {
-	ss, err := h.p.Sessions(r.Context())
-	if err != nil {
-		h.fail(w, r, fmt.Errorf("%w: %w", commands.ErrProvider, err))
-		return
-	}
-	asOf, status, err := h.st.SessionStatus(r.Context())
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	type view struct {
-		provider.Session
-		Status string `json:"status"`
-	}
-	out := make([]view, len(ss))
-	for i, s := range ss {
-		st := status[s.ID]
-		if st != "busy" && st != "idle" { // retry and anything new read as unknown
-			st = "unknown"
-		}
-		out[i] = view{s, st}
-	}
-	writeJSON(w, 200, struct {
-		AsOf     int64  `json:"as_of_seq"`
-		Sessions []view `json:"sessions"`
-	}{asOf, out})
+	h.writeSessions(w, r, "")
 }
 
 func (h *handlers) eventsPage(w http.ResponseWriter, r *http.Request) {

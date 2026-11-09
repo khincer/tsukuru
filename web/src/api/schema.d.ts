@@ -163,6 +163,26 @@ export interface paths {
         patch: operations["renameProject"];
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The sessions of one project, from every provider, with status and provider
+         * @description The same envelope as listSessions, keeping only the sessions that belong to this project (the deepest registered folder holding their directory). An unregistered id is 404 unknown_project.
+         */
+        get: operations["listProjectSessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/commands": {
         parameters: {
             query?: never;
@@ -600,6 +620,8 @@ export interface components {
             raw?: Record<string, unknown>;
             command_id?: string;
             command_state?: components["schemas"]["CommandState"];
+            /** @description The Tsukuru project of the session, or null when the session is in no project or the provider does not list it (the inbox groups those under Other folders) */
+            project: string | null;
         };
         ApprovalsResponse: {
             as_of_seq: number;
@@ -623,6 +645,8 @@ export interface components {
             provider: string;
             /** @enum {string} */
             status: "busy" | "idle" | "unknown";
+            /** @description The Tsukuru project the session belongs to (the deepest registered folder holding its directory), or null. project_id is the provider's own stamp. */
+            project: string | null;
         };
         Project: {
             id: string;
@@ -1198,6 +1222,33 @@ export interface operations {
             413: components["responses"]["Error"];
             415: components["responses"]["Error"];
             500: components["responses"]["Error"];
+        };
+    };
+    listProjectSessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sessions at as_of_seq */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionsResponse"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
         };
     };
     listProjectCommands: {

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -262,5 +263,112 @@ func TestProjectsNeedTheToken(t *testing.T) {
 	p := g.addProject(mkdir(t, "a"))
 	for _, c := range [][2]string{{"GET", "/projects"}, {"POST", "/projects"}, {"PATCH", "/projects/" + p.ID}, {"DELETE", "/projects/" + p.ID}} {
 		g.wantErr(g.call(c[0], c[1], `{}`, "Authorization", ""), 401, "unauthorized")
+	}
+}
+
+type projSessionsBody struct {
+	AsOf     int64 `json:"as_of_seq"`
+	Sessions []struct {
+		ID       string  `json:"id"`
+		Provider string  `json:"provider"`
+		Status   string  `json:"status"`
+		Project  *string `json:"project"`
+	} `json:"sessions"`
+}
+
+func (g *rig) sessionsOf(path string) projSessionsBody {
+	g.t.Helper()
+	rec := g.call("GET", path, "")
+	g.want(rec, 200, "SessionsResponse")
+	var b projSessionsBody
+	decode(g.t, rec, &b)
+	return b
+}
+
+func TestProjectSessions(t *testing.T) {
+	g := newRig(t)
+	outer := mkdir(t, "work")
+	inner := filepath.Join(outer, "tsukuru")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	po, pi := g.addProject(outer), g.addProject(inner)
+	g.f.AddSession(provider.Session{ID: "s1", Directory: filepath.Join(inner, "web"), Provider: "claude"})
+	g.f.AddSession(provider.Session{ID: "s2", Directory: inner, Provider: "opencode"})
+	g.f.AddSession(provider.Session{ID: "s3", Directory: filepath.Join(outer, "other"), Provider: "claude"})
+	g.f.AddSession(provider.Session{ID: "s4", Directory: t.TempDir(), Provider: "claude"})
+	g.ingest(sessStatus("s2", "busy"))
+	b := g.sessionsOf("/projects/" + pi.ID + "/sessions")
+	if len(b.Sessions) != 2 || b.Sessions[0].ID != "s1" || b.Sessions[1].ID != "s2" {
+		t.Fatalf("inner sessions %+v, want s1 and s2 (the deepest project wins)", b.Sessions)
+	}
+	if s := b.Sessions[1]; s.Provider != "opencode" || s.Status != "busy" || s.Project == nil || *s.Project != pi.ID {
+		t.Fatalf("s2 %+v, want opencode, busy, project %s", s, pi.ID)
+	}
+	if b := g.sessionsOf("/projects/" + po.ID + "/sessions"); len(b.Sessions) != 1 || b.Sessions[0].ID != "s3" {
+		t.Fatalf("outer sessions %+v, want only s3", b.Sessions)
+	}
+	// removing the inner project re-sorts its sessions into the outer one at once
+	g.want(g.call("DELETE", "/projects/"+pi.ID, ""), 204, "")
+	if b := g.sessionsOf("/projects/" + po.ID + "/sessions"); len(b.Sessions) != 3 {
+		t.Fatalf("after removing the inner project: %+v, want s1 s2 s3", b.Sessions)
+	}
+}
+
+func TestProjectSessionsUnknownIs404(t *testing.T) {
+	g := newRig(t)
+	g.wantErr(g.call("GET", "/projects/prj-0000000000000000/sessions", ""), 404, "unknown_project")
+	g.wantErr(g.call("GET", "/projects/prj-0000000000000000/sessions", "", "Authorization", ""), 401, "unauthorized")
+}
+
+func TestSessionsCarryProject(t *testing.T) {
+	g := newRig(t)
+	dir := mkdir(t, "a")
+	p := g.addProject(dir)
+	g.f.AddSession(provider.Session{ID: "in", Directory: dir, Provider: "claude"})
+	g.f.AddSession(provider.Session{ID: "out", Directory: dir + "-other", Provider: "claude"})
+	rec := g.call("GET", "/sessions", "")
+	g.want(rec, 200, "SessionsResponse")
+	if !strings.Contains(rec.Body.String(), `"project":null`) {
+		t.Fatalf("a session in no project carries project null: %s", rec.Body)
+	}
+	var b projSessionsBody
+	decode(t, rec, &b)
+	if len(b.Sessions) != 2 || b.Sessions[0].Project == nil || *b.Sessions[0].Project != p.ID || b.Sessions[1].Project != nil {
+		t.Fatalf("sessions %+v, want in → %s and out → null", b.Sessions, p.ID)
+	}
+}
+
+func TestApprovalsCarryProject(t *testing.T) {
+	g := newRig(t)
+	dir := mkdir(t, "a")
+	p := g.addProject(dir)
+	g.f.AddSession(provider.Session{ID: "in", Directory: filepath.Join(dir, "sub"), Provider: "claude"})
+	g.f.AddSession(provider.Session{ID: "out", Directory: t.TempDir(), Provider: "claude"})
+	g.ingest(asked("p1", "in"), asked("p2", "out"), asked("p3", "unlisted"))
+	read := func() map[string]*string {
+		rec := g.call("GET", "/approvals", "")
+		g.want(rec, 200, "ApprovalsResponse")
+		var b struct {
+			Approvals []struct {
+				PermissionID string  `json:"permission_id"`
+				Project      *string `json:"project"`
+			} `json:"approvals"`
+		}
+		decode(t, rec, &b)
+		out := map[string]*string{}
+		for _, a := range b.Approvals {
+			out[a.PermissionID] = a.Project
+		}
+		return out
+	}
+	got := read()
+	if len(got) != 3 || got["p1"] == nil || *got["p1"] != p.ID || got["p2"] != nil || got["p3"] != nil {
+		t.Fatalf("approvals %v, want p1 → %s and p2, p3 → null (Other folders), none hidden", got, p.ID)
+	}
+	// a failed listing never hides an approval: every project is null
+	g.f.SessionsErr = errors.New("boom")
+	if got := read(); len(got) != 3 || got["p1"] != nil {
+		t.Fatalf("with the listing down: %v, want all three with project null", got)
 	}
 }

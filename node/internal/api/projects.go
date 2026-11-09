@@ -197,3 +197,70 @@ func (h *handlers) deleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(204)
 }
+
+// projectOf is the project id of session sid, or nil when it belongs to no project.
+func projectOf(of map[string]string, sid string) *string {
+	if id, ok := of[sid]; ok {
+		return &id
+	}
+	return nil
+}
+
+// sessionView is one session as GET /sessions and GET /projects/{id}/sessions serve it: the
+// provider's session, its latest status from the log and the project it belongs to.
+type sessionView struct {
+	provider.Session
+	Status  string  `json:"status"`
+	Project *string `json:"project"`
+}
+
+// writeSessions serves the provider's sessions with status and project; a non-empty only keeps
+// the members of that project.
+func (h *handlers) writeSessions(w http.ResponseWriter, r *http.Request, only string) {
+	ctx := r.Context()
+	ps, err := h.st.Projects(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	ss, err := h.listSessions(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	asOf, status, err := h.st.SessionStatus(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	of := membership(rootsOf(ps), ss)
+	out := make([]sessionView, 0, len(ss))
+	for _, s := range ss {
+		if only != "" && of[s.ID] != only {
+			continue
+		}
+		st := status[s.ID]
+		if st != "busy" && st != "idle" { // retry and anything new read as unknown
+			st = "unknown"
+		}
+		out = append(out, sessionView{s, st, projectOf(of, s.ID)})
+	}
+	writeJSON(w, 200, struct {
+		AsOf     int64         `json:"as_of_seq"`
+		Sessions []sessionView `json:"sessions"`
+	}{asOf, out})
+}
+
+func (h *handlers) projectSessions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("project_id")
+	_, found, err := h.st.Project(r.Context(), id)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if !found {
+		writeErr(w, 404, "unknown_project", "no such project")
+		return
+	}
+	h.writeSessions(w, r, id)
+}

@@ -91,6 +91,7 @@ export const one = (
   title: 'i18n work',
   updated: 0,
   provider: 'fake',
+  project: null,
   ...over,
   // the fixture takes plain strings so the call sites read as data; the schema is a narrower union
   status: (over.status ?? 'idle') as Session['status'],
