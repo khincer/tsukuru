@@ -52,7 +52,7 @@ func liveFlow(t *testing.T, wantV2 bool) {
 	if _, isV2 := a.backend().(v2); isV2 != wantV2 {
 		t.Fatalf("backend = %T, want v2 = %v", a.backend(), wantV2)
 	}
-	sid, err := a.CreateSession(ctx, []Rule{{Permission: "bash", Pattern: "*", Action: "ask"}})
+	sid, err := a.CreateSessionWithRules(ctx, []Rule{{Permission: "bash", Pattern: "*", Action: "ask"}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -562,6 +562,11 @@ func (a *Adapter) SessionErrors(_ context.Context, ids []string) (map[string]jso
 	return m, nil
 }
 
+// CreateSession is not offered yet.
+func (a *Adapter) CreateSession(context.Context, string, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+
 // Sessions lists the newest transcripts on disk (see sessions.go).
 func (a *Adapter) Sessions(ctx context.Context) ([]provider.Session, error) {
 	return a.scan.list(ctx)

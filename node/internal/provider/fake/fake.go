@@ -16,6 +16,7 @@ import (
 type Call struct {
 	Method, SessionID, PermissionID, Text string
 	Reply                                 provider.Reply
+	Dir                                   string // CreateSession only
 }
 
 type Fake struct {
@@ -37,6 +38,11 @@ type Fake struct {
 	MessagesErr error
 	// UsageErr, when set, makes Usage fail (after the ctx check).
 	UsageErr error
+	// CreateSessionErr, when set, makes CreateSession fail before any session exists.
+	CreateSessionErr error
+	// SessionPrefix names the sessions CreateSession creates (prefix + 1, 2, ...); "" means
+	// "fake-ses-". Two fakes behind one Router need different prefixes.
+	SessionPrefix string
 
 	mu       sync.Mutex // guards Calls, pending, replied, closed, ch, sessions, status, prompts, msgs and usage
 	ch       chan provider.Event
@@ -47,6 +53,7 @@ type Fake struct {
 	status   map[string]string          // session id -> busy|idle, from the status events emitted
 	errs     map[string]json.RawMessage // session id -> error of its newest run, from session.error events
 	prompts  int
+	created  int                           // sessions CreateSession made
 	msgs     map[string][]provider.Message // session id -> transcript, oldest first
 	usage    map[string]*provider.Usage    // session id -> seeded usage (nil value: known, no data)
 	caps     provider.Capabilities         // set by New; SetCapabilities overrides it
@@ -56,7 +63,7 @@ func New() *Fake {
 	f := &Fake{ch: make(chan provider.Event, 64), pending: map[string]string{}, replied: map[string]bool{},
 		status: map[string]string{}, errs: map[string]json.RawMessage{}, msgs: map[string][]provider.Message{},
 		usage: map[string]*provider.Usage{},
-		caps:  provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true, Usage: true}}
+		caps:  provider.Capabilities{StartSession: true, PermissionsDurable: true, Transcripts: true, QueuedPrompts: true, Usage: true}}
 	f.OnReply = func(c Call) ([]provider.Event, error) {
 		return []provider.Event{
 			{Type: provider.PermissionReplied, SessionID: c.SessionID, PermissionID: c.PermissionID},
@@ -72,8 +79,8 @@ func New() *Fake {
 	return f
 }
 
-// Capabilities reports the fake's capabilities: durable permissions, transcripts,
-// queued prompts and usage, and neither StartSession nor AlwaysReply, unless a test overrode them.
+// Capabilities reports the fake's capabilities: session creation, durable permissions,
+// transcripts, queued prompts and usage, and no AlwaysReply, unless a test overrode them.
 func (f *Fake) Capabilities() provider.Capabilities {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -203,6 +210,37 @@ func (f *Fake) SendPrompt(_ context.Context, sid, text string) error {
 		f.emit(ev)
 	}
 	return nil
+}
+
+// CreateSession lists a new session (SessionPrefix + n) working in dir, records the call and
+// then runs OnPrompt as SendPrompt does; a failing OnPrompt returns the id with its error.
+// CreateSessionErr fails it before anything is added.
+func (f *Fake) CreateSession(_ context.Context, dir, prompt string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.CreateSessionErr != nil {
+		return "", f.CreateSessionErr
+	}
+	f.created++
+	prefix := f.SessionPrefix
+	if prefix == "" {
+		prefix = "fake-ses-"
+	}
+	id := prefix + strconv.Itoa(f.created)
+	f.sessions = append(f.sessions, provider.Session{ID: id, ProjectID: "fake", Directory: dir})
+	f.Calls = append(f.Calls, Call{Method: "CreateSession", Dir: dir, Text: prompt})
+	f.prompts++
+	evs, err := f.OnPrompt(Call{Method: "SendPrompt", SessionID: id, Text: prompt})
+	if err != nil {
+		return id, err
+	}
+	for _, ev := range evs {
+		if ev.Type == provider.PermissionAsked {
+			f.pending[ev.PermissionID] = ev.SessionID
+		}
+		f.emit(ev)
+	}
+	return id, nil
 }
 
 // Abort mirrors the stub and the adapter: session.error (MessageAbortedError), idle,

@@ -724,9 +724,15 @@ func (a *Adapter) Messages(ctx context.Context, sid string, limit int) ([]provid
 	return a.backend().messages(ctx, sid, limit)
 }
 
-// CreateSession creates a session with the given permission rules and returns its id.
-func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, error) {
+// CreateSessionWithRules creates a session with the given permission rules and returns its
+// id (tests and the live check).
+func (a *Adapter) CreateSessionWithRules(ctx context.Context, rules []Rule) (string, error) {
 	return a.backend().createSession(ctx, rules)
+}
+
+// CreateSession is not offered yet.
+func (a *Adapter) CreateSession(context.Context, string, string) (string, error) {
+	return "", errors.ErrUnsupported
 }
 
 // Usage reads the session's provider-reported totals through the backend: OpenCode 2.x

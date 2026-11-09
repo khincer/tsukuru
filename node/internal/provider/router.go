@@ -477,6 +477,31 @@ func (r *Router) Abort(ctx context.Context, sessionID string) error {
 	return p.Abort(ctx, sessionID)
 }
 
+// CreateSessionOn creates a session on member name, which must be configured, available and
+// able to start sessions; anything else is ErrUnavailable (wrapped, without the name, which
+// comes from a client) and no member is called. An id the member returns, with or without
+// an error, is claimed for name, so the session routes there before any listing names it.
+func (r *Router) CreateSessionOn(ctx context.Context, name, dir, prompt string) (string, error) {
+	p, ok := r.Member(name)
+	if !ok || !p.Capabilities().StartSession {
+		return "", fmt.Errorf("%w: cannot start a session", ErrUnavailable)
+	}
+	id, err := p.CreateSession(ctx, dir, prompt)
+	if id != "" {
+		r.claim(id, name)
+	}
+	return id, err
+}
+
+// CreateSession creates a session on the sole configured member; with several, the caller
+// must name one through CreateSessionOn, so it is ErrUnavailable.
+func (r *Router) CreateSession(ctx context.Context, dir, prompt string) (string, error) {
+	if len(r.members) != 1 {
+		return "", fmt.Errorf("%w: name the provider", ErrUnavailable)
+	}
+	return r.CreateSessionOn(ctx, r.members[0].Name, dir, prompt)
+}
+
 func (r *Router) Messages(ctx context.Context, sessionID string, limit int) ([]Message, error) {
 	p, err := r.route(sessionID)
 	if err != nil {
