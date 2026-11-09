@@ -1,5 +1,5 @@
 import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react'
-import { api, ApiError } from '../api/client'
+import { api, ApiError, type ProjectSummary } from '../api/client'
 import type { components } from '../api/schema'
 import { coalesce } from '../state/coalesce'
 import { initialState, isReset, needsApprovals, reducer, type State } from '../state/reducer'
@@ -7,7 +7,8 @@ import { useRoute, sessionHref, type Route } from '../route'
 import { commandTraces } from '../state/trace'
 import { useEventStream } from '../stream/useEventStream'
 import { getToken, isSessionOnly, subscribe } from '../token/token'
-import { groupProjects, ProjectScreen, ProjectsScreen, type Project } from './ProjectScreens'
+import { ProjectScreen, type Project } from './ProjectScreens'
+import { ProjectsHome } from './ProjectsHome'
 import { ApprovalsScreen } from './ApprovalsScreen'
 import { Nav } from './Nav'
 import { SettingsScreen } from './SettingsScreen'
@@ -102,6 +103,9 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
   // Whether a sessions snapshot has landed. A route cannot answer "does this id exist" without it,
   // and it cannot tell "no sessions" from "not yet", so the two states need to be distinguishable.
   const [loaded, setLoaded] = useState(false)
+  // The registered projects (GET /projects); null until the first read lands. Not part of the log, so a
+  // reset leaves them alone: only a project edit or a retry reads them again.
+  const [projects, setProjects] = useState<ProjectSummary[] | null>(null)
   const route = useRoute()
 
   // Focus follows a route change, never a data update: the key is the address, so a refetch or an
@@ -161,12 +165,21 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
     }
   }
 
+  const loadProjects = async (): Promise<void> => {
+    try {
+      setProjects((await api.projects()).projects)
+    } catch (reason) {
+      report(reason)
+    }
+  }
+
   // One in-flight request per resource, however many events ask for it. Built once: both loaders
   // only touch refs and stable setters, so the first render's closures stay correct and a re-render
   // never strands an in-flight request on a discarded loader.
   const [loaders] = useState(() => ({
     sessions: coalesce(loadSessions),
     approvals: coalesce(loadApprovals),
+    projects: coalesce(loadProjects),
   }))
 
   function resetAll(): void {
@@ -178,7 +191,7 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
   const reload = (): void => {
     setError(null)
     setRetryable(false)
-    void Promise.all([loaders.sessions(), loaders.approvals()])
+    void Promise.all([loaders.sessions(), loaders.approvals(), loaders.projects()])
   }
 
   useEffect(reload, [token, epoch, loaders])
@@ -249,6 +262,7 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
           route={route}
           state={state}
           loaded={loaded}
+          projects={projects}
           refetch={() => void loaders.approvals()}
           onSignOut={beginSignOut}
           signingOut={signingOut}
@@ -269,6 +283,7 @@ function Screens({
   route,
   state,
   loaded,
+  projects,
   refetch,
   onSignOut,
   signingOut,
@@ -276,6 +291,7 @@ function Screens({
   route: Route
   state: State
   loaded: boolean
+  projects: ProjectSummary[] | null
   refetch: () => void
   onSignOut: () => Promise<void>
   signingOut: boolean
@@ -285,10 +301,16 @@ function Screens({
   if (route.name === 'settings') return <SettingsScreen onSignOut={onSignOut} signingOut={signingOut} />
   // Nothing here can be answered before the sessions land, not even "not found": saying so early
   // would be a guess that a real session may contradict a tick later.
-  if (!loaded) return <p className="meta">Loading</p>
+  // The projects gate the same way: the home cannot say "no projects" before the list has landed.
+  if (!loaded || projects === null) return <p className="meta">Loading</p>
 
-  const projects = groupProjects(state.sessions)
-  const only = projects.at(0)
+  // A project screen holds the sessions the Node put in it (Session.project), never the provider's
+  // own project_id stamp.
+  const held = (p: ProjectSummary): Project => ({
+    id: p.id,
+    name: p.name,
+    sessions: state.sessions.filter((s) => s.project === p.id),
+  })
   // A project is its held sessions, so its commands are the ones of those sessions: the envelope
   // project_id is optional and often empty.
   const commands = (p: Project) => (
@@ -319,19 +341,12 @@ function Screens({
       )
     case 'add': // the add screen lands in its own task; until then the home stands in
     case 'projects':
-      // One project is the whole world. An operator with a single checkout should not click through
-      // an index of one, so the skip is the point of the route, not a shortcut in it.
-      if (only && projects.length === 1) {
-        return (
-          <ProjectScreen project={only} status={state.status} approvals={state.approvals} events={state.events}>
-            {commands(only)}
-          </ProjectScreen>
-        )
-      }
-      if (only) return <ProjectsScreen projects={projects} />
-      return <p className="meta">No sessions yet</p>
+      return (
+        <ProjectsHome projects={projects} sessions={state.sessions} status={state.status} approvals={state.approvals} />
+      )
     case 'project': {
-      const project = projects.find((p) => p.id === route.id)
+      const found = projects.find((p) => p.id === route.id)
+      const project = found ? held(found) : undefined
       return project ? (
         <ProjectScreen
           project={project}

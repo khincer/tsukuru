@@ -95,12 +95,12 @@ it('strips an empty #code= and exchanges nothing (W2)', async () => {
 
 it('leaves a route fragment alone and never exchanges it (W3)', async () => {
   setCredential({ credential: 'K-SECRET', id: 'd1' })
-  const calls = await boot('#/sessions/s1', snap(), approvals())
+  const calls = await boot('#/sessions/s1', snap(), approvals(), json(200, { as_of_seq: 0, projects: [] }))
 
   expect(location.hash).toBe('#/sessions/s1')
   expect(h.order).toEqual(['render'])
   // the stored credential outranks the fragment: the app boots, and only the boot calls are made
-  expect(calls.map((c) => c.url)).toEqual(['/api/v1/sessions', '/api/v1/approvals?state=pending'])
+  expect(calls.map((c) => c.url)).toEqual(['/api/v1/sessions', '/api/v1/approvals?state=pending', '/api/v1/projects'])
   expect(localStorage.getItem('tsukuru.credential')).not.toBeNull()
 })
 

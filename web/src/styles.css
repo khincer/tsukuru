@@ -291,10 +291,114 @@ body {
   grid-column: span 2;
 }
 
+/* The one cell holding what waits on the operator (a project with a pending approval, the sessions
+   of a project). It asks for two tracks and two rows; the track still decides where it lands. */
+.cell--large {
+  grid-column: span 2;
+  grid-row: span 2;
+}
+
+/* A whole row: a cell whose content is a set of fields read left to right (the repository). */
+.cell--full {
+  grid-column: 1 / -1;
+}
+
 @container (max-width: 41.5rem) {
   .cell--wide {
     grid-column: auto;
   }
+
+  .cell--large {
+    grid-column: auto;
+    grid-row: auto;
+  }
+}
+
+/* An invitation, not a fact: dashed, on the canvas, so it never reads as one more project. */
+.cell--add {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 8rem;
+  border-style: dashed;
+  background: transparent;
+}
+
+.add-link,
+.cell-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.add-link {
+  color: var(--muted);
+}
+
+.add-link:hover,
+.cell-title:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.cell-title {
+  font-size: 15px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.cell .row-dir {
+  margin: 4px 0 0;
+}
+
+/* One line of facts: counts and provider badges, separated by space rather than punctuation. */
+.cell-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 12px 0 0;
+}
+
+.cell .list {
+  margin-top: 16px;
+}
+
+/* A screen's own title: the section scale, so the page has one clear name above its grid. */
+.page-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* A secondary action drawn as a quiet border button, whether it is a button or a link. */
+.button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font: inherit;
+  font-size: 14px;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 180ms ease;
+}
+
+.button:hover:not(:disabled) {
+  border-color: var(--subtle);
+}
+
+.button:disabled {
+  color: var(--subtle);
+  cursor: default;
 }
 
 /* design.md 7.3: the accent is for the operator's attention, so only a waiting approval brings it. */

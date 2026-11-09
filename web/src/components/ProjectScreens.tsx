@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { components } from '../api/schema'
-import { projectHref, sessionHref } from '../route'
+import { sessionHref } from '../route'
 import { chronicle, Feed } from './SessionScreen'
 
 type Session = components['schemas']['Session']
@@ -11,21 +11,6 @@ export interface Project {
   id: string
   name: string
   sessions: Session[]
-}
-
-// The Node sends no projects: a project is the distinct project_id of the sessions we hold. An
-// empty id is a real bucket (a session with no project) and needs a name, or the heading is blank.
-export const projectName = (id: string): string => id || '(no project)'
-
-// First-seen order, so the index does not reshuffle under the operator on every refetch.
-export function groupProjects(sessions: Session[]): Project[] {
-  const byId = new Map<string, Project>()
-  for (const s of sessions) {
-    const found = byId.get(s.project_id)
-    if (found) found.sessions.push(s)
-    else byId.set(s.project_id, { id: s.project_id, name: projectName(s.project_id), sessions: [s] })
-  }
-  return [...byId.values()]
 }
 
 // design.md 11: a glyph beside the word, never colour on its own. `unknown` is the absence of a
@@ -56,26 +41,6 @@ export function StatusBadge({ value }: { value: string }) {
       </span>
       <span>{value}</span>
     </span>
-  )
-}
-
-export function ProjectsScreen({ projects }: { projects: Project[] }) {
-  return (
-    <ul className="list">
-      {projects.map((p) => (
-        <li className="row" key={p.id}>
-          {/* An empty id cannot round-trip through a hash (parseRoute reads it as the index), so
-              that row is a name, not a link. */}
-          {p.id ? (
-            <a className="row-link" href={projectHref(p.id)}>
-              {p.name}
-            </a>
-          ) : (
-            <span className="row-link">{p.name}</span>
-          )}
-        </li>
-      ))}
-    </ul>
   )
 }
 

@@ -46,6 +46,22 @@ it('bento: the overview grid lets the track place cells, and a wide cell drops i
   expect(decl(narrow, '.cell--wide')).toMatch(/grid-column:\s*auto/)
 })
 
+it('bento: a waiting project asks for two tracks and two rows, and drops both when one track remains', () => {
+  const large = decl(css, '.cell--large')
+  expect(large).toMatch(/grid-column:\s*span 2/)
+  expect(large).toMatch(/grid-row:\s*span 2/)
+  const narrow = block(css, css.indexOf('@container'))
+  expect(decl(narrow, '.cell--large')).toMatch(/grid-column:\s*auto/)
+  expect(decl(narrow, '.cell--large')).toMatch(/grid-row:\s*auto/)
+  expect(decl(css, '.cell--full')).toMatch(/grid-column:\s*1 \/ -1/)
+})
+
+it('bento: the Add project cell is dashed, on the canvas, never a filled card', () => {
+  const add = decl(css, '.cell--add')
+  expect(add).toMatch(/border-style:\s*dashed/)
+  expect(add).toMatch(/background:\s*transparent/)
+})
+
 it('bento: a cell is quiet — border and surface, no shadow — and only waiting approvals earn the accent', () => {
   const cell = decl(css, '.cell')
   expect(cell).toMatch(/border:\s*1px solid var\(--border\)/)

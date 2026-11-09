@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { StrictMode } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError } from '../api/client'
-import { json, stubUsage } from '../test/fetch'
+import { json, SIDE_PROJECT, stubSide, stubUsage } from '../test/fetch'
 import {
   approvalsFor,
   boot,
@@ -801,39 +801,34 @@ it('S8: the handshake probe carries the from_seq captured when it was issued', a
 // --- routing and the project screens -------------------------------------------------
 
 const projectLinks = () => document.querySelectorAll('a[href^="#/projects/"]')
+const onProject = () => history.replaceState(null, '', '/#/projects/p1')
 
-it('one project: the sessions list shows directly, with no project list and no Projects link', async () => {
+it('the home is the projects the Node registered, each a cell linking to its project', async () => {
   boot(snap(0, [one()]), approvalsRes(0))
-  render(<App />)
-
-  expect(await screen.findByText('i18n work')).toBeInTheDocument()
-  expect(screen.getByText('src/web')).toBeInTheDocument()
-  expect(projectLinks()).toHaveLength(0)
-  expect(within(screen.getByRole('main')).queryByText(/^Projects$/)).toBeNull()
-})
-
-it('two projects: a list of 2, and selecting one navigates to #/projects/{id}', async () => {
-  boot(snap(0, [one(), one({ id: 's2', project_id: 'p2', title: 'billing work' })]), approvalsRes(0))
   const u = userEvent.setup()
   render(<App />)
 
-  const links = within(await screen.findByRole('main')).getAllByRole('link')
-  expect(links.map((a) => a.getAttribute('href'))).toEqual(['#/projects/p1', '#/projects/p2'])
-  // the index names projects, it does not list their sessions
-  expect(screen.queryByText('billing work')).toBeNull()
+  const cell = await screen.findByRole('region', { name: 'p1' })
+  expect(within(cell).getByRole('link', { name: 'p1' })).toHaveAttribute('href', '#/projects/p1')
+  expect(screen.getByRole('heading', { level: 2, name: 'Projects' })).toBeInTheDocument()
+  // the home names projects; it does not list a quiet project's sessions
+  expect(screen.queryByText('i18n work')).toBeNull()
 
-  await u.click(screen.getByRole('link', { name: 'p2' }))
+  await u.click(within(cell).getByRole('link', { name: 'p1' }))
 
-  expect(await screen.findByText('billing work')).toBeInTheDocument()
-  expect(projectLinks()).toHaveLength(0)
+  expect(await screen.findByText('i18n work')).toBeInTheDocument()
 })
 
-it('no sessions: an empty state instead of a project list', async () => {
-  boot(snap(0, []), approvalsRes(0))
+it('a project holds the sessions the Node put in it, never the ones a provider stamped with its id', async () => {
+  boot(
+    snap(0, [one(), one({ id: 's2', project: null, project_id: 'p1', title: 'stamped only' })]),
+    approvalsRes(0),
+  )
+  onProject()
   render(<App />)
 
-  expect(await screen.findByText(/No sessions yet/)).toBeInTheDocument()
-  expect(projectLinks()).toHaveLength(0)
+  expect(await screen.findByText('i18n work')).toBeInTheDocument()
+  expect(screen.queryByText('stamped only')).toBeNull()
 })
 
 it.each(['#/sessions/nope', '#/projects/nope', '#/zzz'])('%s is not found and links back', async (hash) => {
@@ -847,7 +842,7 @@ it.each(['#/sessions/nope', '#/projects/nope', '#/zzz'])('%s is not found and li
 
 it('#/projects/{id} opens that project even when there is only one', async () => {
   boot(snap(0, [one()]), approvalsRes(0))
-  history.replaceState(null, '', '/#/projects/p1')
+  onProject()
   render(<App />)
 
   expect(await screen.findByText('i18n work')).toBeInTheDocument()
@@ -860,23 +855,41 @@ it('shows Loading until the sessions snapshot lands, never an empty state', asyn
   render(<App />)
 
   expect(screen.getByText('Loading')).toBeInTheDocument()
-  expect(screen.queryByText(/No sessions yet/)).toBeNull()
+  expect(screen.queryByRole('region', { name: 'p1' })).toBeNull()
 
   await openGate(() => sessionsGate.open({ as_of_seq: 0, sessions: [] }))
-  expect(await screen.findByText(/No sessions yet/)).toBeInTheDocument()
+  expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
 })
 
-it('an empty project_id shows as (no project)', async () => {
-  boot(snap(0, [one({ project_id: '' })]), approvalsRes(0))
+it('shows Loading until the project list lands too', async () => {
+  const projectsGate = gate()
+  stubSide({ projects: [projectsGate] })
+  boot(snap(0, [one()]), approvalsRes(0))
   render(<App />)
 
-  expect(await screen.findByText('(no project)')).toBeInTheDocument()
-  expect(screen.getByText('i18n work')).toBeInTheDocument()
+  await act(async () => {})
+  expect(screen.getByText('Loading')).toBeInTheDocument()
+
+  await openGate(() => projectsGate.open({ as_of_seq: 0, projects: [SIDE_PROJECT] }))
+  expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
 })
 
+it('a failed project read says why and Retry reads it again', async () => {
+  const sideCalls = stubSide({ projects: [envelope(502, 'provider down')] })
+  boot(snap(0, [one()]), approvalsRes(0), snap(0, [one()]), approvalsRes(0))
+  const u = userEvent.setup()
+  render(<App />)
+
+  expect(await screen.findByRole('alert')).toHaveTextContent('The agent provider is unavailable — provider down')
+  await u.click(screen.getByRole('button', { name: 'Retry' }))
+
+  expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
+  expect(sideCalls.filter((c) => c.url === '/api/v1/projects')).toHaveLength(2)
+})
 it('renders the title and the directory as text, never as markup', async () => {
   const xss = '<img src=x onerror=alert(1)><script>x()</script>'
   boot(snap(0, [one({ title: xss, directory: xss })]), approvalsRes(0))
+  onProject()
   render(<App />)
 
   expect(await screen.findAllByText(xss)).toHaveLength(2)
@@ -885,6 +898,7 @@ it('renders the title and the directory as text, never as markup', async () => {
 
 it('a busy session shows the working glyph and the count from the snapshot', async () => {
   boot(snap(0, [one({ status: 'busy' })]), approvalsFor(0, 's1', 2))
+  onProject()
   render(<App />)
 
   expect(await screen.findByText('busy')).toBeInTheDocument()
@@ -899,6 +913,7 @@ it('the count follows the snapshot, not the asked event', async () => {
     approvalsFor(0, 's1', 0), // nothing pending at boot
     refetch, // the one the asked event asks for
   )
+  onProject()
   render(<App />)
   await screen.findByText('i18n work')
   expect(screen.queryByText(/pending/)).toBeNull()
@@ -917,6 +932,7 @@ it('the count follows the snapshot, not the asked event', async () => {
 
 it('the badge flips to idle from a stream event, with no reload', async () => {
   const { calls, sockets } = boot(snap(0, [one({ status: 'busy' })]), approvalsRes(0))
+  onProject()
   render(<App />)
   expect(await screen.findByText('busy')).toBeInTheDocument()
   const before = calls.length
@@ -931,6 +947,7 @@ it('the badge flips to idle from a stream event, with no reload', async () => {
 
 it('a session with no status seen shows the unknown badge, with no glyph', async () => {
   boot(snap(0, [one({ status: 'unknown' })]), approvalsRes(0))
+  onProject()
   render(<App />)
 
   expect(await screen.findByText('unknown')).toBeInTheDocument()
@@ -940,6 +957,7 @@ it('a session with no status seen shows the unknown badge, with no glyph', async
 it('percent-encodes a session link', async () => {
   const id = 'C:/Users/me/proj a'
   boot(snap(0, [one({ id, title: 'spaced out' })]), approvalsRes(0))
+  onProject()
   render(<App />)
 
   await screen.findByText('spaced out')
@@ -954,6 +972,7 @@ it('an event for an unknown session id triggers a coalesced sessions refetch', a
     approvalsRes(0),
     snap(1, [one(), one({ id: 's_new', title: 'brand new' })]),
   )
+  onProject()
   render(<App />)
   await screen.findByText('i18n work')
 
@@ -981,6 +1000,7 @@ it('a frame right after the snapshot commits is matched against that snapshot', 
     })
     mo.observe(document.body, { childList: true, subtree: true, characterData: true })
   })
+  onProject()
   render(<App />)
   await landed
   await act(async () => {})
@@ -1133,13 +1153,15 @@ const step = (seq: number, commandId: string, sessionId: string, state: string, 
     payload: { command_id: commandId, kind: 'reply_permission', state, permission_id: 'per_1', reply: 'once' },
   })
 
-// Two projects: p1 holds s1 and s2, p2 holds s3.
-const twoProjects = () =>
-  snap(0, [
+// Two projects: p1 holds s1 and s2, p2 holds s3. The Node registers both.
+const twoProjects = () => {
+  stubSide({ projects: [json(200, { as_of_seq: 0, projects: [SIDE_PROJECT, { ...SIDE_PROJECT, id: 'p2', name: 'p2', path: 'C:\\work\\p2' }] })] })
+  return snap(0, [
     one(),
     one({ id: 's2', title: 'second' }),
-    one({ id: 's3', project_id: 'p2', title: 'billing work' }),
+    one({ id: 's3', project_id: 'p2', project: 'p2', title: 'billing work' }),
   ])
+}
 
 it('a project lists the commands of its held sessions, each linking to its session', async () => {
   const { sockets } = boot(twoProjects(), approvalsRes(0), approvalsRes(9), approvalsRes(9), approvalsRes(9))
@@ -1198,18 +1220,6 @@ it('a project with no commands shows the empty state under Commands', async () =
   expect(within(main).getByRole('heading', { level: 3, name: 'Commands' })).toBeInTheDocument()
   expect(within(main).getByText('No commands yet.')).toBeInTheDocument()
   expect(main.querySelectorAll('li[data-command]')).toHaveLength(0)
-})
-
-it('the single-project index lists the commands too', async () => {
-  const { sockets } = boot(snap(0, [one()]), approvalsRes(0), approvalsRes(9))
-  render(<App />)
-  await loaded()
-
-  await fold(lastSocket(sockets), step(1, 'cmd-1', 's1', 'REQUESTED'))
-
-  const main = screen.getByRole('main')
-  expect(within(main).getByRole('heading', { level: 3, name: 'Commands' })).toBeInTheDocument()
-  expect(main.querySelector('li[data-command="cmd-1"] a')).toHaveAttribute('href', '#/sessions/s1')
 })
 
 it('route focus stays on the project h2, not on the Commands h3', async () => {
