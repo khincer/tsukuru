@@ -118,6 +118,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every registered project, oldest first, with what its sessions are doing
+         * @description A session belongs to the deepest project whose folder is its working directory or contains it, compared on whole path segments (case-insensitively on Windows). Membership is computed on every read and never stored. sessions counts the member sessions per provider (only providers with at least one); waiting counts the pending approvals of member sessions; busy counts member sessions whose latest status is busy. A failed provider listing is 502, as on listSessions.
+         */
+        get: operations["listProjects"];
+        put?: never;
+        /**
+         * Register a folder as a project
+         * @description path must be an absolute path to an existing folder (on Windows, a drive-letter path; UNC and device paths are refused). It is cleaned and then never changes. Without name, the name comes from the folder name: dashes and underscores become spaces and each word starts upper-case. A refused path is 400 with a fixed message that never echoes it; a folder already added (same comparison key) is 409 project_exists.
+         */
+        post: operations["createProject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Unregister a project
+         * @description Removes the registration only. The folder, the provider's sessions and the event log are untouched.
+         */
+        delete: operations["deleteProject"];
+        options?: never;
+        head?: never;
+        /** Rename a project; the path never changes */
+        patch: operations["renameProject"];
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/commands": {
         parameters: {
             query?: never;
@@ -424,7 +469,7 @@ export interface components {
         Error: {
             error: {
                 /** @enum {string} */
-                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "credential_required" | "git_unavailable" | "internal";
+                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "credential_required" | "git_unavailable" | "unknown_project" | "project_exists" | "internal";
                 message: string;
             };
         };
@@ -578,6 +623,42 @@ export interface components {
             provider: string;
             /** @enum {string} */
             status: "busy" | "idle" | "unknown";
+        };
+        Project: {
+            id: string;
+            name: string;
+            /** @description Absolute and cleaned */
+            path: string;
+            /** Format: date-time */
+            created_at: string;
+        };
+        ProjectSummary: {
+            id: string;
+            name: string;
+            path: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Member sessions per provider name; a provider with none is absent */
+            sessions: {
+                [key: string]: number;
+            };
+            /** @description Pending approvals of member sessions */
+            waiting: number;
+            /** @description Member sessions whose latest status is busy */
+            busy: number;
+        };
+        ProjectsResponse: {
+            as_of_seq: number;
+            projects: components["schemas"]["ProjectSummary"][];
+        };
+        CreateProjectRequest: {
+            path: string;
+            /** @description Trimmed; defaults to a name derived from the folder */
+            name?: string;
+        };
+        RenameProjectRequest: {
+            /** @description Trimmed */
+            name: string;
         };
         SessionsResponse: {
             as_of_seq: number;
@@ -1004,6 +1085,118 @@ export interface operations {
             401: components["responses"]["Error"];
             403: components["responses"]["Error"];
             404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    listProjects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The projects */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectsResponse"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+        };
+    };
+    createProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Registered */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            415: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    deleteProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unregistered */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    renameProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            415: components["responses"]["Error"];
             500: components["responses"]["Error"];
         };
     };

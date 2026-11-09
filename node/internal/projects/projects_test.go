@@ -143,3 +143,17 @@ func TestMatchFoldsCaseOnWindows(t *testing.T) {
 		t.Errorf("got %q, %v", id, ok)
 	}
 }
+
+func TestCleanRefusesUNCOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("UNC paths exist on Windows only")
+	}
+	for _, p := range []string{`\\server\share\dir`, `\\?\C:\dir`, `\\.\C:\dir`, `\dir`} {
+		if _, err := Clean(p); !errors.Is(err, ErrNotAbsolute) {
+			t.Errorf("Clean(%q) = %v, want ErrNotAbsolute", p, err)
+		}
+	}
+	if got, err := Clean(`c:/Work/x`); err != nil || got != `c:\Work\x` {
+		t.Errorf("drive path: %q, %v", got, err)
+	}
+}

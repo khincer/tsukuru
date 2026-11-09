@@ -15,14 +15,19 @@ import (
 // MaxName is the longest project name, in runes, after trimming.
 const MaxName = 80
 
-// ErrNotAbsolute is returned by Clean for an empty or relative path. Its text never carries
-// the path.
+// ErrNotAbsolute is returned by Clean for an empty or relative path, and on Windows for a UNC
+// or device path. Its text never carries the path.
 var ErrNotAbsolute = errors.New("projects: path is not absolute")
 
 // Clean returns the cleaned form of an absolute path. A relative path is refused rather than
-// resolved: the Node's working directory means nothing to a remote client.
+// resolved: the Node's working directory means nothing to a remote client. On Windows only a
+// drive-letter path is accepted: a UNC or device path (\\host\share, \\?\C:) would have the
+// Node open a network share, or reach past path cleaning.
 func Clean(p string) (string, error) {
 	if p == "" || !filepath.IsAbs(p) {
+		return "", ErrNotAbsolute
+	}
+	if v := filepath.VolumeName(p); runtime.GOOS == "windows" && (len(v) != 2 || v[1] != ':') {
 		return "", ErrNotAbsolute
 	}
 	return filepath.Clean(p), nil

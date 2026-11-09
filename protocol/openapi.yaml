@@ -111,6 +111,77 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+  /api/v1/projects:
+    get:
+      operationId: listProjects
+      summary: Every registered project, oldest first, with what its sessions are doing
+      description: >-
+        A session belongs to the deepest project whose folder is its working directory or contains it,
+        compared on whole path segments (case-insensitively on Windows). Membership is computed on every
+        read and never stored. sessions counts the member sessions per provider (only providers with at
+        least one); waiting counts the pending approvals of member sessions; busy counts member sessions
+        whose latest status is busy. A failed provider listing is 502, as on listSessions.
+      security: [{bearer: []}]
+      responses:
+        '200': {description: The projects, content: {application/json: {schema: {$ref: '#/components/schemas/ProjectsResponse'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createProject
+      summary: Register a folder as a project
+      description: >-
+        path must be an absolute path to an existing folder (on Windows, a drive-letter path; UNC and
+        device paths are refused). It is cleaned and then never changes. Without name, the name comes from
+        the folder name: dashes and underscores become spaces and each word starts upper-case. A refused
+        path is 400 with a fixed message that never echoes it; a folder already added (same comparison
+        key) is 409 project_exists.
+      security: [{bearer: []}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateProjectRequest'}}}
+      responses:
+        '201': {description: Registered, content: {application/json: {schema: {$ref: '#/components/schemas/Project'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{project_id}:
+    patch:
+      operationId: renameProject
+      summary: Rename a project; the path never changes
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/RenameProjectRequest'}}}
+      responses:
+        '200': {description: Renamed, content: {application/json: {schema: {$ref: '#/components/schemas/Project'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteProject
+      summary: Unregister a project
+      description: Removes the registration only. The folder, the provider's sessions and the event log are untouched.
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '204': {description: Unregistered}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
   /api/v1/projects/{project_id}/commands:
     get:
       operationId: listProjectCommands
@@ -448,7 +519,7 @@ components:
               type: string
               enum: [bad_request, unauthorized, host_forbidden, origin_forbidden, not_found, method_not_allowed,
                 unsupported_media_type, payload_too_large, unknown_permission, unknown_command, idempotency_key_reused, provider_error,
-                too_many_connections, invalid_code, credential_required, git_unavailable, internal]
+                too_many_connections, invalid_code, credential_required, git_unavailable, unknown_project, project_exists, internal]
             message: {type: string, minLength: 1}
     ExchangeRequest:
       type: object
@@ -628,6 +699,50 @@ components:
         updated: {type: integer, minimum: 0}
         provider: {type: string, description: The provider the session belongs to}
         status: {type: string, enum: [busy, idle, unknown]}
+    Project:
+      type: object
+      additionalProperties: false
+      required: [id, name, path, created_at]
+      properties:
+        id: {type: string, pattern: '^prj-[0-9a-f]{16}$'}
+        name: {type: string, minLength: 1, maxLength: 80}
+        path: {type: string, minLength: 1, description: Absolute and cleaned, as the user chose it}
+        created_at: {type: string, format: date-time}
+    ProjectSummary:
+      type: object
+      additionalProperties: false
+      required: [id, name, path, created_at, sessions, waiting, busy]
+      properties:
+        id: {type: string, pattern: '^prj-[0-9a-f]{16}$'}
+        name: {type: string, minLength: 1, maxLength: 80}
+        path: {type: string, minLength: 1}
+        created_at: {type: string, format: date-time}
+        sessions:
+          type: object
+          description: Member sessions per provider name; a provider with none is absent
+          additionalProperties: {type: integer, minimum: 1}
+        waiting: {type: integer, minimum: 0, description: Pending approvals of member sessions}
+        busy: {type: integer, minimum: 0, description: Member sessions whose latest status is busy}
+    ProjectsResponse:
+      type: object
+      additionalProperties: false
+      required: [as_of_seq, projects]
+      properties:
+        as_of_seq: {type: integer, minimum: 0}
+        projects: {type: array, items: {$ref: '#/components/schemas/ProjectSummary'}}
+    CreateProjectRequest:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path: {type: string, minLength: 1}
+        name: {type: string, minLength: 1, maxLength: 80, description: Trimmed; defaults to a name derived from the folder}
+    RenameProjectRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 80, description: Trimmed}
     SessionsResponse:
       type: object
       additionalProperties: false
