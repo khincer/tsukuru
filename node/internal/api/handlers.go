@@ -597,23 +597,40 @@ func (h *handlers) sessionCommands(w http.ResponseWriter, r *http.Request) {
 	h.writeCommandList(w, r, rows)
 }
 
-// projectCommands is sessionCommands for a project: the same envelope, the same cap and the
-// same complete-group rebuild, but across EVERY session of the project, in creation order. There
-// is no projects table, so a project the log has never carried is 404 — the same weak-but-honest
-// notion a session uses — and a project with no commands is 200 and an empty array.
+// projectCommands is sessionCommands for a registered project: the same envelope, the same cap and
+// the same complete-group rebuild, across every session that belongs to the project now, in
+// creation order. History is found through membership, never through the project_id a provider
+// stamped on old rows. An unregistered id is 404; a project with no commands is 200 and an empty
+// array.
 func (h *handlers) projectCommands(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	pid := r.PathValue("project_id")
-	known, err := h.st.ProjectKnown(ctx, pid)
+	_, found, err := h.st.Project(ctx, pid)
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	if !known {
-		writeErr(w, 404, "not_found", "no such project")
+	if !found {
+		writeErr(w, 404, "unknown_project", "no such project")
 		return
 	}
-	rows, err := h.st.ProjectTransitions(ctx, pid)
+	ps, err := h.st.Projects(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	ss, err := h.listSessions(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	var members []string
+	for sid, p := range membership(rootsOf(ps), ss) {
+		if p == pid {
+			members = append(members, sid)
+		}
+	}
+	rows, err := h.st.SessionsTransitions(ctx, members)
 	if err != nil {
 		h.fail(w, r, err)
 		return

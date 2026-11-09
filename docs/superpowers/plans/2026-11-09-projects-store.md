@@ -156,6 +156,9 @@ CREATE TABLE projects (
 - **Relative paths**: the spec says the path "is made absolute". The Node refuses a relative path (400) instead of resolving it against its own working directory, which a remote client cannot know.
 - **Field name**: the Tsukuru project of a session or an approval is `project` (id or `null`), because `Session.project_id` already carries the provider's own project stamp and keeps that meaning.
 - **Root folder name**: a project at a drive or filesystem root has no folder name; its default name is `"Project"`.
+- **UNC and device paths**: on Windows `POST /projects` accepts only drive-letter paths; `\\host\share` and `\\?\` paths are 400 (`projects.Clean`), so a paired device cannot make the Node open a network share. Added in Task 3 (`TestCleanRefusesUNCOnWindows`, `TestCreateProjectRefusesUNCOnWindows`).
+- **Error codes**: the new 404 is `unknown_project` and the 409 is `project_exists` (both added to the `Error.code` enum), following `unknown_command`.
+- **Project commands need the listing**: `GET /projects/{id}/commands` reads membership from the provider listing, so a failed listing is 502 (as on `GET /sessions`) where it used to read the log only.
 - **Approvals with an unknown session**: when the provider does not list a pending approval's session (or the listing fails), its `project` is `null`, so it groups under "Other folders" rather than being hidden.
 
 ## Out of this slice

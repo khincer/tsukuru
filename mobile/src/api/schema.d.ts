@@ -192,7 +192,7 @@ export interface paths {
         };
         /**
          * Every command of a project, terminal and open alike
-         * @description The project-scoped twin of listSessionCommands, and the same envelope: commands come back in creation order, each rebuilt from its own complete group of transition rows, across every session of the project. There is no projects table, so a project the log has never carried is 404 and a project with no commands is 200 with an empty array. The list is read-only and appends nothing, so as_of_seq does not move. At most 1000 commands are returned: truncated is then true and the OLDEST commands are the ones kept.
+         * @description The project-scoped twin of listSessionCommands, and the same envelope: commands come back in creation order, each rebuilt from its own complete group of transition rows, across every session that belongs to the project now. project_id is a registered Tsukuru project id: history is found through the member sessions, never through the project id a provider stamped on old rows. An unregistered id is 404 unknown_project, a project with no commands is 200 with an empty array, and a failed provider listing is 502. The list is read-only and appends nothing, so as_of_seq does not move. At most 1000 commands are returned: truncated is then true and the OLDEST commands are the ones kept.
          */
         get: operations["listProjectCommands"];
         put?: never;
@@ -1275,6 +1275,7 @@ export interface operations {
             403: components["responses"]["Error"];
             404: components["responses"]["Error"];
             500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
         };
     };
     listSessionCommands: {
