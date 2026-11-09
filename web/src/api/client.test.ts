@@ -480,3 +480,73 @@ describe('devices and node', () => {
     expect(node).toEqual(info)
   })
 })
+
+describe('projects, providers and folders', () => {
+  it('builds method, path, query and body for every project call', async () => {
+    const project = { id: 'prj-1', name: 'Tsukuru', path: 'C:\\w\\tsukuru', created_at: '2026-11-09T00:00:00Z' }
+    const calls = stubFetch(
+      json(200, { providers: [{ name: 'claude', status: 'available' }] }),
+      json(200, { as_of_seq: 3, projects: [] }),
+      json(201, project),
+      json(200, project),
+      new Response(null, { status: 204 }),
+      json(200, { suggestions: [] }),
+      json(200, { path: null, parent: null, entries: [], truncated: false }),
+      json(200, { path: 'C:\\w', parent: 'C:\\', entries: [], truncated: false }),
+      json(200, { git: false }),
+      json(202, { session_id: 'ses_9' }),
+    )
+    expect((await api.providers()).providers[0]?.name).toBe('claude')
+    expect((await api.projects()).as_of_seq).toBe(3)
+    expect(await api.createProject('C:\\w\\tsukuru', 'Tsukuru')).toEqual(project)
+    expect(await api.renameProject('prj-1', 'New')).toEqual(project)
+    await api.deleteProject('prj-1')
+    await api.suggestions()
+    await api.dirs()
+    await api.dirs('C:\\w & co')
+    expect(await api.repo('prj/1')).toEqual({ git: false })
+    expect(await api.createSession('prj-1', 'claude', 'fix the build')).toEqual({ session_id: 'ses_9' })
+
+    expect(calls.map((c) => [c.method, c.url])).toEqual([
+      ['GET', '/api/v1/providers'],
+      ['GET', '/api/v1/projects'],
+      ['POST', '/api/v1/projects'],
+      ['PATCH', '/api/v1/projects/prj-1'],
+      ['DELETE', '/api/v1/projects/prj-1'],
+      ['GET', '/api/v1/projects/suggestions'],
+      ['GET', '/api/v1/fs/dirs'],
+      ['GET', '/api/v1/fs/dirs?path=C%3A%5Cw%20%26%20co'],
+      ['GET', '/api/v1/projects/prj%2F1/repo'],
+      ['POST', '/api/v1/projects/prj-1/sessions'],
+    ])
+    expect(JSON.parse(calls[2]?.body ?? '')).toEqual({ path: 'C:\\w\\tsukuru', name: 'Tsukuru' })
+    expect(JSON.parse(calls[3]?.body ?? '')).toEqual({ name: 'New' })
+    expect(JSON.parse(calls[9]?.body ?? '')).toEqual({ provider: 'claude', prompt: 'fix the build' })
+    // only starting a session is a command; reads and project edits carry no key
+    expect(calls.map((c) => c.headers.has('Idempotency-Key'))).toEqual([
+      false, false, false, false, false, false, false, false, false, true,
+    ])
+    for (const c of calls) expect(c.headers.get('Authorization')).toBe(`Bearer ${T}`)
+  })
+
+  it('a project without a chosen name sends only the path', async () => {
+    const calls = stubFetch(json(201, { id: 'prj-1', name: 'X', path: '/x', created_at: '' }))
+    await api.createProject('/x')
+    expect(JSON.parse(calls[0]?.body ?? '')).toEqual({ path: '/x' })
+  })
+
+  it('every start is a new action with its own Idempotency-Key', async () => {
+    const calls = stubFetch(json(202, { session_id: 'a' }), json(202, { session_id: 'b' }))
+    await api.createSession('prj-1', 'claude', 'one')
+    await api.createSession('prj-1', 'claude', 'one')
+    const [a, b] = calls.map((c) => c.headers.get('Idempotency-Key'))
+    expect(a).toBeTruthy()
+    expect(a).not.toBe(b)
+  })
+
+  it('a refused start surfaces the error code', async () => {
+    stubFetch(envelope(409, 'provider_unavailable', 'the provider is not available'))
+    const e = await caught(api.createSession('prj-1', 'opencode', 'x'))
+    expect([e.status, e.code]).toEqual([409, 'provider_unavailable'])
+  })
+})
