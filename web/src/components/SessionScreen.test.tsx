@@ -80,6 +80,7 @@ const view = ({
   commands = {},
   approvals = [],
   refetch = () => {},
+  projectName,
 }: {
   session?: components['schemas']['Session']
   events?: Event[]
@@ -87,7 +88,8 @@ const view = ({
   commands?: Record<string, Command>
   approvals?: components['schemas']['Approval'][]
   refetch?: () => void
-}) => ({ session, events, status, commands, approvals, refetch })
+  projectName?: string
+}) => ({ session, events, status, commands, approvals, refetch, projectName })
 
 const show = (over: Parameters<typeof view>[0] = {}) => render(<SessionScreen {...view(over)} />)
 
@@ -257,12 +259,12 @@ it('already_resolved is information and FAILED is a fault, with or without a rea
 
 it('shows what will happen, the project, the risk and the full payload as text', () => {
   const raw = { tool: 'bash', command: 'rm -rf ./data', cwd: 'services/billing-api', why: 'the agent asked' }
-  show({ approvals: [approval({ raw })] })
+  show({ approvals: [approval({ raw })], projectName: 'Champions Draw' })
   const c = card()
 
   expect(within(c).getByText('rm -rf ./data')).toBeInTheDocument()
   expect(within(c).getByText('the agent asked')).toBeInTheDocument()
-  expect(within(c).getByText('p1')).toBeInTheDocument() // the affected project
+  expect(within(c).getByText('Champions Draw')).toBeInTheDocument() // the affected project, by its Tsukuru name
   expect(within(c).getByText('src/web')).toBeInTheDocument() // the affected environment
   expect(within(c).getByText('high')).toBeInTheDocument()
   expect(within(c).getByText(/matched/i)).toHaveTextContent('rm -rf')

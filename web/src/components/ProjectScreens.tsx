@@ -177,6 +177,7 @@ export function ProjectScreen({
               session={s}
               events={events}
               refetch={refetch}
+              projectName={project.name}
               title={
                 <a className="link" href={sessionHref(s.id)}>
                   {s.title || s.id}

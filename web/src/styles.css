@@ -439,6 +439,27 @@ body {
   margin: 0;
 }
 
+/* The inbox: one group per project, named by the project, then Other folders. */
+.inbox-group {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.inbox-group[aria-label] {
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.inbox-project {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+}
+
 /* Add project: suggestions beside the browser, placed by the same track as every bento. */
 .add-grid {
   display: grid;

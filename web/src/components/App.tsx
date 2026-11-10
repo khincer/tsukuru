@@ -354,6 +354,7 @@ function Screens({
     case 'approvals':
       return (
         <ApprovalsScreen
+          projects={projects}
           sessions={state.sessions}
           approvals={state.approvals}
           events={state.events}
@@ -403,6 +404,7 @@ function Screens({
           commands={state.commands}
           approvals={state.approvals}
           refetch={refetch}
+          projectName={projects.find((p) => p.id === session.project)?.name}
         />
       )
     }

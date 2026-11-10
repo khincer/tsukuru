@@ -24,6 +24,8 @@ export interface SessionProps {
   approvals: Approval[]
   /** Re-read the pending snapshot. The Node owns the pending rule, so the list is never derived here. */
   refetch: () => void
+  /** The name of the Tsukuru project the session is in, when it is in one. */
+  projectName?: string
 }
 
 // design.md 14: a chronicle, not a wall of cards. A clock time, a word, and the provider's own words
@@ -66,7 +68,7 @@ export function chronicle(events: Event[], sessionId?: string): Event[] {
   return Array.from(new Map(mine.map((e) => [e.seq, e])).values()).sort((a, b) => a.seq - b.seq)
 }
 
-export function SessionScreen({ session, events, status, commands, approvals, refetch }: SessionProps) {
+export function SessionScreen({ session, events, status, commands, approvals, refetch, projectName }: SessionProps) {
   return (
     <section className="session">
       <div className="project-head">
@@ -91,6 +93,7 @@ export function SessionScreen({ session, events, status, commands, approvals, re
         session={session}
         events={events}
         refetch={refetch}
+        projectName={projectName}
       />
       {/* Uncontrolled and closed: the trace is derived from held events, so it needs no state, and a
           pending approval above it is never pushed down. The h3 gives the list its heading. */}
@@ -223,6 +226,7 @@ export function Approvals({
   events,
   refetch,
   title,
+  projectName,
 }: {
   rows: Approval[]
   session: Session
@@ -230,6 +234,8 @@ export function Approvals({
   refetch: () => void
   /** A heading for the group, rendered only while the group itself renders (the inbox uses it). */
   title?: ReactNode
+  /** The Tsukuru project the session is in, by name; absent when it is in none. */
+  projectName?: string
 }) {
   // One answer in flight for the whole screen: the operator should never be halfway through two
   // decisions, and a second click is not a second request.
@@ -281,6 +287,7 @@ export function Approvals({
           key={approval.permission_id}
           approval={approval}
           session={session}
+          projectName={projectName}
           busy={busy !== null}
           onReply={(reply) => void answer(approval.permission_id, reply)}
         />
@@ -304,11 +311,13 @@ export function Approvals({
 function ApprovalCard({
   approval,
   session,
+  projectName,
   busy,
   onReply,
 }: {
   approval: Approval
   session: Session
+  projectName?: string
   busy: boolean
   onReply: (reply: Reply) => void
 }) {
@@ -324,7 +333,8 @@ function ApprovalCard({
       <dl className="facts">
         <div className="fact">
           <dt>Project</dt>
-          <dd>{session.project_id || '(no project)'}</dd>
+          {/* The Tsukuru project, never project_id: that is the provider's own stamp. */}
+          <dd>{projectName ?? 'Not in a project'}</dd>
         </div>
         <div className="fact">
           <dt>Directory</dt>
