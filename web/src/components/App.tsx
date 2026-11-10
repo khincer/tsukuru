@@ -3,12 +3,13 @@ import { api, ApiError, type ProjectSummary } from '../api/client'
 import type { components } from '../api/schema'
 import { coalesce } from '../state/coalesce'
 import { initialState, isReset, needsApprovals, reducer, type State } from '../state/reducer'
-import { useRoute, sessionHref, type Route } from '../route'
+import { projectHref, useRoute, sessionHref, type Route } from '../route'
 import { commandTraces } from '../state/trace'
 import { useEventStream } from '../stream/useEventStream'
 import { getToken, isSessionOnly, subscribe } from '../token/token'
 import { ProjectScreen, type Project } from './ProjectScreens'
 import { ProjectsHome } from './ProjectsHome'
+import { AddProject } from './AddProject'
 import { ApprovalsScreen } from './ApprovalsScreen'
 import { Nav } from './Nav'
 import { SettingsScreen } from './SettingsScreen'
@@ -271,7 +272,11 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
             await loaders.sessions()
             location.hash = sessionHref(sid)
           }}
-          onSignOut={beginSignOut}
+          onAdded={async (p) => {
+            // membership moves with a new project, so every snapshot it decides is read again
+            await Promise.all([loaders.projects(), loaders.sessions(), loaders.approvals()])
+            location.hash = projectHref(p.id)
+          }}          onSignOut={beginSignOut}
           signingOut={signingOut}
         />
         <p className="meta">
@@ -294,6 +299,7 @@ function Screens({
   refetch,
   onProjects,
   onStarted,
+  onAdded,
   onSignOut,
   signingOut,
 }: {
@@ -306,6 +312,8 @@ function Screens({
   onProjects: () => void
   /** A session was started: open it once the snapshot holds it. */
   onStarted: (sessionId: string) => Promise<void>
+  /** A project was added: open it once the list holds it. */
+  onAdded: (project: { id: string }) => Promise<void>
   onSignOut: () => Promise<void>
   signingOut: boolean
 }) {
@@ -352,8 +360,11 @@ function Screens({
           refetch={refetch}
         />
       )
-    case 'add': // the add screen lands in its own task; until then the home stands in
+    case 'add':
+      return <AddProject first={projects.length === 0} onAdded={onAdded} />
     case 'projects':
+      // With no project yet the app opens on the welcome screen: it is the same Add project screen.
+      if (projects.length === 0) return <AddProject first onAdded={onAdded} />
       return (
         <ProjectsHome projects={projects} sessions={state.sessions} status={state.status} approvals={state.approvals} />
       )

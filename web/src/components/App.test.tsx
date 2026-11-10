@@ -931,6 +931,31 @@ it('starting a session from a project opens it once the sessions snapshot holds 
     ['GET', '/api/v1/sessions'],
   ])
 })
+it('with no project the app opens on "Add your first project", and adding one opens it', async () => {
+  const p2 = { ...SIDE_PROJECT, id: 'prj-new', name: 'Fresh', path: '/x' }
+  stubSide({
+    projects: [json(200, { as_of_seq: 0, projects: [] }), json(200, { as_of_seq: 0, projects: [p2] })],
+    suggestions: [json(200, { suggestions: [{ path: '/x', name: 'Fresh', sessions: { fake: 1 }, git: false }] })],
+  })
+  boot(snap(0, []), approvalsRes(0), json(201, p2), snap(0, []), approvalsRes(0))
+  const u = userEvent.setup()
+  render(<App />)
+
+  expect(await screen.findByRole('heading', { level: 2, name: 'Add your first project' })).toBeInTheDocument()
+  await u.click(await screen.findByRole('button', { name: 'Add Fresh' }))
+
+  await waitFor(() => expect(location.hash).toBe('#/projects/prj-new'))
+  expect(await screen.findByRole('heading', { level: 2, name: 'Fresh' })).toBeInTheDocument()
+})
+
+it('#/add is the same screen with the plain heading once projects exist', async () => {
+  boot(snap(0, [one()]), approvalsRes(0))
+  history.replaceState(null, '', '/#/add')
+  render(<App />)
+
+  expect(await screen.findByRole('heading', { level: 2, name: 'Add project' })).toBeInTheDocument()
+  expect(within(screen.getByRole('navigation', { name: 'Primary' })).getByRole('link', { name: 'Projects' })).toHaveAttribute('aria-current', 'page')
+})
 it('renders the title and the directory as text, never as markup', async () => {
   const xss = '<img src=x onerror=alert(1)><script>x()</script>'
   boot(snap(0, [one({ title: xss, directory: xss })]), approvalsRes(0))

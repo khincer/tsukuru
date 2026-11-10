@@ -439,6 +439,62 @@ body {
   margin: 0;
 }
 
+/* Add project: suggestions beside the browser, placed by the same track as every bento. */
+.add-grid {
+  display: grid;
+  gap: 24px;
+  grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
+  margin-bottom: 24px;
+}
+
+.crumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.crumbs li + li::before {
+  content: '›';
+  margin-right: 8px;
+  color: var(--subtle);
+}
+
+.crumbs [aria-current] {
+  color: var(--text);
+}
+
+.crumb,
+.folder {
+  padding: 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.crumb:hover,
+.folder:hover span {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.folder {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
 /* The new session sheet: a region of its own under the header, never a floating card. */
 .sheet {
   max-width: 40rem;
