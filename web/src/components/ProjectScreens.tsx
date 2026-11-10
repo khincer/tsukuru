@@ -4,7 +4,7 @@ import type { components } from '../api/schema'
 import { sessionHref } from '../route'
 import { parseDiff } from '../state/diff'
 import { age, plural, subfolder, type Status } from './projectModel'
-import { BackIcon, FolderIcon, GitIcon, PencilIcon, PlusIcon, ProviderBadge, TrashIcon } from './icons'
+import { BackIcon, FolderIcon, GitHubIcon, GitIcon, PencilIcon, PlusIcon, ProviderBadge, TrashIcon } from './icons'
 import { NewSessionSheet } from './NewSession'
 import { Approvals, ChangesTab, chronicle, Feed } from './SessionScreen'
 import { errorText } from './ui'
@@ -139,16 +139,19 @@ export function ProjectScreen({
         onChanged={onChanged}
         onRemoved={onRemoved}
         actions={
-          <button
-            type="button"
-            className="button"
-            ref={opener}
-            aria-expanded={sheet}
-            onClick={() => setSheet((open) => !open)}
-          >
-            <PlusIcon />
-            <span>New session</span>
-          </button>
+          <>
+            <RepositoryButton repo={repo} error={repoError} />
+            <button
+              type="button"
+              className="button"
+              ref={opener}
+              aria-expanded={sheet}
+              onClick={() => setSheet((open) => !open)}
+            >
+              <PlusIcon />
+              <span>New session</span>
+            </button>
+          </>
         }
       >
         <p className="project-summary">
@@ -218,7 +221,6 @@ export function ProjectScreen({
           )}
         </section>
         <ChangesCell sessions={sessions} root={project.path} />
-        <RepositoryCell repo={repo} error={repoError} />
         {recent.length > 0 ? (
           <section className="cell cell--wide" aria-label="Recent activity">
             <h3 className="cell-name">Recent activity</h3>
@@ -443,9 +445,54 @@ function ChangesCell({ sessions, root }: { sessions: Session[]; root: string }) 
   )
 }
 
-// --- the Repository cell --------------------------------------------------------------------------
+// --- the Repository popup -------------------------------------------------------------------------
 
-function RepositoryCell({ repo, error }: { repo: RepoSummary | null; error: string | null }) {
+// The repository facts open from a header button rather than taking a cell: they are looked up,
+// not watched. The popup is not modal: Escape or a click outside closes it, and focus goes back to
+// the button that opened it.
+function RepositoryButton({ repo, error }: { repo: RepoSummary | null; error: string | null }) {
+  const [open, setOpen] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  const wrap = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      setOpen(false)
+      button.current?.focus()
+    }
+    const onDown = (e: MouseEvent) => {
+      if (wrap.current && e.target instanceof Node && !wrap.current.contains(e.target)) setOpen(false)
+    }
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('mousedown', onDown)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('mousedown', onDown)
+    }
+  }, [open])
+
+  return (
+    <div className="popover-anchor" ref={wrap}>
+      <button
+        type="button"
+        className="button button--icon"
+        ref={button}
+        aria-label="Repository"
+        title="Repository"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <GitHubIcon size={18} />
+      </button>
+      {open ? <RepositoryFacts repo={repo} error={error} /> : null}
+    </div>
+  )
+}
+
+function RepositoryFacts({ repo, error }: { repo: RepoSummary | null; error: string | null }) {
   const rows: Array<[string, string]> = []
   if (repo?.git) {
     if (repo.origin) rows.push(['Origin', repo.origin])
@@ -467,7 +514,7 @@ function RepositoryCell({ repo, error }: { repo: RepoSummary | null; error: stri
     }
   }
   return (
-    <section className="cell cell--full" aria-label="Repository">
+    <div className="popover" role="dialog" aria-label="Repository">
       <h3 className="cell-name">Repository</h3>
       {error ? (
         <p className="notice" role="alert">
@@ -487,6 +534,6 @@ function RepositoryCell({ repo, error }: { repo: RepoSummary | null; error: stri
           ))}
         </dl>
       ) : null}
-    </section>
+    </div>
   )
 }

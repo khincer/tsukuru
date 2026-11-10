@@ -125,9 +125,8 @@ body {
   opacity: 1;
 }
 
+/* The app fills the window: on a wide screen the bento gains tracks instead of empty margins. */
 .shell {
-  max-width: 72rem;
-  margin: 0 auto;
   padding: 0 24px 64px;
   display: grid;
   grid-template-columns: 12rem minmax(0, 1fr);
@@ -586,6 +585,32 @@ body {
 
 .button:hover:not(:disabled) {
   border-color: var(--subtle);
+}
+
+/* An icon-only button carries its name in aria-label and title. */
+.button--icon {
+  padding: 8px;
+}
+
+/* A non-modal popup under the button that opened it: a quiet surface like a cell, never a shadow. */
+.popover-anchor {
+  position: relative;
+}
+
+.popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 10;
+  width: min(32rem, calc(100vw - 48px));
+  padding: 16px;
+  border: 1px solid var(--subtle);
+  background: var(--surface);
+}
+
+.popover dd {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .button:disabled {

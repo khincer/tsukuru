@@ -149,11 +149,39 @@ it('cells come in the design.md 9 order, which is also the one-column collapse o
     'Attention',
     'Sessions',
     'Changes',
-    'Repository',
     'Recent activity',
   ])
   expect(cellNamed('Sessions').className).toContain('cell--large')
-  expect(cellNamed('Repository').className).toContain('cell--full')
+})
+
+// The repository facts live behind a header button, not in a cell at the bottom of the page.
+const openRepo = async () => {
+  const button = screen.getByRole('button', { name: 'Repository' })
+  await userEvent.click(button)
+  return { button, popup: screen.getByRole('dialog', { name: 'Repository' }) }
+}
+
+it('repository opens from a header button as a popup, and Escape closes it back to the button', async () => {
+  stubQueuedFetch()
+  show([])
+  const button = screen.getByRole('button', { name: 'Repository' })
+  expect(button).toHaveAttribute('aria-expanded', 'false')
+  expect(button.closest('.project-actions')).not.toBeNull()
+  expect(screen.queryByRole('dialog', { name: 'Repository' })).toBeNull()
+  const { popup } = await openRepo()
+  expect(button).toHaveAttribute('aria-expanded', 'true')
+  expect(popup.closest('.bento')).toBeNull()
+  await userEvent.keyboard('{Escape}')
+  expect(screen.queryByRole('dialog', { name: 'Repository' })).toBeNull()
+  expect(button).toHaveFocus()
+})
+
+it('repository popup closes on a click outside it', async () => {
+  stubQueuedFetch()
+  show([])
+  await openRepo()
+  await userEvent.click(screen.getByRole('heading', { level: 2 }))
+  expect(screen.queryByRole('dialog', { name: 'Repository' })).toBeNull()
 })
 
 it('attention holds the project’s waiting approvals with Approve and Reject, and earns the accent', () => {
@@ -269,7 +297,7 @@ it('repository shows every field the Node read, as text', async () => {
     ],
   })
   show([])
-  const cell = cellNamed('Repository')
+  const { popup: cell } = await openRepo()
   expect(await within(cell).findByText('github.com/khincer/<b>tsukuru</b>')).toBeInTheDocument()
   expect(document.querySelector('b')).toBeNull()
   expect(within(cell).getByText('feat/projects from origin/main')).toBeInTheDocument()
@@ -284,7 +312,8 @@ it('repository shows every field the Node read, as text', async () => {
 it('repository says "Not a Git repository" when the Node answers git:false', async () => {
   stubQueuedFetch()
   show([])
-  expect(await within(cellNamed('Repository')).findByText('Not a Git repository')).toBeInTheDocument()
+  const { popup } = await openRepo()
+  expect(await within(popup).findByText('Not a Git repository')).toBeInTheDocument()
 })
 
 it('recent activity holds the top of this project’s chronicle only', () => {

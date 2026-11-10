@@ -25,6 +25,8 @@ it('has exactly one @media rule: max-width 48rem', () => {
 it('wide: .shell is a two-column grid with a sidebar and a stacked nav list', () => {
   const wide = css.slice(0, css.indexOf('@media'))
   expect(decl(wide, '.shell')).toMatch(/grid-template-columns:\s*12rem minmax\(0, 1fr\)/)
+  // the app fills the window: no centred column with empty margins on a wide screen
+  expect(decl(wide, '.shell')).not.toMatch(/max-width/)
   expect(decl(wide, '.nav-list')).toMatch(/flex-direction:\s*column/)
 })
 
