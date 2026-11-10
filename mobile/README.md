@@ -1,7 +1,9 @@
 # Tsukuru mobile
 
-Expo (React Native) client for Tsukuru: approvals inbox, sessions, push. Self-contained: its own
-`package.json` and lockfile; Node, web and desktop do not depend on it.
+Expo (React Native) client for Tsukuru, Android only: projects, approvals inbox, sessions, push.
+Self-contained: its own
+`package.json` and lockfile; Node, web and desktop do not depend on it. Adding, renaming and
+removing projects and the folder browser stay on the desktop and web clients.
 
 ## Pinned versions
 
@@ -34,7 +36,7 @@ not available in Expo Go.
 ```sh
 npm ci
 npx expo start                                   # JS only: sessions and approvals, no push
-EAS_PROJECT_ID=<id> eas build --profile development --platform ios   # or android
+EAS_PROJECT_ID=<id> eas build --profile development --platform android
 ```
 
 To pair, open **Settings → Add a phone** on the desktop or web client (already paired), then tap
@@ -44,15 +46,15 @@ pair link the Node prints (`https://<machine>.<tailnet>.ts.net/#code=...`) inste
 code is exchanged once and not kept, and a scanned link is never shown. **Sign out** removes the push token, revokes this device
 and clears the stored credential.
 
-Push is off, and the app works without it, when there is no `EAS_PROJECT_ID`, on a simulator, or
+Push is off, and the app works without it, when there is no `EAS_PROJECT_ID`, on an emulator, or
 when notification permission is refused.
 
 ## What you set up yourself
 
-- An Apple Developer account (paid) for iOS push.
+- `android.package` in `app.config.ts`: it is not set yet and must be, before the first EAS build.
 - An EAS project (`eas init`): its id goes in `EAS_PROJECT_ID`, which feeds
   `extra.eas.projectId` in `app.config.ts`. It is read at build time and not committed.
-- Push credentials in EAS: an APNs key for iOS and an FCM v1 service account for Android.
+- Push credentials in EAS: an FCM v1 service account.
 - App icon and splash assets: none are committed yet, and an EAS build needs them.
 - Tailscale on the phone, signed in to the same tailnet as the Node.
 - On the Node: `TSUKURU_PUBLIC_URL` set to the `https://` origin `tailscale serve` prints.
@@ -68,7 +70,7 @@ CI covers the logic with mocks. These need a real phone:
   banner shows.
 - S-MA-18: tapping the notification opens the approvals inbox, from a cold start and from a
   running app.
-- S-MA-19: connect over `wss://` from iOS and Android. If the Node refuses the upgrade because of
+- S-MA-19: connect over `wss://` from Android. If the Node refuses the upgrade because of
   the Origin header, set `TSUKURU_ALLOWED_ORIGINS` and note the value here.
 - S-MA-20: end to end: pair, receive the push, open the inbox, reply, the agent resumes; send a
   prompt and abort; status updates live; revoking the device stops the pushes.
