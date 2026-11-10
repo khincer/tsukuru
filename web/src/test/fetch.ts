@@ -79,6 +79,12 @@ const SIDE: Record<string, { match: RegExp; fallback: () => Response; when?: () 
     fallback: () => json(200, { path: null, parent: null, entries: [], truncated: false }),
   },
   repo: { match: /^\/api\/v1\/projects\/[^/]+\/repo$/, fallback: () => json(200, { git: false }) },
+  // messages: the session screen's transcript reads on mount and after each finished run, so it is a
+  // side read like usage; the Transcript rows script it with stubSide({ messages: [...] }).
+  messages: {
+    match: /^\/api\/v1\/sessions\/[^/]+\/messages(\?|$)/,
+    fallback: () => json(200, { messages: [], truncated: false }),
+  },
   git: {
     match: /^\/api\/v1\/git\/status\?/,
     when: () => location.hash.startsWith('#/projects/'),

@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import type { components } from '../api/schema'
 import type { State } from '../state/reducer'
-import { json, stubUsage } from '../test/fetch'
+import { json, stubSide, stubUsage } from '../test/fetch'
 import { approvalsFor, boot, fold, gate, one, openGate, snap, statusEvent, TOKEN } from '../test/harness'
 import { lastSocket } from '../test/mockws'
 import { App } from './App'
@@ -1317,32 +1317,62 @@ it('the screen keeps exactly one h2, so the route focus rule lands on the title'
   expect(document.querySelectorAll('h2')).toHaveLength(1)
 })
 
-it('mounts a closed Transcript section right after Changes, and a closed section reads nothing', () => {
-  const { calls } = boot()
+const talk = (t: string) =>
+  json(200, { messages: [{ id: 'm1', role: 'user', time: 1, parts: [{ type: 'text', text: t, truncated: false }] }], truncated: false })
+
+it('the screen reads header, banner, approvals, feed, Changes, Transcript, then the docked prompt box', () => {
+  boot()
+  show({ events: [note(1, 's1', 'hello')], approvals: [approval()] })
+  const order = [
+    document.querySelector('.project-head'),
+    document.querySelector('.result'),
+    document.querySelector('.approvals'),
+    document.querySelector('.feed'),
+    screen.getByText('Changes', { selector: 'summary' }).closest('details'),
+    document.querySelector('.transcript'),
+    document.querySelector('form.controls'),
+  ] as Element[]
+  for (const el of order) expect(el).not.toBeNull()
+  expect([...(document.querySelector('.session') as Element).children]).toEqual(order)
+})
+
+it('mounting the screen reads the transcript once, shown as a chat with no disclosure to open', async () => {
+  boot()
+  const calls = stubSide({ messages: [talk('hi there')] })
   show()
-  const changes = screen.getByText('Changes', { selector: 'summary' }).closest('details') as HTMLDetailsElement
-  const transcript = screen.getByText('Transcript', { selector: 'summary' }).closest('details') as HTMLDetailsElement
-  expect(changes.nextElementSibling).toBe(transcript)
-  expect(transcript.open).toBe(false)
-  expect(calls).toHaveLength(0)
+  await waitFor(() => expect(screen.getByText('hi there')).toBeTruthy())
+  expect(screen.queryByText('Transcript', { selector: 'summary' })).toBeNull()
+  expect(screen.getByText('hi there').closest('details')).toBeNull()
+  expect(calls.map((c) => c.url)).toEqual(['/api/v1/sessions/s1/messages'])
+})
+
+it('a busy to idle status reads the transcript again, so the new reply appears without a refresh', async () => {
+  boot()
+  const calls = stubSide({ messages: [talk('before'), talk('after the run')] })
+  const { rerender } = show({ status: statusOf('s1', 'busy') })
+  await waitFor(() => expect(screen.getByText('before')).toBeTruthy())
+  rerender(<SessionScreen {...view({ status: statusOf('s1', 'busy') })} />)
+  expect(calls).toHaveLength(1)
+  rerender(<SessionScreen {...view({ status: statusOf('s1', 'idle') })} />)
+  await waitFor(() => expect(screen.getByText('after the run')).toBeTruthy())
+  expect(calls).toHaveLength(2)
 })
 
 it('switching session remounts the Transcript, so the previous session talk is gone in the same commit', async () => {
-  const { calls } = boot(json(200, { messages: [{ id: 'm1', role: 'user', time: 1, parts: [{ type: 'text', text: 'belongs to s1', truncated: false }] }], truncated: false }))
+  boot()
+  const calls = stubSide({ messages: [talk('belongs to s1'), gate()] })
   const { rerender } = show()
-  const before = screen.getByText('Transcript', { selector: 'summary' }).closest('details') as HTMLDetailsElement
-  await userEvent.click(screen.getByText('Transcript', { selector: 'summary' }))
+  const before = document.querySelector('.transcript') as HTMLElement
   await waitFor(() => expect(screen.getByText('belongs to s1')).toBeTruthy())
 
   rerender(<SessionScreen {...view({ session: S2 })} />)
 
   // a reset that runs in an effect lets one frame show s1 words under s2; a new mount cannot
-  const after = screen.getByText('Transcript', { selector: 'summary' }).closest('details') as HTMLDetailsElement
+  const after = document.querySelector('.transcript') as HTMLElement
   expect(after).not.toBe(before)
   expect(before.isConnected).toBe(false)
-  expect(after.open).toBe(false)
   expect(screen.queryByText('belongs to s1')).toBeNull()
-  expect(calls).toHaveLength(1) // closed again: nothing is read for s2 until it is opened
+  await waitFor(() => expect(calls.map((c) => c.url)).toEqual(['/api/v1/sessions/s1/messages', '/api/v1/sessions/s2/messages']))
 })
 
 // --- the usage line in the header ------------------------------------------------------------

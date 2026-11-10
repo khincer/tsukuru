@@ -98,7 +98,7 @@ export function SessionScreen({ session, events, status, commands, approvals, re
       <Feed rows={chronicle(events, session.id)} />
       <ChangesTab session={session} />
       {/* Keyed on the session: a new session is a new mount, so the old one never paints for a frame under the new name. */}
-      <Transcript key={session.id} session={session} />
+      <Transcript key={session.id} session={session} state={status[session.id]?.value} />
       <Controls session={session} />
     </section>
   )

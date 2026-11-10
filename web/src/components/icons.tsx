@@ -66,6 +66,13 @@ export const TrashIcon = ({ size }: IconProps) => (
   </Svg>
 )
 
+// An open circle with its arrowhead: read it again.
+export const RefreshIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v4h-4" />
+  </Svg>
+)
+
 // A branch: two commits on a line and one that left it.
 export const GitIcon = ({ size }: IconProps) => (
   <Svg size={size}>
