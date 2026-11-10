@@ -197,3 +197,43 @@ describe("push token", () => {
     expect(String((err as Error).message) + String((err as Error).stack)).not.toContain(PUSH);
   });
 });
+
+describe("projects, providers and new sessions", () => {
+  it("reads projects, providers and a repository summary without an Idempotency-Key", async () => {
+    const { calls, client } = make(
+      json(200, { as_of_seq: 3, projects: [] }),
+      json(200, { providers: [{ name: "claude", status: "available" }] }),
+      json(200, { git: false }),
+    );
+    expect(await client.projects()).toEqual({ as_of_seq: 3, projects: [] });
+    expect((await client.providers()).providers[0]!.name).toBe("claude");
+    expect(await client.repo("p 1")).toEqual({ git: false });
+    expect(calls.map((c) => [c.method, c.url])).toEqual([
+      ["GET", "https://node.example/api/v1/projects"],
+      ["GET", "https://node.example/api/v1/providers"],
+      ["GET", "https://node.example/api/v1/projects/p%201/repo"],
+    ]);
+    for (const c of calls) {
+      expect(c.headers.get("Idempotency-Key")).toBeNull();
+      expect(c.headers.get("Authorization")).toBe(`Bearer ${T}`);
+    }
+  });
+
+  it("creates a session with one fresh Idempotency-Key per call and returns its id", async () => {
+    const { calls, client } = make(json(202, { session_id: "s9" }), json(202, { session_id: "s10" }));
+    expect(await client.createSession("p1", "claude", "fix the tests")).toEqual({ session_id: "s9" });
+    await client.createSession("p1", "claude", "again");
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.url).toBe("https://node.example/api/v1/projects/p1/sessions");
+    expect(JSON.parse(calls[0]!.body)).toEqual({ provider: "claude", prompt: "fix the tests" });
+    expect(calls[0]!.headers.get("Idempotency-Key")).toBe("uuid-1");
+    expect(calls[1]!.headers.get("Idempotency-Key")).toBe("uuid-2");
+  });
+
+  it("surfaces the error code of a refused start", async () => {
+    const { client } = make(json(503, { error: { code: "provider_unavailable", message: "x" } }));
+    const e = await caught(client.createSession("p1", "opencode", "hi"));
+    expect(e.code).toBe("provider_unavailable");
+    expect(e.status).toBe(503);
+  });
+});
