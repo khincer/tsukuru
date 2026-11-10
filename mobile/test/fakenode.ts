@@ -46,10 +46,12 @@ export function fakeNode() {
     // how many sessions snapshots answer 500 before the real one
     sessionsFailures: 0,
     control: async (): Promise<Response> => new Response(null, { status: 202 }),
+    reply: async (): Promise<Response> => json(200, { command_id: "c1", state: "ACKNOWLEDGED" }),
   };
   const fetchImpl = jest.fn(async (url: string, init: RequestInit = {}) => {
     calls.push({ url, method: init.method ?? "GET", headers: (init.headers ?? {}) as Record<string, string>, body: init.body as string });
     if (url.endsWith("/approvals?state=pending")) return json(200, { as_of_seq: 1, approvals: world.approvals });
+    if (url.endsWith("/reply")) return world.reply();
     if (/\/projects\/[^/]+\/sessions$/.test(url)) return world.create();
     if (url.endsWith("/repo")) return world.repo();
     if (url.endsWith("/providers")) return json(200, { providers: world.providers });
