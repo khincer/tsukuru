@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react-native";
 
 import ApprovalsScreen from "../app/(app)/approvals";
 import { InboxProvider } from "../approvals/InboxProvider";
@@ -30,13 +30,25 @@ const noMarkupElements = () => {
   expect(seen).not.toContain("script");
   expect(seen).not.toContain("b");
 };
-const approval = (id: string, raw: Record<string, unknown> = {}, session = "s1") => ({
+const approval = (id: string, raw: Record<string, unknown> = {}, session = "s1", project: string | null = "a1") => ({
   permission_id: id,
   session_id: session,
   asked_seq: 1,
   raw,
+  project,
 });
-const sessionOf = (id: string, title: string) => ({ id, project_id: "p", directory: "/work/" + id, title, updated: 1, status: "idle" });
+// project_id is the provider's stamp: it names a held project on purpose, and must never place a card
+const sessionOf = (id: string, title: string, project: string | null = "a1") => ({
+  id,
+  project_id: "b1",
+  directory: "/work/" + id,
+  title,
+  updated: 1,
+  provider: "claude",
+  status: "idle",
+  project,
+});
+const projectOf = (id: string, name: string) => ({ id, name, path: "/w/" + id, created_at: "2026-01-01T00:00:00Z", sessions: {}, waiting: 0, busy: 0 });
 const reply = (state: string, reason?: string) => ({ command_id: "c1", state, ...(reason ? { reason } : {}) });
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
 const event = (seq: number, type: string, extra: object = {}) =>
@@ -51,6 +63,7 @@ function node() {
     asOf: 5,
     approvals: [] as unknown[],
     sessions: [sessionOf("s1", "billing work"), sessionOf("s2", TITLE)] as unknown[],
+    projects: [projectOf("a1", "billing"), projectOf("b1", "docs")] as unknown[],
     reply: async (): Promise<Response> => json(200, reply("ACKNOWLEDGED")),
   };
   const fetchImpl = jest.fn(async (url: string, init: RequestInit = {}) => {
@@ -58,6 +71,7 @@ function node() {
     if (url.endsWith("/approvals?state=pending")) return json(200, { as_of_seq: world.asOf, approvals: world.approvals });
     if (url.endsWith("/sessions")) return json(200, { as_of_seq: world.asOf, sessions: world.sessions });
     if (url.endsWith("/reply")) return world.reply();
+    if (url.endsWith("/projects")) return json(200, { as_of_seq: world.asOf, projects: world.projects });
     throw new Error("unexpected " + url);
   });
   const count = (suffix: string) => calls.filter((c) => c.url.endsWith(suffix)).length;
@@ -209,4 +223,45 @@ it("a snapshot behind the log position it was requested at resets and reopens th
   await act(async () => sockets[0]!.message(event(10, "provider.permission.asked", { payload: { permission_id: "per_9" } })));
   await waitFor(() => expect(sockets).toHaveLength(2));
   expect(sockets[0]!.closeCodes).toEqual([1000]);
+});
+
+const heads = () => screen.getAllByTestId("project-group").map((g) => within(g).getAllByText(/./)[0]!.props.children);
+
+it("groups by Approval.project in the Node's project order, then Other folders; never hides one", async () => {
+  const n = node();
+  n.world.sessions = [sessionOf("s1", "billing work"), sessionOf("s2", "docs work", "b1"), sessionOf("s3", "loose", null)];
+  n.world.approvals = [
+    approval("per_1", { command: "in no project" }, "s3", null),
+    approval("per_2", { command: "docs ask" }, "s2", "b1"),
+    approval("per_3", { command: "billing ask" }, "s1", "a1"),
+    approval("per_4", { command: "gone project" }, "s3", "zz"),
+  ];
+  await open(n);
+  expect(await screen.findByText("billing ask")).toBeTruthy();
+  await waitFor(() => expect(heads()).toEqual(["billing", "docs", "Other folders"]));
+
+  // every approval has its card, in group order
+  const all = screen.getAllByText(/ask$|in no project|gone project/).map((e) => e.props.children);
+  expect(all).toEqual(["billing ask", "docs ask", "in no project", "gone project"]);
+});
+
+it("an approval whose session is not loaded yet still has its card, under the session id", async () => {
+  const n = node();
+  n.world.approvals = [approval("per_5", { command: "unloaded session" }, "s9", "a1")];
+  await open(n);
+  expect(await screen.findByText("unloaded session")).toBeTruthy();
+  expect(screen.getByText("s9")).toBeTruthy();
+  await waitFor(() => expect(heads()).toEqual(["billing"]));
+});
+
+it("when the projects cannot be read, every approval is under Other folders", async () => {
+  const n = node();
+  n.world.approvals = [approval("per_3", { command: "billing ask" }, "s1", "a1")];
+  const real = n.fetchImpl.getMockImplementation()!;
+  n.fetchImpl.mockImplementation(async (url: string, init?: RequestInit) =>
+    url.endsWith("/projects") ? json(500, { error: { code: "internal", message: "x" } }) : real(url, init),
+  );
+  await open(n);
+  expect(await screen.findByText("billing ask")).toBeTruthy();
+  expect(heads()).toEqual(["Other folders"]);
 });
