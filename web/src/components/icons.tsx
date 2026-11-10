@@ -42,6 +42,12 @@ export const GitHubIcon = ({ size }: IconProps) => (
   </Svg>
 )
 
+export const CloseIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M6 6l12 12M18 6 6 18" />
+  </Svg>
+)
+
 export const PlusIcon = ({ size }: IconProps) => (
   <Svg size={size}>
     <path d="M12 5v14M5 12h14" />

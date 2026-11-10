@@ -267,6 +267,43 @@ body {
   border-bottom: 1px solid var(--border);
 }
 
+.session-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+/* The chat column, and the Changes sidebar beside it on the right while it is open. */
+.session-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 24px;
+  align-items: start;
+}
+
+.session-layout[data-changes] {
+  grid-template-columns: minmax(0, 1fr) minmax(20rem, 32rem);
+}
+
+/* Pinned beside the chat and scrolled on its own, so a long diff never moves the conversation. */
+.changes-panel {
+  position: sticky;
+  top: 0;
+  max-height: 100vh;
+  overflow-y: auto;
+  padding: 16px 0 16px 24px;
+  border-left: 1px solid var(--border);
+  background: var(--canvas);
+}
+
+.changes-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 /* The wordmark scale, so a project name reads as a context line and not as a headline. */
 .project-name {
   margin: 0;
@@ -1266,6 +1303,20 @@ body {
 @media (max-width: 48rem) {
   .shell {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* No room for two columns: the open sidebar covers the screen, and its close button returns. */
+  .session-layout[data-changes] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .changes-panel {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    max-height: none;
+    padding: 16px;
+    border-left: 0;
   }
 
   .nav {

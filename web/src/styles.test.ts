@@ -55,6 +55,19 @@ it('session: the header is pinned to the top on the canvas, ruled off below, no 
   expect(head).toMatch(/border-bottom:\s*1px solid var\(--border\)/)
 })
 
+it('session: an open Changes sidebar is a right-hand column that scrolls on its own, and covers the screen when narrow', () => {
+  const wide = css.slice(0, css.indexOf('@media'))
+  expect(decl(wide, '.session-layout[data-changes]')).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\) minmax\(20rem, 32rem\)/)
+  const panel = decl(wide, '.changes-panel')
+  expect(panel).toMatch(/position:\s*sticky/)
+  expect(panel).toMatch(/top:\s*0/)
+  expect(panel).toMatch(/overflow-y:\s*auto/)
+  expect(panel).toMatch(/border-left:\s*1px solid var\(--border\)/)
+  const narrow = block(css, css.indexOf('@media'))
+  expect(decl(narrow, '.session-layout[data-changes]')).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\)/)
+  expect(decl(narrow, '.changes-panel')).toMatch(/position:\s*fixed/)
+})
+
 it('bento: the overview grid lets the track place cells, and a wide cell drops its span when one track remains', () => {
   // design.md 6.1: tracks resolve placement, no hand-authored areas; 6.3: the collapse is designed
   expect(css).not.toMatch(/grid-template-areas/)

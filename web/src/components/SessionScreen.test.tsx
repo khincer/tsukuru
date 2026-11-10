@@ -1350,7 +1350,7 @@ it('the screen keeps exactly one h2, so the route focus rule lands on the title'
 const talk = (t: string) =>
   json(200, { messages: [{ id: 'm1', role: 'user', time: 1, parts: [{ type: 'text', text: t, truncated: false }] }], truncated: false })
 
-it('the screen reads header, banner, approvals, feed, Changes, Transcript, then the docked prompt box', () => {
+it('the screen reads header, banner, approvals, feed, Transcript, then the docked prompt box', () => {
   boot()
   show({ events: [note(1, 's1', 'hello')], approvals: [approval()] })
   const order = [
@@ -1358,12 +1358,55 @@ it('the screen reads header, banner, approvals, feed, Changes, Transcript, then 
     document.querySelector('.result'),
     document.querySelector('.approvals'),
     document.querySelector('.feed'),
-    screen.getByText('Changes', { selector: 'summary' }).closest('details'),
     document.querySelector('.transcript'),
     document.querySelector('form.controls'),
   ] as Element[]
   for (const el of order) expect(el).not.toBeNull()
   expect([...(document.querySelector('.session') as Element).children]).toEqual(order)
+})
+
+// --- the Changes sidebar ----------------------------------------------------------------------
+// The work tree is not part of the conversation: it opens beside it, on the right, from a header
+// button, and reads git only once it is open.
+
+const changesToggle = () => screen.getByRole('button', { name: 'Changes' })
+const sidebar = () => screen.queryByRole('complementary', { name: 'Changes' })
+
+it('changes sidebar: closed by default, toggled from the header, and nothing is read while closed', () => {
+  const { calls } = boot()
+  show()
+  expect(screen.queryByText('Changes', { selector: 'summary' })).toBeNull()
+  expect(sidebar()).toBeNull()
+  const toggle = changesToggle()
+  expect(toggle.closest('.session-head')).not.toBeNull()
+  expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  expect(toggle).toHaveAttribute('title', 'Changes')
+  expect(calls.filter((c) => c.url.includes('/git/status'))).toHaveLength(0)
+})
+
+it('changes sidebar: opening it shows the work tree on the right of the chat and reads git once', async () => {
+  const { calls } = boot(
+    json(200, tree({ status: ' M src/main.go\n', files: [{ path: 'src/main.go', status: ' M' }], diff: '' })),
+  )
+  show()
+  await userEvent.click(changesToggle())
+  expect(changesToggle()).toHaveAttribute('aria-expanded', 'true')
+  const panel = sidebar() as HTMLElement
+  expect(panel).not.toBeNull()
+  expect(panel.closest('.session')).toBeNull() // beside the chat column, not inside it
+  expect(panel.closest('.session-layout')).not.toBeNull()
+  expect(await within(panel).findByText('src/main.go')).toBeInTheDocument()
+  expect(calls.filter((c) => c.url.includes('/git/status'))).toHaveLength(1)
+})
+
+it('changes sidebar: its close button folds it away and gives focus back to the header button', async () => {
+  boot(json(200, tree()))
+  show()
+  await userEvent.click(changesToggle())
+  await userEvent.click(within(sidebar() as HTMLElement).getByRole('button', { name: 'Close changes' }))
+  expect(sidebar()).toBeNull()
+  expect(changesToggle()).toHaveAttribute('aria-expanded', 'false')
+  expect(changesToggle()).toHaveFocus()
 })
 
 it('mounting the screen reads the transcript once, shown as a chat with no disclosure to open', async () => {
@@ -1415,7 +1458,8 @@ it('the session header is pinned and starts with the way back to its project', (
   expect(head).not.toBeNull()
   const back = within(head).getByRole('link', { name: 'Back to project' })
   expect(back).toHaveAttribute('href', '#/projects/prj-1')
-  expect(head.firstElementChild).toBe(back)
+  // first in the header: the first focusable thing in it, ahead of the title and the Changes button
+  expect(head.querySelector('a, button')).toBe(back)
 })
 
 it('a session in no project still has a way back, to Projects', () => {

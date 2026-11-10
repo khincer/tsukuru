@@ -1,11 +1,11 @@
-import { Fragment, useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { api, type GitStatus, type Reply, type ReplyResponse } from '../api/client'
 import type { components } from '../api/schema'
 import { projectHref } from '../route'
 import type { State } from '../state/reducer'
 import { parseDiff, unquotePath, type DiffFile, type DiffLine } from '../state/diff'
 import { TERMINAL, type Trace } from '../state/trace'
-import { BackIcon, SendIcon, StopIcon } from './icons'
+import { BackIcon, CloseIcon, GitIcon, SendIcon, StopIcon } from './icons'
 import { GLYPH, StatusBadge } from './ProjectScreens'
 import { SessionUsage } from './SessionUsage'
 import { Transcript } from './Transcript'
@@ -70,16 +70,37 @@ export function chronicle(events: Event[], sessionId?: string): Event[] {
 }
 
 export function SessionScreen({ session, events, status, commands, approvals, refetch, projectName }: SessionProps) {
+  const [changes, setChanges] = useState(false)
+  const toggle = useRef<HTMLButtonElement>(null)
+  const closeChanges = () => {
+    setChanges(false)
+    toggle.current?.focus()
+  }
   return (
+    <div className="session-layout" {...(changes ? { 'data-changes': 'true' } : {})}>
     <section className="session">
       {/* Pinned while the chat scrolls, so the way back never needs a scroll to the top. The way
           back is the Tsukuru project the Node put the session in; project_id is the provider's own
           stamp and names no screen here. A session in no project goes back to Projects. */}
       <div className="project-head session-head">
-        <a className="back" href={session.project ? projectHref(session.project) : '#/'}>
-          <BackIcon />
-          <span>{session.project ? 'Back to project' : 'Back to projects'}</span>
-        </a>
+        <div className="session-head-row">
+          <a className="back" href={session.project ? projectHref(session.project) : '#/'}>
+            <BackIcon />
+            <span>{session.project ? 'Back to project' : 'Back to projects'}</span>
+          </a>
+          <button
+            type="button"
+            className="button button--icon"
+            ref={toggle}
+            aria-label="Changes"
+            title="Changes"
+            aria-expanded={changes}
+            aria-controls="changes-panel"
+            onClick={() => (changes ? closeChanges() : setChanges(true))}
+          >
+            <GitIcon size={18} />
+          </button>
+        </div>
         <div className="row-link">
           <h2 className="project-name">{session.title}</h2>
           <span className="row-dir">{session.directory}</span>
@@ -97,11 +118,12 @@ export function SessionScreen({ session, events, status, commands, approvals, re
         projectName={projectName}
       />
       <Feed rows={chronicle(events, session.id)} />
-      <ChangesTab session={session} />
       {/* Keyed on the session: a new session is a new mount, so the old one never paints for a frame under the new name. */}
       <Transcript key={session.id} session={session} state={status[session.id]?.value} />
       <Controls session={session} />
     </section>
+    {changes ? <ChangesSidebar key={session.id} session={session} onClose={closeChanges} /> : null}
+    </div>
   )
 }
 
@@ -633,8 +655,19 @@ function DiffFileView({ file, code }: { file: DiffFile; code: string }) {
   )
 }
 
+// The folded form, where the work tree sits inside a page (the project screen's Changes cell).
 export function ChangesTab({ session, summary = 'Changes' }: { session: Session; summary?: string }) {
   const [open, setOpen] = useState(false)
+  return (
+    <details className="changes" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>{summary}</summary>
+      <ChangesBody session={session} open={open} />
+    </details>
+  )
+}
+
+// The work tree itself: read when `open` first turns true and on Refresh, never while closed.
+function ChangesBody({ session, open }: { session: Session; open: boolean }) {
   const [nonce, setNonce] = useState(0) // Refresh: a new read of the same tree
   const [tree, setTree] = useState<GitStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -679,9 +712,7 @@ export function ChangesTab({ session, summary = 'Changes' }: { session: Session;
   const sectioned = new Set(parsed.map((d) => d.newPath || d.oldPath))
   const codes = new Map(files.map((f) => [unquotePath(f.path), f.status]))
   return (
-    <details className="changes" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>{summary}</summary>
-      <div className="changes-body">
+    <div className="changes-body">
         <div className="changes-actions">
           <button type="button" className="quiet" disabled={loading} onClick={() => setNonce((n) => n + 1)}>
             Refresh
@@ -715,7 +746,22 @@ export function ChangesTab({ session, summary = 'Changes' }: { session: Session;
             ))}
           </>
         ) : null}
+    </div>
+  )
+}
+
+// The work tree beside the conversation, on the right. It mounts only while open, so a closed
+// sidebar costs no git process; the close button hands focus back to the header button.
+function ChangesSidebar({ session, onClose }: { session: Session; onClose: () => void }) {
+  return (
+    <aside className="changes-panel" id="changes-panel" aria-label="Changes">
+      <div className="changes-panel-head">
+        <h3 className="cell-name">Changes</h3>
+        <button type="button" className="button button--icon" aria-label="Close changes" title="Close changes" onClick={onClose}>
+          <CloseIcon size={16} />
+        </button>
       </div>
-    </details>
+      <ChangesBody session={session} open />
+    </aside>
   )
 }
