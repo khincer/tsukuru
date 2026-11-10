@@ -36,6 +36,16 @@ it('narrow: the same .shell collapses to one column and .nav-list becomes a row'
   expect(decl(narrow, '.nav-list')).toMatch(/flex-direction:\s*row/)
 })
 
+it('session: the prompt box docks at the bottom of the viewport on the canvas, ruled off above, no shadow', () => {
+  const wide = css.slice(0, css.indexOf('@media'))
+  const dock = decl(wide, '.controls')
+  expect(dock).toMatch(/position:\s*sticky/)
+  expect(dock).toMatch(/bottom:\s*0/)
+  expect(dock).toMatch(/background:\s*var\(--canvas\)/)
+  expect(dock).toMatch(/border-top:\s*1px solid var\(--border\)/)
+  expect(css).not.toMatch(/box-shadow/)
+})
+
 it('bento: the overview grid lets the track place cells, and a wide cell drops its span when one track remains', () => {
   // design.md 6.1: tracks resolve placement, no hand-authored areas; 6.3: the collapse is designed
   expect(css).not.toMatch(/grid-template-areas/)

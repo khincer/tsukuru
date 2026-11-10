@@ -494,6 +494,36 @@ it('Send is disabled for the length of the request, and only clears once it land
   expect(send()).toBeDisabled() // nothing left to send, which is a different reason to be disabled
 })
 
+it('the prompt box is a chat message box: a form whose Enter sends, its label kept as the accessible name only', async () => {
+  const { calls } = boot(json(202, {}))
+  show({})
+  const box = screen.getByRole('textbox', { name: 'Prompt' })
+  expect(box.getAttribute('placeholder')).toBe('Message the agent')
+  expect(box.closest('form')?.className).toContain('controls')
+  // the word is for assistive tech; the placeholder and the dock say it for the eye
+  expect(screen.getByText('Prompt', { selector: 'label' }).className).toContain('visually-hidden')
+  await userEvent.type(box, 'hi{Enter}')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]?.url).toBe('/api/v1/sessions/s1/prompt')
+})
+
+it('Send and Abort are icon buttons, each named by aria-label and title, with a hidden line icon', () => {
+  boot()
+  show({})
+  for (const [b, name] of [
+    [send(), 'Send'],
+    [abortBtn(), 'Abort'],
+  ] as const) {
+    expect(b.getAttribute('aria-label')).toBe(name)
+    expect(b.getAttribute('title')).toBe(name)
+    expect(b.className).toContain('button--icon')
+    expect(b.querySelector('svg[aria-hidden="true"]')).not.toBeNull()
+    expect(b.textContent).toBe('')
+  }
+  expect(send().getAttribute('type')).toBe('submit')
+  expect(abortBtn().getAttribute('type')).toBe('button')
+})
+
 // --- abort --------------------------------------------------------------------------------
 
 it('Abort posts, re-enables on 204, and the node.abort event lands in the chronicle', async () => {

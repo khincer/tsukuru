@@ -12,13 +12,15 @@ import {
   ProviderBadge,
   providerLabel,
   RefreshIcon,
+  SendIcon,
   SettingsIcon,
   SparkIcon,
+  StopIcon,
   TerminalIcon,
   TrashIcon,
 } from './icons'
 
-const ALL = { BackIcon, BoxIcon, FolderIcon, GitIcon, InboxIcon, PencilIcon, PlusIcon, ProjectsIcon, RefreshIcon, SettingsIcon, SparkIcon, TerminalIcon, TrashIcon }
+const ALL = { BackIcon, BoxIcon, FolderIcon, GitIcon, InboxIcon, PencilIcon, PlusIcon, ProjectsIcon, RefreshIcon, SendIcon, SettingsIcon, SparkIcon, StopIcon, TerminalIcon, TrashIcon }
 
 it.each(Object.entries(ALL))('%s is a hidden, stroked, unfilled line icon (design.md 18)', (_, Icon) => {
   const { container } = render(<Icon />)

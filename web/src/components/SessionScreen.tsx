@@ -5,6 +5,7 @@ import { projectHref } from '../route'
 import type { State } from '../state/reducer'
 import { parseDiff, unquotePath, type DiffFile, type DiffLine } from '../state/diff'
 import { TERMINAL, type Trace } from '../state/trace'
+import { SendIcon, StopIcon } from './icons'
 import { GLYPH, StatusBadge } from './ProjectScreens'
 import { SessionUsage } from './SessionUsage'
 import { Transcript } from './Transcript'
@@ -406,26 +407,41 @@ function Controls({ session }: { session: Session }) {
     }
   }
 
-  // A form, so Enter sends and a browser form submit does the keyboard work. Neither button takes the
-  // accent: the approval is the only decision on this screen, and these two must not look like one.
+  // A form docked at the bottom like a chat's message box, so Enter sends and a browser form submit
+  // does the keyboard work. Neither button takes the accent: the approval is the only decision on this
+  // screen, and these two must not look like one. Each is an icon named by aria-label and title.
   return (
     <form className="controls" onSubmit={send}>
-      <label className="label" htmlFor={id}>
+      <label className="label visually-hidden" htmlFor={id}>
         Prompt
       </label>
       <input
         id={id}
         className="input"
+        placeholder="Message the agent"
         value={text}
         onChange={(event) => setText(event.target.value)}
         disabled={sending}
       />
-      <button type="submit" className="quiet" disabled={sending || !text.trim()}>
-        Send
+      <button
+        type="submit"
+        className="button button--icon"
+        aria-label="Send"
+        title="Send"
+        disabled={sending || !text.trim()}
+      >
+        <SendIcon />
       </button>
       {/* Abort stays available on an idle session: stopping nothing is legal and costs nothing. */}
-      <button type="button" className="quiet" onClick={() => void abort()} disabled={aborting}>
-        Abort
+      <button
+        type="button"
+        className="button button--icon"
+        aria-label="Abort"
+        title="Abort"
+        onClick={() => void abort()}
+        disabled={aborting}
+      >
+        <StopIcon />
       </button>
       {notice ? (
         <p className="notice" role="alert">

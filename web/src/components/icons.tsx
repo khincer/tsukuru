@@ -73,6 +73,20 @@ export const RefreshIcon = ({ size }: IconProps) => (
   </Svg>
 )
 
+// An arrow pointing up and away: send the message.
+export const SendIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M12 19V5M6 11l6-6 6 6" />
+  </Svg>
+)
+
+// A stop square: end what the agent is doing.
+export const StopIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <rect x="6" y="6" width="12" height="12" rx="1.5" />
+  </Svg>
+)
+
 // A branch: two commits on a line and one that left it.
 export const GitIcon = ({ size }: IconProps) => (
   <Svg size={size}>

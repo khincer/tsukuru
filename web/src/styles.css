@@ -1222,21 +1222,28 @@ body {
   overflow-wrap: anywhere;
 }
 
-/* The prompt row is the quiet end of the screen: one field and two border buttons, no accent. */
+/* The prompt row is the quiet end of the screen, docked like a chat's message box: it stays at the
+   bottom of the viewport while the transcript scrolls, on the canvas and ruled off above, never a
+   shadow. One field and two square icon buttons, no accent. */
 .controls {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  padding: 12px 0 16px;
+  background: var(--canvas);
+  border-top: 1px solid var(--border);
 }
 
-.controls .label,
 .controls .notice {
   flex-basis: 100%;
 }
 
 .controls .input {
-  flex: 1 1 16rem;
+  flex: 1 1 12rem;
   width: auto;
 }
 
