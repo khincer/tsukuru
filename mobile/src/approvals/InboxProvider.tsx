@@ -11,6 +11,7 @@ import type { StreamStatus } from "../stream/stream";
 type Approval = components["schemas"]["Approval"];
 type Session = components["schemas"]["Session"];
 type Event = components["schemas"]["Event"];
+type ProjectSummary = components["schemas"]["ProjectSummary"];
 
 // The four command states with no way out: once a command reaches one, its outcome is on the stream.
 const TERMINAL = new Set(["SUCCEEDED", "FAILED", "CANCELLED", "REJECTED"]);
@@ -27,11 +28,16 @@ export type Inbox = {
   // the last sessions snapshot failed: the list says so instead of loading forever
   sessionsFailed: boolean;
   loadFailed: boolean;
+  // the Tsukuru projects in the Node's order; membership is Session.project / Approval.project
+  projects: ProjectSummary[];
+  projectsLoaded: boolean;
+  projectsFailed: boolean;
   status: StreamStatus;
   // permission ids whose reply command has ended
   settled: ReadonlySet<string>;
   refetch(): void;
   retrySessions(): void;
+  retryProjects(): void;
 };
 
 const InboxContext = createContext<Inbox | null>(null);
@@ -64,6 +70,9 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
   const [sessionsFailed, setSessionsFailed] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [settled, setSettled] = useState<ReadonlySet<string>>(() => new Set());
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [projectsFailed, setProjectsFailed] = useState(false);
 
   // read when a request is SENT, never when it lands: a snapshot behind that point is a reset log
   const lastSeq = useRef(0);
@@ -105,13 +114,45 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
         setSessionsFailed(true);
       }
     });
-    return { approvals, sessions, refetch: () => void approvals(), retrySessions: () => void sessions() };
+    // Not in the stream: read on boot, on a reset log, on Retry, and when a session names a project
+    // this device does not hold (one added on the desktop).
+    const projects = coalesce(async () => {
+      try {
+        const res = await client.projects();
+        setProjects(res.projects);
+        setProjectsLoaded(true);
+        setProjectsFailed(false);
+      } catch {
+        setProjectsFailed(true);
+      }
+    });
+    return {
+      approvals,
+      sessions,
+      projects,
+      refetch: () => void approvals(),
+      retrySessions: () => void sessions(),
+      retryProjects: () => void projects(),
+    };
   }, [client]);
 
   useEffect(() => {
     void loaders.approvals();
     void loaders.sessions();
+    void loaders.projects();
   }, [loaders, epoch]);
+
+  // A session in a project this device does not hold: read the projects once for that id, so a
+  // project the Node no longer lists can never make this loop.
+  const askedFor = useRef(new Set<string>());
+  useEffect(() => {
+    if (!projectsLoaded) return;
+    const held = new Set(projects.map((p) => p.id));
+    const unknown = log.sessions.flatMap((s) => (s.project && !held.has(s.project) && !askedFor.current.has(s.project) ? [s.project] : []));
+    if (!unknown.length) return;
+    for (const id of unknown) askedFor.current.add(id);
+    void loaders.projects();
+  }, [log.sessions, projects, projectsLoaded, loaders]);
 
   const conn: Connection = { base, token, probe: (from) => client.probe(from), onUnauthorized: () => void expire() };
   const status = useEventStream(
@@ -131,6 +172,7 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
       setSessionsLoaded(false);
       void loaders.approvals();
       void loaders.sessions();
+      void loaders.projects();
     },
   );
 
@@ -147,12 +189,16 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
       sessionsLoaded,
       sessionsFailed,
       loadFailed,
+      projects,
+      projectsLoaded,
+      projectsFailed,
       status,
       settled,
       refetch: loaders.refetch,
       retrySessions: loaders.retrySessions,
+      retryProjects: loaders.retryProjects,
     }),
-    [log.approvals, log.sessions, statuses, loaded, sessionsLoaded, sessionsFailed, loadFailed, status, settled, loaders],
+    [log.approvals, log.sessions, statuses, loaded, sessionsLoaded, sessionsFailed, loadFailed, projects, projectsLoaded, projectsFailed, status, settled, loaders],
   );
   return <InboxContext.Provider value={value}>{p.children}</InboxContext.Provider>;
 }

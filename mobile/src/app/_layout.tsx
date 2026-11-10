@@ -15,7 +15,6 @@ function Gate() {
   return (
     <Stack screenOptions={{ headerShown: false }}>
       <Stack.Protected guard={paired}>
-        <Stack.Screen name="index" />
         <Stack.Screen name="(app)" />
       </Stack.Protected>
       <Stack.Protected guard={!paired}>

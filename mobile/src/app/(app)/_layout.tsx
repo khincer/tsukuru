@@ -7,9 +7,12 @@ export default function AppLayout() {
   return (
     <InboxProvider>
       <Stack screenOptions={{ headerShown: true }}>
+        <Stack.Screen name="index" options={{ title: "Tsukuru" }} />
         <Stack.Screen name="approvals" options={{ title: "Approvals" }} />
-        <Stack.Screen name="sessions/index" options={{ title: "Sessions" }} />
-        <Stack.Screen name="sessions/[id]" options={{ title: "Session" }} />      </Stack>
+        <Stack.Screen name="settings" options={{ title: "Settings" }} />
+        <Stack.Screen name="sessions/index" options={{ title: "All sessions" }} />
+        <Stack.Screen name="sessions/[id]" options={{ title: "Session" }} />
+      </Stack>
     </InboxProvider>
   );
 }
