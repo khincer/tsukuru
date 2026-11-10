@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -213,6 +214,8 @@ type entry struct {
 	IsMeta      bool   `json:"isMeta"`
 	IsSidechain bool   `json:"isSidechain"`
 	Summary     string `json:"summary"`
+	CustomTitle string `json:"customTitle"`
+	AITitle     string `json:"aiTitle"`
 	Message     struct {
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
@@ -239,7 +242,9 @@ func (s *sessionScan) read(t transcript) (cwd, title string, ok bool) {
 		}
 	}
 
-	var summary, firstUser string
+	// Title sources, best first: a name the user chose, a generated one, a summary (older
+	// Claude Code), the first real prompt, and last the first command the session ran.
+	var custom, generated, summary, firstUser, firstCommand string
 	for _, chunk := range [][]byte{head, tail} {
 		for _, line := range bytes.Split(chunk, []byte{'\n'}) {
 			var e entry
@@ -253,20 +258,61 @@ func (s *sessionScan) read(t transcript) (cwd, title string, ok bool) {
 				cwd = e.CWD
 			}
 			switch {
+			case e.Type == "custom-title" && strings.TrimSpace(e.CustomTitle) != "":
+				custom = e.CustomTitle // the newest one wins
+			case e.Type == "ai-title" && strings.TrimSpace(e.AITitle) != "":
+				generated = e.AITitle
 			case e.Type == "summary" && e.Summary != "":
-				summary = e.Summary // the newest one wins
+				summary = e.Summary
 			case e.Type == "user" && firstUser == "" && !e.IsMeta && !e.IsSidechain:
-				firstUser = userText(e.Message.Content)
+				text := userText(e.Message.Content)
+				if label, wrapped := commandLabel(text); wrapped {
+					if firstCommand == "" {
+						firstCommand = label
+					}
+				} else {
+					firstUser = text
+				}
 			}
 		}
 	}
 	if cwd == "" {
 		return "", "", false
 	}
-	if summary != "" {
-		return cwd, oneLine(summary), true
+	for _, t := range []string{custom, generated, summary, firstUser, firstCommand} {
+		if t = oneLine(t); t != "" {
+			return cwd, t, true
+		}
 	}
-	return cwd, oneLine(firstUser), true
+	return cwd, "", true
+}
+
+var (
+	wrapperTag  = regexp.MustCompile(`^<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|bash-input|bash-stdout|bash-stderr)>`)
+	commandName = regexp.MustCompile(`(?s)<command-name>(.*?)</command-name>`)
+	commandArgs = regexp.MustCompile(`(?s)<command-args>(.*?)</command-args>`)
+	bashInput   = regexp.MustCompile(`(?s)<bash-input>(.*?)</bash-input>`)
+)
+
+// commandLabel recognises a user message Claude Code wrote for a slash command, a shell
+// escape or their output, which are tags rather than a prompt. wrapped reports whether text
+// is one; label is how the command reads ("/review its args", "! git status"), or empty for
+// output, which names nothing.
+func commandLabel(text string) (label string, wrapped bool) {
+	if !wrapperTag.MatchString(strings.TrimSpace(text)) {
+		return "", false
+	}
+	if m := commandName.FindStringSubmatch(text); m != nil {
+		label = strings.TrimSpace(m[1])
+		if a := commandArgs.FindStringSubmatch(text); a != nil && strings.TrimSpace(a[1]) != "" {
+			label += " " + strings.TrimSpace(a[1])
+		}
+		return label, true
+	}
+	if m := bashInput.FindStringSubmatch(text); m != nil && strings.TrimSpace(m[1]) != "" {
+		return "! " + strings.TrimSpace(m[1]), true
+	}
+	return "", true
 }
 
 // readWindow reads up to sessionReadWindow bytes at off; a short or failed read
