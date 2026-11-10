@@ -1132,17 +1132,15 @@ it('a route change to a screen with a heading focuses that h2', async () => {
   expect(screen.getByRole('heading', { level: 2, name: 'Approvals' })).toHaveFocus()
 })
 
-it('a route change to a session keeps focus on its h2, not on the Commands h3', async () => {
+it('a route change to a session keeps focus on its h2', async () => {
   boot(snap(0, [one()]), approvalsRes(0))
   render(<App />)
   await loaded()
 
   await goto('#/sessions/s1')
 
-  const h3 = screen.getByRole('heading', { level: 3, name: 'Commands', hidden: true })
-  expect(h3.tagName).toBe('H3')
   expect(document.activeElement?.tagName).toBe('H2')
-  expect(h3).not.toHaveFocus()
+  expect(screen.queryByRole('heading', { name: 'Commands', hidden: true })).toBeNull()
 })
 
 it('a route change to a screen without a heading focuses main', async () => {
@@ -1312,9 +1310,11 @@ it('command rows add no request beyond the snapshot and approvals reads', async 
   await loaded()
 
   await fold(lastSocket(sockets), step(1, 'cmd-1', 's1', 'REQUESTED'), step(2, 'cmd-1', 's1', 'FAILED'))
+  // the project screen holds the command trace; the session screen shows the same commands in its feed
+  expect(screen.getByRole('main').querySelector('li[data-command="cmd-1"]')).not.toBeNull()
   await goto('#/sessions/s1')
 
-  expect(screen.getByRole('main').querySelector('li[data-command="cmd-1"]')).not.toBeNull()
+  expect(screen.getByRole('main').querySelector('li[data-seq="2"]')).not.toBeNull()
   expect(calls.length).toBeGreaterThanOrEqual(2)
   for (const c of calls) expect(['/api/v1/sessions', '/api/v1/approvals?state=pending']).toContain(c.url)
 })

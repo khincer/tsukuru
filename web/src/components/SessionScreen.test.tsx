@@ -93,8 +93,8 @@ const view = ({
 
 const show = (over: Parameters<typeof view>[0] = {}) => render(<SessionScreen {...view(over)} />)
 
-// The Commands disclosure repeats the badge word of every command, so the outcome banner is read
-// through its own container rather than by a bare word.
+// The feed and the status badge can repeat a word, so the outcome banner is read through its own
+// container rather than by a bare word.
 const inBanner = () => within(document.querySelector('.result') as HTMLElement)
 
 const seqs = () => [...document.querySelectorAll('[data-seq]')].map((el) => el.getAttribute('data-seq'))
@@ -1300,46 +1300,21 @@ const twoCommands = [
   transition(3, 'cmd-b', 's1', 'REQUESTED', { reply: 'reject' }),
   transition(4, 'cmd-c', 's2', 'REQUESTED', { reply: 'once' }),
 ]
-const commandsPanel = () => screen.getByText('Commands', { selector: 'summary' }).closest('details') as HTMLDetailsElement
-
-it('disclosure: Commands is closed by default and a pending approval stays visible', () => {
+it('the session screen has no Commands section: the commands still show in the feed, and a pending approval stays visible', () => {
   show({ events: twoCommands, approvals: [approval()] })
-  expect(commandsPanel().open).toBe(false)
+  expect(screen.queryByText('Commands')).toBeNull()
+  expect(screen.queryByRole('heading', { name: 'Commands', hidden: true })).toBeNull()
+  expect(document.querySelector('.trace')).toBeNull()
+  expect(document.querySelector('[data-command]')).toBeNull()
+  // the chronicle keeps this session's command rows, and only this session's
+  expect(seqs()).toEqual(['1', '2', '3'])
   expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Reject' })).toBeTruthy()
 })
 
-it('disclosure: the focusable summary opens it, with an h3 Commands above a list of two', async () => {
-  const user = userEvent.setup()
-  show({ events: twoCommands.slice(0, 3) })
-  const summary = screen.getByText('Commands', { selector: 'summary' })
-  // A native <summary> is focusable and a browser activates it on Enter or Space; user-event does not
-  // synthesize that default action, so the activation itself is the click it would produce.
-  summary.focus()
-  expect(document.activeElement).toBe(summary)
-  await user.click(summary)
-  expect(commandsPanel().open).toBe(true)
-  const head = within(commandsPanel()).getByRole('heading', { level: 3, name: 'Commands' })
-  const list = within(commandsPanel()).getByRole('list')
-  expect(within(list).getAllByRole('listitem')).toHaveLength(2)
-  expect(head.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-})
-
-it('disclosure: sits after the approvals and before the feed; other sessions are excluded', () => {
-  show({ events: twoCommands, approvals: [approval()] })
-  const panel = commandsPanel()
-  expect(panel.querySelectorAll('li')).toHaveLength(2)
-  expect(panel.textContent).not.toContain('cmd-c')
-  const follows = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
-  expect(follows(document.querySelector('.approvals') as Element, panel)).toBe(true)
-  const feedRow = [...document.querySelectorAll('[data-seq]')].find((el) => !panel.contains(el)) as Element
-  expect(follows(panel, feedRow)).toBe(true)
-})
-
-it('disclosure: the screen keeps exactly one h2, so the route focus rule cannot land on the Commands h3', () => {
+it('the screen keeps exactly one h2, so the route focus rule lands on the title', () => {
   show({ events: twoCommands })
   expect(document.querySelectorAll('h2')).toHaveLength(1)
-  expect(screen.getByRole('heading', { level: 3, name: 'Commands', hidden: true }).tagName).toBe('H3')
 })
 
 it('mounts a closed Transcript section right after Changes, and a closed section reads nothing', () => {

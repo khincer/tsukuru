@@ -4,7 +4,7 @@ import type { components } from '../api/schema'
 import { projectHref } from '../route'
 import type { State } from '../state/reducer'
 import { parseDiff, unquotePath, type DiffFile, type DiffLine } from '../state/diff'
-import { commandTraces, TERMINAL, type Trace } from '../state/trace'
+import { TERMINAL, type Trace } from '../state/trace'
 import { GLYPH, StatusBadge } from './ProjectScreens'
 import { SessionUsage } from './SessionUsage'
 import { Transcript } from './Transcript'
@@ -95,13 +95,6 @@ export function SessionScreen({ session, events, status, commands, approvals, re
         refetch={refetch}
         projectName={projectName}
       />
-      {/* Uncontrolled and closed: the trace is derived from held events, so it needs no state, and a
-          pending approval above it is never pushed down. The h3 gives the list its heading. */}
-      <details className="trace">
-        <summary>Commands</summary>
-        <h3 className="trace-head">Commands</h3>
-        <CommandTrace rows={commandTraces(events, new Set([session.id]))} />
-      </details>
       <Feed rows={chronicle(events, session.id)} />
       <ChangesTab session={session} />
       {/* Keyed on the session: a new session is a new mount, so the old one never paints for a frame under the new name. */}

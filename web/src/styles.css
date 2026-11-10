@@ -972,8 +972,7 @@ body {
 }
 
 .changes > summary,
-.transcript > summary,
-.trace > summary {
+.transcript > summary {
   cursor: pointer;
   color: var(--muted);
   font-size: 12px;
@@ -1127,22 +1126,8 @@ body {
   color: var(--muted);
 }
 
-/* The command trace (design.md 14): the session folds it away like the work tree; each command is one
-   compact row, time first, every state it passed through on a single wrapping line. */
-.trace {
-  border-top: 1px solid var(--border);
-  padding-top: 12px;
-}
-
-.trace-head {
-  margin: 12px 0 4px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
+/* The command trace (design.md 14), on the project screen: each command is one compact row, time
+   first, every state it passed through on a single wrapping line. */
 .entry[data-command] {
   display: flex;
   flex-wrap: wrap;
