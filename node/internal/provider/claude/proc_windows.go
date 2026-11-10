@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"tsukuru/node/internal/procattr"
 )
 
 var (
@@ -53,6 +55,7 @@ func startTree(cmd *exec.Cmd) (procTree, error) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+	procattr.NoWindow(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = windows.CloseHandle(job)
 		return nil, errStart

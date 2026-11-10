@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"tsukuru/node/internal/procattr"
 )
 
 // cleanOrigin reduces a remote URL to what is safe to show: scheme, host, port and path. A
@@ -257,6 +259,7 @@ func ghUser(ctx context.Context, dir string) string {
 	cmd := exec.CommandContext(ctx, path, "api", "user", "--jq", ".login")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1")
+	procattr.NoWindow(cmd)
 	v, err := bounded(cmd)
 	if err != nil || !ghLogin.MatchString(v) {
 		return ""

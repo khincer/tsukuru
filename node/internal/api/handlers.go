@@ -24,6 +24,7 @@ import (
 	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
 	"tsukuru/node/internal/folders"
+	"tsukuru/node/internal/procattr"
 	"tsukuru/node/internal/provider"
 )
 
@@ -1018,5 +1019,6 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "--no-pager"}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=", "GIT_CONFIG_SYSTEM=", "GIT_TERMINAL_PROMPT=0")
+	procattr.NoWindow(cmd)
 	return cmd
 }

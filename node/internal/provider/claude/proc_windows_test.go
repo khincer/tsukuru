@@ -39,6 +39,19 @@ func inJob(t *testing.T, proc, job windows.Handle) bool {
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
+func TestSessionProcessHasNoConsoleWindow(t *testing.T) {
+	bin, _ := stubBin(t, ccstub.Script{Steps: []ccstub.Step{ccstub.Hang()}})
+	cmd := exec.Command(bin)
+	tree, err := startProc(cmd)
+	if err != nil {
+		t.Fatalf("startProc: %v", err)
+	}
+	t.Cleanup(func() { tree.kill(); tree.wait() })
+	if cmd.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
+		t.Fatal("the session process is started without CREATE_NO_WINDOW")
+	}
+}
+
 func TestProcessInJobBeforeItRuns(t *testing.T) {
 	bin, logPath := stubBin(t, ccstub.Script{Steps: []ccstub.Step{ccstub.Hang()}})
 	var sawJob, sawRan bool

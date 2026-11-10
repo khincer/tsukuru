@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"tsukuru/node/internal/procattr"
 	"tsukuru/node/internal/provider"
 )
 
@@ -41,6 +42,7 @@ func checkVersion(ctx context.Context, bin string) error {
 	cmd.Env = childEnv(os.Environ())
 	cmd.Stdout = out // stdin and stderr stay on the null device: never read, never echoed
 	cmd.WaitDelay = time.Second
+	procattr.NoWindow(cmd)
 	if err := cmd.Run(); err != nil {
 		return errVersion
 	}
