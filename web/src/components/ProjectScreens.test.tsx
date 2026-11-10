@@ -176,6 +176,19 @@ it('repository opens from a header button as a popup, and Escape closes it back 
   expect(button).toHaveFocus()
 })
 
+it('the header actions are icon buttons: the name is the accessible name and shows on hover', () => {
+  stubQueuedFetch()
+  show([])
+  const actions = document.querySelector('.project-actions') as HTMLElement
+  const buttons = within(actions).getAllByRole('button')
+  expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual(['Repository', 'New session', 'Rename', 'Remove'])
+  for (const b of buttons) {
+    expect(b).toHaveAttribute('title', b.getAttribute('aria-label'))
+    expect(b.textContent).toBe('')
+    expect(b.className).toContain('button--icon')
+  }
+})
+
 it('repository popup closes on a click outside it', async () => {
   stubQueuedFetch()
   show([])

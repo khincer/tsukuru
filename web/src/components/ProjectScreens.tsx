@@ -143,13 +143,14 @@ export function ProjectScreen({
             <RepositoryButton repo={repo} error={repoError} />
             <button
               type="button"
-              className="button"
+              className="button button--icon"
               ref={opener}
+              aria-label="New session"
+              title="New session"
               aria-expanded={sheet}
               onClick={() => setSheet((open) => !open)}
             >
-              <PlusIcon />
-              <span>New session</span>
+              <PlusIcon size={18} />
             </button>
           </>
         }
@@ -301,26 +302,28 @@ function ProjectHeader({
           {actions}
           <button
             type="button"
-            className="button"
+            className="button button--icon"
+            aria-label="Rename"
+            title="Rename"
             onClick={() => {
               setName(project.name)
               setError(null)
               setMode('rename')
             }}
           >
-            <PencilIcon />
-            <span>Rename</span>
+            <PencilIcon size={18} />
           </button>
           <button
             type="button"
-            className="button"
+            className="button button--icon"
+            aria-label="Remove"
+            title="Remove"
             onClick={() => {
               setError(null)
               setMode('remove')
             }}
           >
-            <TrashIcon />
-            <span>Remove</span>
+            <TrashIcon size={18} />
           </button>
         </div>
       </div>
