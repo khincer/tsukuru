@@ -144,7 +144,18 @@ The grid order is waiting, then working, then quiet; inside each group the proje
 
 ## Deviations
 
-(recorded as the tasks land)
+- **Navigation** (spec-approved): Projects, Approvals, Settings; Activity and `ActivityScreen` are removed, `#/activity` lands on Projects; `design.md` §8 and `PLAN.md` record it.
+- **Home summary counts projects**: "4 projects · 1 waiting · 2 working" counts projects with a pending approval and projects with a busy session. The project header counts sessions ("3 sessions · 1 waiting · 1 working": sessions with a pending approval, busy sessions).
+- **Counts are live, not from `ProjectSummary`**: the home and the project screen derive sessions, waiting and working from the held snapshot and stream (`Session.project`, `Approval.project`, `state.status`), so a status event moves a cell without a refetch. `GET /projects` supplies id, name and path; it is re-read on boot, Retry and every add, rename or remove (with sessions and approvals, whose membership it decides).
+- **No single-project skip**: the old index skipped to the only project; the home is always the bento, so the shape of the grid is the same with one project or ten.
+- **Changes cell**: the Node has no project-level git status, so the cell reads `/git/status` of a member session (the one at the project folder, else the first) and says "Changes show once an agent works here." when there is none. A `/git/status?project_id=` would close that gap; not built (Node out of scope, and the session read already covers every project an agent works in).
+- **Attention cell** goes wide while it holds approval cards; the Sessions cell is the large one whenever the project has a session.
+- **New session sheet** is an inline labelled `role="dialog"` region under the header, not a modal: the project stays in view and jsdom has no `showModal`. Escape and Cancel close it and return focus to New session. The new session opens only after the coalesced sessions read that follows the 202.
+- **Approval card "Project"** now shows the Tsukuru project's name ("Not in a project" otherwise) instead of the provider stamp `project_id`.
+- **Inbox placement**: an approval goes in the group of its own `Approval.project` (null, or a project the client does not hold, is "Other folders"); a loaded session named by it gets a card there even when the session's own project differs, so no approval is ever left without one.
+- **Remove** is an inline confirm ("Remove project" / Cancel) stating that the folder, sessions and history stay; a 404 counts as removed.
+- **Test harness**: the project-screen reads are answered apart from the fetch queue (`stubSide`, defaults: one project `p1`), `/git/status` only while a project route is shown; `one()` and `approvalsFor()` default `project: 'p1'`.
+- **First failing runs**: Task 1 `#/activity` parsed as `activity` and Nav listed four items; Tasks 3, 5 and 6 failed to resolve their new module (`./ProjectsHome`, `./NewSession`, `./AddProject`); Task 4 failed all 17 rows on the old `ProjectScreen` props; Task 7 failed on the grouping rows and the card's Project fact.
 
 ## Out of this slice
 
