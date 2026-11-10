@@ -204,8 +204,17 @@ body {
 /* The far end of the bar: what the connection is, and the way out of it. */
 .bar-end {
   display: flex;
-  align-items: baseline;
-  gap: 16px;
+  align-items: center;
+  gap: 8px;
+}
+
+.bar-end .pill {
+  margin-right: 8px;
+}
+
+/* The current screen's bar icon reads as current by its border, never by colour alone. */
+.bar-end [aria-current='page'] {
+  border-color: var(--text);
 }
 
 /* Connection state, in muted type: the accent belongs to the operator, not to the transport. */

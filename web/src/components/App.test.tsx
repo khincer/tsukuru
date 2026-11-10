@@ -200,6 +200,26 @@ it('offers Sign out in the bar, beside the pill', async () => {
   expect(button.parentElement).toBe(within(bar).getByRole('status').parentElement)
 })
 
+it('the bar ends with icon-only Settings and Sign out, each named by aria-label and a hover title', async () => {
+  stubQueuedFetch(sessionsRes(0), approvalsRes(0))
+  stubWebSocket()
+  withCredential()
+  history.replaceState(null, '', '/#/settings')
+  render(<App />)
+  const end = document.querySelector('.bar-end') as HTMLElement
+  const settings = within(end).getByRole('link', { name: 'Settings' })
+  const out = within(end).getByRole('button', { name: 'Sign out' })
+  expect(settings).toHaveAttribute('href', '#/settings')
+  expect(settings).toHaveAttribute('aria-current', 'page')
+  for (const el of [settings, out]) {
+    expect(el.textContent).toBe('')
+    expect(el).toHaveAttribute('title', el.getAttribute('aria-label'))
+    expect(el.querySelector('svg')).toHaveAttribute('aria-hidden', 'true')
+  }
+  expect([...end.children].slice(-2)).toEqual([settings, out])
+  expect(within(screen.getByRole('navigation', { name: 'Primary' })).queryByRole('link', { name: 'Settings' })).toBeNull()
+})
+
 it('Sign out revokes the device, then clears every store and returns to the prompt', async () => {
   const calls = stubQueuedFetch(sessionsRes(0), approvalsRes(0), noContent())
   const sockets = stubWebSocket()

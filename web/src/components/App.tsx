@@ -10,6 +10,7 @@ import { getToken, isSessionOnly, subscribe } from '../token/token'
 import { ProjectScreen, type Project } from './ProjectScreens'
 import { ProjectsHome } from './ProjectsHome'
 import { AddProject } from './AddProject'
+import { SettingsIcon, SignOutIcon } from './icons'
 import { ApprovalsScreen } from './ApprovalsScreen'
 import { Nav } from './Nav'
 import { SettingsScreen } from './SettingsScreen'
@@ -233,12 +234,25 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
           <span className="pill" role="status">
             {pillText(status)}
           </span>
+          {/* Icon-only: the name is the aria-label, and the title shows it on hover. */}
+          <a
+            className="button button--icon"
+            href="#/settings"
+            aria-label="Settings"
+            title="Settings"
+            aria-current={route.name === 'settings' ? 'page' : undefined}
+          >
+            <SettingsIcon size={18} />
+          </a>
           <button
-            className="quiet"
+            type="button"
+            className="button button--icon"
+            aria-label="Sign out"
+            title="Sign out"
             disabled={signingOut}
             onClick={() => void beginSignOut()}
           >
-            Sign out
+            <SignOutIcon size={18} />
           </button>
         </div>
       </header>
