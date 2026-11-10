@@ -1407,6 +1407,24 @@ it('switching session remounts the Transcript, so the previous session talk is g
 
 // --- the usage line in the header ------------------------------------------------------------
 
+// The header stays pinned while the chat scrolls, so the way back is always one click away.
+it('the session header is pinned and starts with the way back to its project', () => {
+  boot()
+  show({ session: { ...S1, project: 'prj-1' } })
+  const head = document.querySelector('.session-head') as HTMLElement
+  expect(head).not.toBeNull()
+  const back = within(head).getByRole('link', { name: 'Back to project' })
+  expect(back).toHaveAttribute('href', '#/projects/prj-1')
+  expect(head.firstElementChild).toBe(back)
+})
+
+it('a session in no project still has a way back, to Projects', () => {
+  boot()
+  show({ session: { ...S1, project: null } })
+  const head = document.querySelector('.session-head') as HTMLElement
+  expect(within(head).getByRole('link', { name: 'Back to projects' })).toHaveAttribute('href', '#/')
+})
+
 it('the header shows the provider-reported usage under the title and directory, inside .project-head', async () => {
   boot()
   stubUsage(json(200, { supported: true, usage: { source: 'session_total', partial: false, input_tokens: 12345, cost_usd: 0.42 } }))

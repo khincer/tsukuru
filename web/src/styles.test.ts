@@ -46,6 +46,15 @@ it('session: the prompt box docks at the bottom of the viewport on the canvas, r
   expect(css).not.toMatch(/box-shadow/)
 })
 
+it('session: the header is pinned to the top on the canvas, ruled off below, no shadow', () => {
+  const wide = css.slice(0, css.indexOf('@media'))
+  const head = decl(wide, '.session-head')
+  expect(head).toMatch(/position:\s*sticky/)
+  expect(head).toMatch(/top:\s*0/)
+  expect(head).toMatch(/background:\s*var\(--canvas\)/)
+  expect(head).toMatch(/border-bottom:\s*1px solid var\(--border\)/)
+})
+
 it('bento: the overview grid lets the track place cells, and a wide cell drops its span when one track remains', () => {
   // design.md 6.1: tracks resolve placement, no hand-authored areas; 6.3: the collapse is designed
   expect(css).not.toMatch(/grid-template-areas/)

@@ -252,6 +252,21 @@ body {
   margin-bottom: 24px;
 }
 
+/* The session header is pinned while the chat scrolls under it, like the prompt box at the bottom:
+   the way back is always in view. */
+.session-head {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  margin-bottom: 0;
+  padding: 16px 0 12px;
+  background: var(--canvas);
+  border-bottom: 1px solid var(--border);
+}
+
 /* The wordmark scale, so a project name reads as a context line and not as a headline. */
 .project-name {
   margin: 0;

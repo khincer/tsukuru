@@ -5,7 +5,7 @@ import { projectHref } from '../route'
 import type { State } from '../state/reducer'
 import { parseDiff, unquotePath, type DiffFile, type DiffLine } from '../state/diff'
 import { TERMINAL, type Trace } from '../state/trace'
-import { SendIcon, StopIcon } from './icons'
+import { BackIcon, SendIcon, StopIcon } from './icons'
 import { GLYPH, StatusBadge } from './ProjectScreens'
 import { SessionUsage } from './SessionUsage'
 import { Transcript } from './Transcript'
@@ -72,19 +72,19 @@ export function chronicle(events: Event[], sessionId?: string): Event[] {
 export function SessionScreen({ session, events, status, commands, approvals, refetch, projectName }: SessionProps) {
   return (
     <section className="session">
-      <div className="project-head">
+      {/* Pinned while the chat scrolls, so the way back never needs a scroll to the top. The way
+          back is the Tsukuru project the Node put the session in; project_id is the provider's own
+          stamp and names no screen here. A session in no project goes back to Projects. */}
+      <div className="project-head session-head">
+        <a className="back" href={session.project ? projectHref(session.project) : '#/'}>
+          <BackIcon />
+          <span>{session.project ? 'Back to project' : 'Back to projects'}</span>
+        </a>
         <div className="row-link">
           <h2 className="project-name">{session.title}</h2>
           <span className="row-dir">{session.directory}</span>
           <SessionUsage sessionId={session.id} state={status[session.id]?.value} />
         </div>
-        {/* The way back is the Tsukuru project the Node put the session in; project_id is the
-            provider's own stamp and names no screen here. A session in no project goes home. */}
-        {session.project ? (
-          <a className="link" href={projectHref(session.project)}>
-            Back to project
-          </a>
-        ) : null}
       </div>
       <ResultBanner session={session} events={events} status={status} commands={commands} />
       {/* The approval is the reason this screen exists, so it sits above the chronicle rather than
