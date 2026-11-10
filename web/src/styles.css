@@ -283,7 +283,7 @@ body {
 }
 
 .session-layout[data-changes] {
-  grid-template-columns: minmax(0, 1fr) minmax(20rem, 32rem);
+  grid-template-columns: minmax(0, 1fr) minmax(18rem, 36%);
 }
 
 /* Pinned beside the chat and scrolled on its own, so a long diff never moves the conversation. */

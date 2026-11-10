@@ -57,7 +57,7 @@ it('session: the header is pinned to the top on the canvas, ruled off below, no 
 
 it('session: an open Changes sidebar is a right-hand column that scrolls on its own, and covers the screen when narrow', () => {
   const wide = css.slice(0, css.indexOf('@media'))
-  expect(decl(wide, '.session-layout[data-changes]')).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\) minmax\(20rem, 32rem\)/)
+  expect(decl(wide, '.session-layout[data-changes]')).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\) minmax\(18rem, 36%\)/)
   const panel = decl(wide, '.changes-panel')
   expect(panel).toMatch(/position:\s*sticky/)
   expect(panel).toMatch(/top:\s*0/)
