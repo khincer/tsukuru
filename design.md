@@ -233,6 +233,8 @@ It is wrong wherever one thing outranks the rest:
 * the **session screen** — the approval outranks the chronicle, so it does not get a turn in the
   grid. See §12.
 * the **chronicle** — an hour of activity is a run of lines, not a set of cells. See §14.
+* the **project overview** — when the agents worked and waited is one picture over time, so it is a
+  thread of lanes and a chronicle, not a grid of cells. See §9.
 * the **token gate** — one field, one column, never a grid.
 
 Refusing bento where it would flatten a decision is what keeps the system honest. A design language
@@ -331,8 +333,8 @@ Settings
 
 Projects are the home and the core of navigation: a project's agents, its approvals, its changes and
 the top of its chronicle all live on the project screen (§9). There is no separate Activity tab — a
-chronicle without its project answers "what happened" without "where", so the recent activity is a
-cell of each project instead (§14.1). Usage returns as a project or session fact, not as a tab. Each
+chronicle without its project answers "what happened" without "where", so each project screen tells
+its own chronicle instead (§14.1). Usage returns as a project or session fact, not as a tab. Each
 navigation item carries a line icon (§18) beside its word; only the bar's Settings and Sign out are
 icons alone.
 
@@ -357,32 +359,31 @@ CHAMPIONS DRAW
 3 agents · 1 waiting · 2 working
 ```
 
-Then compose the overview as a bento grid (§6). Each cell is named by what it holds, and whatever
-needs attention gets the space:
+Then compose the overview as a **thread**: a main column and a narrow rail.
 
 ```text
-┌────────────────────────────────┬───────────────┐
-│                                │  ATTENTION    │
-│  AGENTS                        │  1 waiting    │
-│  the working set               ├───────────────┤
-│                                │  PLAN         │
-│                                │  7 / 10       │
-├────────────────────────────────┴───────────────┤
-│  RECENT ACTIVITY                               │
-└────────────────────────────────────────────────┘
+┌──────────────────────────────────────┬──────────────┐
+│ WHEN YOUR AGENTS WORKED, LAST 2 HOURS│ WAITING FOR  │
+│ Claude  ●  ──────▆▆▆──────│          │ YOU          │
+│ Codex   ○  ───│──────                │ the approval │
+├──────────────────────────────────────┤──────────────┤
+│ CHRONICLE   All · Claude · Codex     │ WORKING TREE │
+│ 19:42  Claude asked to run npm test  │ +42 −7       │
+│ 19:31  You approved npm install  ✓   │ LAST COMMIT  │
+└──────────────────────────────────────┴──────────────┘
 ```
 
-Build the cells in this order:
+The large region is the lanes: one row per agent over the last two hours, a thin neutral bar while
+it worked, a taller accent bar while it waited on the operator, a tick at each prompt the operator
+sent. The operator reads the shape of the afternoon before reading a word. Under it, the chronicle
+(§14.1). A lane and a chronicle chip are one filter.
 
-1. things requiring attention
-2. agents
-3. active plans
-4. recent activity
-5. git changes
-6. usage
+The rail holds what waits on the operator — the one accent-bordered region, and only while something
+waits; otherwise one quiet line says nothing is waiting — then the working tree with its files, then
+the last commit. Repository facts that are looked up rather than watched stay behind a header button.
 
-The operator should read the shape of the grid before reading a single word. If the cells come out
-uniform, the layout has failed regardless of how it looks.
+On one column the rail's waiting region comes first, then the lanes, the chronicle, the working tree
+and the last commit (§20.1).
 
 ## 10. Agent Cards
 
@@ -516,8 +517,12 @@ Activity is a sequence, not a set of facts. Entries are rows separated by rules,
 screen width changes that.
 
 The instant an entry becomes a cell, the eye starts looking for the next box instead of reading down.
-That is the opposite of scanning an hour of work. Where bento applies to an overview screen, the
-recent-activity cell holds the top of this chronicle — never the whole of it.
+That is the opposite of scanning an hour of work.
+
+On the project overview the chronicle is told in plain language, one sentence per row: who did what,
+and how it ended — "You approved `npm install`  ✓ Delivered". Never an event type, a state chain or a
+payload. A command folds into one row, the operator's reply, with its outcome at the end; a busy run
+is told once, when it goes idle. The latest rows show, and the earlier ones are one click away.
 
 ## 15. Summaries
 
