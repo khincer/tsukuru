@@ -134,6 +134,20 @@ func routes(m *http.ServeMux, path string, byMethod map[string]http.HandlerFunc)
 	})
 }
 
+// routeBeside is route for a literal path that a wildcard sibling also matches, such as
+// /projects/suggestions beside /projects/{project_id}. A method-less fallback there would
+// conflict with the sibling's method patterns in ServeMux, so each method in shadowed gets its
+// own 405 handler instead: the request never reaches the sibling with the literal as its id.
+func routeBeside(m *http.ServeMux, method, path string, h http.HandlerFunc, shadowed ...string) {
+	m.HandleFunc(method+" "+path, h)
+	for _, s := range shadowed {
+		m.HandleFunc(s+" "+path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Allow", method)
+			writeErr(w, 405, "method_not_allowed", "method not allowed")
+		})
+	}
+}
+
 // statusWriter records the status for the request log and keeps http.Hijacker
 // reachable for the WS upgrade.
 type statusWriter struct {

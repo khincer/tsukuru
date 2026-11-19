@@ -1,14 +1,16 @@
 import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react'
-import { api, ApiError } from '../api/client'
+import { api, ApiError, type ProjectSummary } from '../api/client'
 import type { components } from '../api/schema'
 import { coalesce } from '../state/coalesce'
 import { initialState, isReset, needsApprovals, reducer, type State } from '../state/reducer'
-import { useRoute, sessionHref, type Route } from '../route'
+import { projectHref, useRoute, sessionHref, type Route } from '../route'
 import { commandTraces } from '../state/trace'
 import { useEventStream } from '../stream/useEventStream'
 import { getToken, isSessionOnly, subscribe } from '../token/token'
-import { groupProjects, ProjectScreen, ProjectsScreen, type Project } from './ProjectScreens'
-import { ActivityScreen } from './ActivityScreen'
+import { ProjectScreen, type Project } from './ProjectScreens'
+import { ProjectsHome } from './ProjectsHome'
+import { AddProject } from './AddProject'
+import { SettingsIcon, SignOutIcon } from './icons'
 import { ApprovalsScreen } from './ApprovalsScreen'
 import { Nav } from './Nav'
 import { SettingsScreen } from './SettingsScreen'
@@ -103,6 +105,9 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
   // Whether a sessions snapshot has landed. A route cannot answer "does this id exist" without it,
   // and it cannot tell "no sessions" from "not yet", so the two states need to be distinguishable.
   const [loaded, setLoaded] = useState(false)
+  // The registered projects (GET /projects); null until the first read lands. Not part of the log, so a
+  // reset leaves them alone: only a project edit or a retry reads them again.
+  const [projects, setProjects] = useState<ProjectSummary[] | null>(null)
   const route = useRoute()
 
   // Focus follows a route change, never a data update: the key is the address, so a refetch or an
@@ -162,12 +167,21 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
     }
   }
 
+  const loadProjects = async (): Promise<void> => {
+    try {
+      setProjects((await api.projects()).projects)
+    } catch (reason) {
+      report(reason)
+    }
+  }
+
   // One in-flight request per resource, however many events ask for it. Built once: both loaders
   // only touch refs and stable setters, so the first render's closures stay correct and a re-render
   // never strands an in-flight request on a discarded loader.
   const [loaders] = useState(() => ({
     sessions: coalesce(loadSessions),
     approvals: coalesce(loadApprovals),
+    projects: coalesce(loadProjects),
   }))
 
   function resetAll(): void {
@@ -179,7 +193,7 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
   const reload = (): void => {
     setError(null)
     setRetryable(false)
-    void Promise.all([loaders.sessions(), loaders.approvals()])
+    void Promise.all([loaders.sessions(), loaders.approvals(), loaders.projects()])
   }
 
   useEffect(reload, [token, epoch, loaders])
@@ -220,12 +234,25 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
           <span className="pill" role="status">
             {pillText(status)}
           </span>
+          {/* Icon-only: the name is the aria-label, and the title shows it on hover. */}
+          <a
+            className="button button--icon"
+            href="#/settings"
+            aria-label="Settings"
+            title="Settings"
+            aria-current={route.name === 'settings' ? 'page' : undefined}
+          >
+            <SettingsIcon size={18} />
+          </a>
           <button
-            className="quiet"
+            type="button"
+            className="button button--icon"
+            aria-label="Sign out"
+            title="Sign out"
             disabled={signingOut}
             onClick={() => void beginSignOut()}
           >
-            Sign out
+            <SignOutIcon size={18} />
           </button>
         </div>
       </header>
@@ -250,8 +277,20 @@ function Shell({ token, onSignOut }: { token: string; onSignOut: () => Promise<v
           route={route}
           state={state}
           loaded={loaded}
+          projects={projects}
           refetch={() => void loaders.approvals()}
-          onSignOut={beginSignOut}
+          onProjects={() => void Promise.all([loaders.projects(), loaders.sessions(), loaders.approvals()])}
+          onStarted={async (sid) => {
+            // The session route answers from the held snapshot, so the new id must be in it before the
+            // route moves there; a coalesced read queued now starts after any read already in flight.
+            await loaders.sessions()
+            location.hash = sessionHref(sid)
+          }}
+          onAdded={async (p) => {
+            // membership moves with a new project, so every snapshot it decides is read again
+            await Promise.all([loaders.projects(), loaders.sessions(), loaders.approvals()])
+            location.hash = projectHref(p.id)
+          }}          onSignOut={beginSignOut}
           signingOut={signingOut}
         />
         <p className="meta">
@@ -270,14 +309,25 @@ function Screens({
   route,
   state,
   loaded,
+  projects,
   refetch,
+  onProjects,
+  onStarted,
+  onAdded,
   onSignOut,
   signingOut,
 }: {
   route: Route
   state: State
   loaded: boolean
+  projects: ProjectSummary[] | null
   refetch: () => void
+  /** A project was added, renamed or removed: re-read the list and the membership it decides. */
+  onProjects: () => void
+  /** A session was started: open it once the snapshot holds it. */
+  onStarted: (sessionId: string) => Promise<void>
+  /** A project was added: open it once the list holds it. */
+  onAdded: (project: { id: string }) => Promise<void>
   onSignOut: () => Promise<void>
   signingOut: boolean
 }) {
@@ -286,10 +336,16 @@ function Screens({
   if (route.name === 'settings') return <SettingsScreen onSignOut={onSignOut} signingOut={signingOut} />
   // Nothing here can be answered before the sessions land, not even "not found": saying so early
   // would be a guess that a real session may contradict a tick later.
-  if (!loaded) return <p className="meta">Loading</p>
+  // The projects gate the same way: the home cannot say "no projects" before the list has landed.
+  if (!loaded || projects === null) return <p className="meta">Loading</p>
 
-  const projects = groupProjects(state.sessions)
-  const only = projects.at(0)
+  // A project screen holds the sessions the Node put in it (Session.project), never the provider's
+  // own project_id stamp.
+  const held = (p: ProjectSummary): Project => ({
+    id: p.id,
+    name: p.name,
+    sessions: state.sessions.filter((s) => s.project === p.id),
+  })
   // A project is its held sessions, so its commands are the ones of those sessions: the envelope
   // project_id is optional and often empty.
   const commands = (p: Project) => (
@@ -309,43 +365,46 @@ function Screens({
   switch (route.name) {
     case 'notfound':
       return <NotFound />
-    case 'activity':
-      return <ActivityScreen sessions={state.sessions} events={state.events} />
     case 'approvals':
       return (
         <ApprovalsScreen
+          projects={projects}
           sessions={state.sessions}
           approvals={state.approvals}
           events={state.events}
           refetch={refetch}
         />
       )
+    case 'add':
+      return <AddProject first={projects.length === 0} onAdded={onAdded} />
     case 'projects':
-      // One project is the whole world. An operator with a single checkout should not click through
-      // an index of one, so the skip is the point of the route, not a shortcut in it.
-      if (only && projects.length === 1) {
-        return (
-          <ProjectScreen project={only} status={state.status} approvals={state.approvals} events={state.events}>
-            {commands(only)}
-          </ProjectScreen>
-        )
-      }
-      if (only) return <ProjectsScreen projects={projects} />
-      return <p className="meta">No sessions yet</p>
+      // With no project yet the app opens on the welcome screen: it is the same Add project screen.
+      if (projects.length === 0) return <AddProject first onAdded={onAdded} />
+      return (
+        <ProjectsHome projects={projects} sessions={state.sessions} status={state.status} approvals={state.approvals} />
+      )
     case 'project': {
-      const project = projects.find((p) => p.id === route.id)
-      return project ? (
+      const found = projects.find((p) => p.id === route.id)
+      if (!found) return <NotFound />
+      const project = held(found)
+      return (
         <ProjectScreen
-          project={project}
+          key={found.id}
+          project={found}
+          sessions={project.sessions}
           status={state.status}
           approvals={state.approvals}
           events={state.events}
-          showRoot
+          refetch={refetch}
+          onChanged={onProjects}
+          onRemoved={() => {
+            location.hash = '#/'
+            onProjects()
+          }}
+          onStarted={onStarted}
         >
           {commands(project)}
         </ProjectScreen>
-      ) : (
-        <NotFound />
       )
     }
     case 'session': {
@@ -359,6 +418,7 @@ function Screens({
           commands={state.commands}
           approvals={state.approvals}
           refetch={refetch}
+          projectName={projects.find((p) => p.id === session.project)?.name}
         />
       )
     }

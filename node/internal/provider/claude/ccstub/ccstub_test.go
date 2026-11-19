@@ -401,3 +401,30 @@ func TestBuildersDecodeWithS1aDecoder(t *testing.T) {
 		t.Errorf("Ask lost a live-check field: %+v", c)
 	}
 }
+
+// The log records the working directory the stub ran in, so a test can check the folder a
+// session child was started in.
+func TestLogRecordsDir(t *testing.T) {
+	dir := t.TempDir()
+	data, err := Script{Steps: []Step{Exit(0)}}.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, logPath := filepath.Join(t.TempDir(), "script.json"), filepath.Join(t.TempDir(), "log.jsonl")
+	if err := os.WriteFile(script, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0])
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), Env(script, logPath)...)
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	lg, err := ReadLog(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lg.Dir != dir {
+		t.Fatalf("logged dir = %q, want %q", lg.Dir, dir)
+	}
+}

@@ -111,6 +111,153 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+  /api/v1/projects:
+    get:
+      operationId: listProjects
+      summary: Every registered project, oldest first, with what its sessions are doing
+      description: >-
+        A session belongs to the deepest project whose folder is its working directory or contains it,
+        compared on whole path segments (case-insensitively on Windows). Membership is computed on every
+        read and never stored. sessions counts the member sessions per provider (only providers with at
+        least one); waiting counts the pending approvals of member sessions; busy counts member sessions
+        whose latest status is busy. A failed provider listing is 502, as on listSessions.
+      security: [{bearer: []}]
+      responses:
+        '200': {description: The projects, content: {application/json: {schema: {$ref: '#/components/schemas/ProjectsResponse'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createProject
+      summary: Register a folder as a project
+      description: >-
+        path must be an absolute path to an existing folder (on Windows, a drive-letter path; UNC and
+        device paths are refused). It is cleaned and then never changes. Without name, the name comes from
+        the folder name: dashes and underscores become spaces and each word starts upper-case. A refused
+        path is 400 with a fixed message that never echoes it; a folder already added (same comparison
+        key) is 409 project_exists.
+      security: [{bearer: []}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateProjectRequest'}}}
+      responses:
+        '201': {description: Registered, content: {application/json: {schema: {$ref: '#/components/schemas/Project'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+  /api/v1/projects/suggestions:
+    get:
+      operationId: listProjectSuggestions
+      summary: Folders where agents already worked that are not projects yet
+      description: >-
+        Every session of an available provider is lifted to its Git repository root (the nearest of
+        its folder and its ancestors holding .git, up to the volume root), so sessions in repo/web
+        suggest repo; a folder with no repository above it is suggested as itself with git false.
+        Sessions are grouped by that folder (compared like project paths) and counted per provider.
+        A registered folder is never suggested, nor a folder that no longer exists. Session folders
+        that are relative, UNC, device paths or on a network drive are skipped unread. Sorted by
+        total sessions, most first, then by path. A failed provider listing is 502; a folder read
+        that is slow or already running too many times is 503 folder_busy.
+      security: [{bearer: []}]
+      responses:
+        '200': {description: The suggestions, content: {application/json: {schema: {$ref: '#/components/schemas/SuggestionsResponse'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{project_id}:
+    patch:
+      operationId: renameProject
+      summary: Rename a project; the path never changes
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/RenameProjectRequest'}}}
+      responses:
+        '200': {description: Renamed, content: {application/json: {schema: {$ref: '#/components/schemas/Project'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteProject
+      summary: Unregister a project
+      description: Removes the registration only. The folder, the provider's sessions and the event log are untouched.
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '204': {description: Unregistered}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{project_id}/sessions:
+    get:
+      operationId: listProjectSessions
+      summary: The sessions of one project, from every provider, with status and provider
+      description: >-
+        The same envelope as listSessions, keeping only the sessions that belong to this project (the
+        deepest registered folder holding their directory). An unregistered id is 404 unknown_project.
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200': {description: Sessions at as_of_seq, content: {application/json: {schema: {$ref: '#/components/schemas/SessionsResponse'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createProjectSession
+      summary: Start a session on the named provider in the project's folder, with its first prompt
+      description: >-
+        The folder is always the registered project's path; the request cannot name another, so a paired
+        device can start agents only in folders the user added. The prompt is required (400 when empty
+        after trimming) and is recorded as the new session's first node.prompt row, whose payload names
+        this project. An unregistered id is 404 unknown_project. A provider that is not configured, is
+        unavailable or cannot start sessions (capability start_session) is 409 provider_unavailable with a
+        fixed text. A provider failure is 502 provider_error: when the session was created but its prompt
+        failed, the session exists and a node.error row records the failure. With an Idempotency-Key, a
+        repeat of the same provider and prompt is a replay: the provider is not called again and the
+        response is 202 with the first session_id and Idempotency-Replayed: true. A key whose first call
+        created no session is not consumed, so a retry with it creates. The same key with a different
+        provider, prompt, project or endpoint is 422 idempotency_key_reused.
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateSessionRequest'}}}
+      responses:
+        '202':
+          description: The session exists and its first prompt was delivered; the run is not awaited
+          headers:
+            Idempotency-Replayed: {$ref: '#/components/headers/IdempotencyReplayed'}
+          content: {application/json: {schema: {$ref: '#/components/schemas/CreateSessionResponse'}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
   /api/v1/projects/{project_id}/commands:
     get:
       operationId: listProjectCommands
@@ -118,8 +265,10 @@ paths:
       description: >-
         The project-scoped twin of listSessionCommands, and the same envelope: commands come back in
         creation order, each rebuilt from its own complete group of transition rows, across every
-        session of the project. There is no projects table, so a project the log has never carried
-        is 404 and a project with no commands is 200 with an empty array. The list is read-only and
+        session that belongs to the project now. project_id is a registered Tsukuru project id: history
+        is found through the member sessions, never through the project id a provider stamped on old
+        rows. An unregistered id is 404 unknown_project, a project with no commands is 200 with an
+        empty array, and a failed provider listing is 502. The list is read-only and
         appends nothing, so as_of_seq does not move. At most 1000 commands are returned: truncated
         is then true and the OLDEST commands are the ones kept.
       security: [{bearer: []}]
@@ -131,6 +280,29 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{project_id}/repo:
+    get:
+      operationId: getProjectRepo
+      summary: The repository summary of a project, read-only
+      description: >-
+        Runs read-only git calls (and `gh api user --jq .login` when gh is on PATH) in the project's
+        folder, each with its own timeout and output cap. Nothing is fetched, so ahead and behind
+        reflect the last fetch; nothing is written. Every field but git is filled only when its own
+        call succeeds: a failing sub-call leaves its field absent and never fails the response. origin
+        never carries a credential: userinfo, query and fragment are removed, and scp-style
+        user@host:path is shown as host/path. A folder that is not a work tree is 200 {"git": false}.
+        An unregistered id is 404 unknown_project and git absent from PATH 503 git_unavailable.
+      security: [{bearer: []}]
+      parameters:
+        - {name: project_id, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200': {description: The repository summary, content: {application/json: {schema: {$ref: '#/components/schemas/RepoSummary'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
   /api/v1/sessions/{session_id}/commands:
     get:
       operationId: listSessionCommands
@@ -278,6 +450,32 @@ paths:
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
         '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /api/v1/fs/dirs:
+    get:
+      operationId: listDirs
+      summary: The subfolders of one folder on the Node's disk, read-only
+      description: >-
+        Without path: the user's home folder, then the local drive roots (never a network drive), with
+        path and parent null. With path (absolute; on Windows a drive-letter path): its subfolders,
+        folders only and never a file name, sorted by name case-insensitively, at most 500 with
+        truncated true when cut. Nothing inside a folder is read except to test for .git; a symbolic
+        link or junction is listed by name when its target is a folder and always has git false.
+        project_id is the registered project whose folder is exactly that entry. parent is the folder
+        above, null at a volume root. An empty, relative, UNC or device path, or a repeated path, is
+        400; a missing path, a file, an unreadable folder or a network drive is 404 unknown_folder; a
+        listing that is slow or already running too many times is 503 folder_busy. No error message
+        echoes the path, and the path is never logged.
+      security: [{bearer: []}]
+      parameters:
+        - {name: path, in: query, required: false, schema: {type: string}}
+      responses:
+        '200': {description: The folders, content: {application/json: {schema: {$ref: '#/components/schemas/DirsResponse'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
   /api/v1/node:
     get:
@@ -448,7 +646,7 @@ components:
               type: string
               enum: [bad_request, unauthorized, host_forbidden, origin_forbidden, not_found, method_not_allowed,
                 unsupported_media_type, payload_too_large, unknown_permission, unknown_command, idempotency_key_reused, provider_error,
-                too_many_connections, invalid_code, credential_required, git_unavailable, internal]
+                too_many_connections, invalid_code, credential_required, git_unavailable, unknown_project, project_exists, unknown_folder, folder_busy, provider_unavailable, internal]
             message: {type: string, minLength: 1}
     ExchangeRequest:
       type: object
@@ -584,10 +782,42 @@ components:
         not_git_repo:
           type: boolean
           description: True when the session's directory is not a git work tree; every other field is then empty
+    RepoSummary:
+      type: object
+      additionalProperties: false
+      required: [git]
+      description: Every field but git is absent when its own read failed or does not apply
+      properties:
+        git: {type: boolean, description: False when the folder is not a git work tree; nothing else is then present}
+        origin: {type: string, minLength: 1, description: "`git remote get-url origin` with any credential removed (no userinfo, query or fragment); scp-style is host/path"}
+        branch: {type: string, minLength: 1, description: The current branch (also an unborn one); absent on a detached HEAD}
+        base: {type: string, minLength: 1, description: "The upstream (e.g. origin/main), else init.defaultBranch; absent when neither gives one"}
+        ahead: {type: integer, minimum: 0, description: Commits on HEAD not on the upstream, as of the last fetch; absent without an upstream}
+        behind: {type: integer, minimum: 0, description: Commits on the upstream not on HEAD, as of the last fetch; absent without an upstream}
+        identity:
+          type: object
+          additionalProperties: false
+          description: The commit identity from git config; absent when neither key is set
+          properties:
+            name: {type: string, minLength: 1}
+            email: {type: string, minLength: 1}
+        github_user: {type: string, minLength: 1, maxLength: 39, pattern: '^[A-Za-z0-9-]+$', description: The login gh is signed in as; absent when gh is not on PATH, signed out or slow}
+        stashes: {type: integer, minimum: 0, description: The number of `git stash list` entries}
+        tags: {type: string, minLength: 1, description: The newest tag reachable from HEAD; absent when there is none}
+        last_commit:
+          type: object
+          additionalProperties: false
+          required: [hash, subject, author, time]
+          description: HEAD's commit; absent before the first commit
+          properties:
+            hash: {type: string, minLength: 1, description: The short hash}
+            subject: {type: string}
+            author: {type: string, description: The author name}
+            time: {type: string, format: date-time, description: The author time, UTC}
     Approval:
       type: object
       additionalProperties: false
-      required: [permission_id, session_id, asked_seq]
+      required: [permission_id, session_id, asked_seq, project]
       properties:
         permission_id: {type: string, minLength: 1}
         session_id: {type: string, minLength: 1}
@@ -595,6 +825,7 @@ components:
         raw: {type: object}
         command_id: {type: string, minLength: 1}
         command_state: {$ref: '#/components/schemas/CommandState'}
+        project: {type: [string, "null"], description: "The Tsukuru project of the session, or null when the session is in no project or the provider does not list it (the inbox groups those under Other folders)"}
     ApprovalsResponse:
       type: object
       additionalProperties: false
@@ -619,7 +850,7 @@ components:
     Session:
       type: object
       additionalProperties: false
-      required: [id, project_id, directory, title, updated, provider, status]
+      required: [id, project_id, directory, title, updated, provider, status, project]
       properties:
         id: {type: string, minLength: 1}
         project_id: {type: string}
@@ -628,6 +859,87 @@ components:
         updated: {type: integer, minimum: 0}
         provider: {type: string, description: The provider the session belongs to}
         status: {type: string, enum: [busy, idle, unknown]}
+        project: {type: [string, "null"], description: "The Tsukuru project the session belongs to (the deepest registered folder holding its directory), or null. project_id is the provider's own stamp."}
+    Project:
+      type: object
+      additionalProperties: false
+      required: [id, name, path, created_at]
+      properties:
+        id: {type: string, pattern: '^prj-[0-9a-f]{16}$'}
+        name: {type: string, minLength: 1, maxLength: 80}
+        path: {type: string, minLength: 1, description: Absolute and cleaned, as the user chose it}
+        created_at: {type: string, format: date-time}
+    ProjectSummary:
+      type: object
+      additionalProperties: false
+      required: [id, name, path, created_at, sessions, waiting, busy]
+      properties:
+        id: {type: string, pattern: '^prj-[0-9a-f]{16}$'}
+        name: {type: string, minLength: 1, maxLength: 80}
+        path: {type: string, minLength: 1}
+        created_at: {type: string, format: date-time}
+        sessions:
+          type: object
+          description: Member sessions per provider name; a provider with none is absent
+          additionalProperties: {type: integer, minimum: 1}
+        waiting: {type: integer, minimum: 0, description: Pending approvals of member sessions}
+        busy: {type: integer, minimum: 0, description: Member sessions whose latest status is busy}
+    ProjectsResponse:
+      type: object
+      additionalProperties: false
+      required: [as_of_seq, projects]
+      properties:
+        as_of_seq: {type: integer, minimum: 0}
+        projects: {type: array, items: {$ref: '#/components/schemas/ProjectSummary'}}
+    CreateProjectRequest:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path: {type: string, minLength: 1}
+        name: {type: string, minLength: 1, maxLength: 80, description: Trimmed; defaults to a name derived from the folder}
+    RenameProjectRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 80, description: Trimmed}
+    Suggestion:
+      type: object
+      additionalProperties: false
+      required: [path, name, sessions, git]
+      properties:
+        path: {type: string, minLength: 1, description: Absolute path of the suggested folder}
+        name: {type: string, minLength: 1, maxLength: 80, description: The default project name for this folder}
+        sessions:
+          type: object
+          description: Sessions per provider name in this folder or below it; a provider with none is absent
+          additionalProperties: {type: integer, minimum: 1}
+        git: {type: boolean, description: The folder is a Git repository root}
+    SuggestionsResponse:
+      type: object
+      additionalProperties: false
+      required: [suggestions]
+      properties:
+        suggestions: {type: array, items: {$ref: '#/components/schemas/Suggestion'}}
+    DirEntry:
+      type: object
+      additionalProperties: false
+      required: [name, path, git, project_id]
+      properties:
+        name: {type: string, minLength: 1, description: The folder name; a volume root is named by its path}
+        path: {type: string, minLength: 1, description: Absolute path of the folder}
+        git: {type: boolean, description: The folder holds .git; always false for a link}
+        project_id: {type: [string, 'null'], pattern: '^prj-[0-9a-f]{16}$', description: The registered project at exactly this folder}
+    DirsResponse:
+      type: object
+      additionalProperties: false
+      required: [path, parent, entries, truncated]
+      properties:
+        path: {type: [string, 'null'], minLength: 1, description: The listed folder; null for the roots}
+        parent: {type: [string, 'null'], minLength: 1, description: The folder above; null at a volume root and for the roots}
+        entries: {type: array, maxItems: 500, items: {$ref: '#/components/schemas/DirEntry'}}
+        truncated: {type: boolean, description: More than 500 folders; the first 500 by name are kept}
     SessionsResponse:
       type: object
       additionalProperties: false
@@ -766,6 +1078,19 @@ components:
       required: [text]
       properties:
         text: {type: string, minLength: 1}
+    CreateSessionRequest:
+      type: object
+      additionalProperties: false
+      required: [provider, prompt]
+      properties:
+        provider: {type: string, minLength: 1, description: A provider name as GET /providers lists it}
+        prompt: {type: string, minLength: 1, description: The first message; not only whitespace}
+    CreateSessionResponse:
+      type: object
+      additionalProperties: false
+      required: [session_id]
+      properties:
+        session_id: {type: string, minLength: 1}
     Event:
       oneOf:
         - $ref: '#/components/schemas/EventCommandTransitioned'
@@ -904,6 +1229,12 @@ components:
       properties:
         session_id: {type: string, minLength: 1}
         text: {type: string}
+        project:
+          type: string
+          minLength: 1
+          description: >-
+            Set only on the first prompt of a session the Node created (POST /projects/{project_id}/sessions):
+            the Tsukuru project it was created in.
         idempotency_key: {$ref: '#/components/schemas/IdempotencyKey'}
     NodeAbortPayload:
       type: object

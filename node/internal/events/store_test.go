@@ -640,8 +640,8 @@ func TestPendingEmpty(t *testing.T) {
 
 // --- migration evolution (spec: event-log / Migration evolution) ------------
 
-// schemaVersion is the user_version this release converges to: 001 to 008.
-const schemaVersion = 8
+// schemaVersion is the user_version this release converges to: 001 to 009.
+const schemaVersion = 9
 
 // v1db builds the database the previous release left behind: only 001 applied,
 // user_version 1, holding a permission whose newest command is FAILED. It goes
@@ -717,7 +717,7 @@ func TestExistingDatabaseUpgrades(t *testing.T) {
 
 	s := open(t, path)
 	if v := userVersion(t, s); v != schemaVersion {
-		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 to 008", v, schemaVersion)
+		t.Fatalf("user_version = %d, want %d: migrate did not discover 002 to 009", v, schemaVersion)
 	}
 	if hasObject(t, s, "ux_perm_resolved") {
 		t.Fatal("ux_perm_resolved survived the upgrade")
@@ -1532,48 +1532,27 @@ func TestSessionKnown(t *testing.T) {
 	}
 }
 
-// TestProjectTransitions: EVERY command.transitioned row carrying the project id, terminal ones
-// included and across every session of that project, ascending by seq — the same shape as
-// TestSessionTransitions, so commands.ViewOf still sees a complete group per command. Rows
-// with a NULL project id (stored "") belong to no project and are never returned, and an
-// unknown project is an empty non-nil slice.
-func TestProjectTransitions(t *testing.T) {
+// TestSessionsTransitions: EVERY command.transitioned row of any of the given sessions,
+// terminal ones included, ascending by seq — the same shape as TestSessionTransitions, so
+// commands.ViewOf still sees a complete group per command. The provider's project stamp plays
+// no part: a project's history is found through its member sessions. No ids, or ids the log has
+// never carried, are an empty non-nil slice.
+func TestSessionsTransitions(t *testing.T) {
 	s := open(t, ":memory:")
 	putTP(t, s, "prj-1", "s1", "cmd-a", "REQUESTED")  // 1
-	putTP(t, s, "prj-1", "s2", "cmd-b", "REQUESTED")  // 2 another session, same project
-	putTP(t, s, "prj-2", "s1", "cmd-x", "SUCCEEDED")  // 3 another project
-	putTP(t, s, "", "s1", "cmd-n", "SUCCEEDED")       // 4 no project at all
+	putTP(t, s, "prj-1", "s2", "cmd-b", "REQUESTED")  // 2 another session
+	putTP(t, s, "prj-1", "s3", "cmd-x", "SUCCEEDED")  // 3 a session not asked for, same stamp
+	putTP(t, s, "", "s1", "cmd-n", "SUCCEEDED")       // 4 no stamp at all, still s1's
 	putTP(t, s, "prj-1", "s1", "cmd-a", "SUCCEEDED")  // 5 terminal row is kept
 	putTP(t, s, "prj-1", "s2", "cmd-b", "DISPATCHED") // 6 open row is kept
-	got, err := s.ProjectTransitions(ctx, "prj-1")
-	if err != nil || got == nil || !reflect.DeepEqual(seqs(got), []int64{1, 2, 5, 6}) {
-		t.Fatalf("ProjectTransitions(prj-1) = %v, %v, want every row of prj-1 ascending [1 2 5 6]", seqs(got), err)
+	putP(t, s, "s1", "prj-1")                         // 7 not a transition
+	got, err := s.SessionsTransitions(ctx, []string{"s2", "s1"})
+	if err != nil || got == nil || !reflect.DeepEqual(seqs(got), []int64{1, 2, 4, 5, 6}) {
+		t.Fatalf("SessionsTransitions(s1,s2) = %v, %v, want [1 2 4 5 6]", seqs(got), err)
 	}
-	for i, e := range got {
-		if e.ProjectID != "prj-1" || e.Type != "command.transitioned" {
-			t.Errorf("row %d is %s/%s, not a transition of prj-1", e.Seq, e.ProjectID, e.Type)
-		}
-		if i > 0 && e.Seq <= got[i-1].Seq {
-			t.Errorf("row %d is out of order", e.Seq)
-		}
-	}
-	if empty, err := s.ProjectTransitions(ctx, "missing"); err != nil || empty == nil || len(empty) != 0 {
-		t.Fatalf("an unknown project is an empty non-nil slice, got %v, %v", empty, err)
-	}
-}
-
-// TestProjectKnown: a project is known once ANY row carries its id, transition row or not,
-// and unknown otherwise. It is the same weak-but-honest notion SessionKnown uses: there is
-// no projects table, so "known" only means the log has carried this id at least once.
-func TestProjectKnown(t *testing.T) {
-	s := open(t, ":memory:")
-	putP(t, s, "s1", "prj-1") // 1 no command.transitioned row, still known
-	if known, err := s.ProjectKnown(ctx, "prj-1"); err != nil || !known {
-		t.Fatalf("ProjectKnown(prj-1) = %v, %v, want true", known, err)
-	}
-	for _, pid := range []string{"prj-2", "", "s1"} {
-		if known, err := s.ProjectKnown(ctx, pid); err != nil || known {
-			t.Errorf("ProjectKnown(%q) = %v, %v, want false", pid, known, err)
+	for _, ids := range [][]string{nil, {}, {"missing"}, {`"); DROP TABLE events; --`}} {
+		if empty, err := s.SessionsTransitions(ctx, ids); err != nil || empty == nil || len(empty) != 0 {
+			t.Fatalf("SessionsTransitions(%q) = %v, %v, want an empty non-nil slice", ids, empty, err)
 		}
 	}
 }
@@ -1657,7 +1636,7 @@ func TestMigration008OnExistingLog(t *testing.T) {
 	if _, err := s.Append(ctx, nil, Event{TS: "t", Type: "x", SessionID: "s1", Payload: []byte(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`ALTER TABLE events DROP COLUMN provider; PRAGMA user_version = 7`); err != nil {
+	if _, err := s.db.Exec(`DROP TABLE projects; ALTER TABLE events DROP COLUMN provider; PRAGMA user_version = 7`); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()

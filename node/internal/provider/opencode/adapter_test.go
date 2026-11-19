@@ -592,7 +592,7 @@ func TestReplyLostRaceThroughStub(t *testing.T) {
 
 func TestCreateSession(t *testing.T) {
 	stub, a, _ := connected(t, "")
-	id, err := a.CreateSession(bg, []Rule{{Permission: "bash", Pattern: "*", Action: "ask"}})
+	id, err := a.CreateSessionWithRules(bg, []Rule{{Permission: "bash", Pattern: "*", Action: "ask"}})
 	if err != nil || id == "" {
 		t.Fatalf("id %q err %v", id, err)
 	}

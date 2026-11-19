@@ -235,8 +235,10 @@ func (v v2) interrupt(ctx context.Context, sid string) error {
 	return v.c.call(ctx, "POST", "/api/session/"+url.PathEscape(sid)+"/interrupt?resume=false", nil, nil)
 }
 
-// createSession creates a session whose permission rules force the given actions.
-func (v v2) createSession(ctx context.Context, rules []Rule) (string, error) {
+// createSession creates a session whose permission rules force the given actions, bound to
+// dir through location.directory (Location.PublicRef, live-checked on 2.0.29) when dir is
+// not "".
+func (v v2) createSession(ctx context.Context, dir string, rules []Rule) (string, error) {
 	type rule struct {
 		Action   string `json:"action"`
 		Resource string `json:"resource"`
@@ -251,7 +253,11 @@ func (v v2) createSession(ctx context.Context, rules []Rule) (string, error) {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := v.c.call(ctx, "POST", "/api/session", map[string]any{"permissions": out}, &r); err != nil {
+	body := map[string]any{"permissions": out}
+	if dir != "" {
+		body["location"] = map[string]string{"directory": dir}
+	}
+	if err := v.c.call(ctx, "POST", "/api/session", body, &r); err != nil {
 		return "", err
 	}
 	return r.Data.ID, nil

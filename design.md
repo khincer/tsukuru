@@ -307,27 +307,34 @@ Desktop:
 
 ```text
 ┌────────────────────────────────────────────────────┐
-│ TSUKURU                                             │
+│ TSUKURU                       live  [⚙] [→]         │
 ├──────────────┬─────────────────────────────────────┤
 │ Projects     │                                     │
-│ Agents       │                                     │
 │ Approvals    │             Content                 │
-│ Activity     │                                     │
-│ Usage        │                                     │
 │              │                                     │
-│ Settings     │                                     │
+│              │                                     │
 └──────────────┴─────────────────────────────────────┘
 ```
+
+On desktop, Settings and Sign out sit at the end of the top bar as icon-only controls, after the
+connection state: they are reached rarely and need no word beside them. Each one's name is its
+accessible name and shows as a tooltip on hover. The primary navigation keeps the two places the
+operator works in, Projects and Approvals.
 
 Mobile navigation should prioritize:
 
 ```text
 Projects
-Activity
 Approvals
-Usage
 Settings
 ```
+
+Projects are the home and the core of navigation: a project's agents, its approvals, its changes and
+the top of its chronicle all live on the project screen (§9). There is no separate Activity tab — a
+chronicle without its project answers "what happened" without "where", so the recent activity is a
+cell of each project instead (§14.1). Usage returns as a project or session fact, not as a tab. Each
+navigation item carries a line icon (§18) beside its word; only the bar's Settings and Sign out are
+icons alone.
 
 Settings stays last on mobile too: it is rarely the reason the phone came out, but signing out and
 revoking a lost device must never need a desktop.

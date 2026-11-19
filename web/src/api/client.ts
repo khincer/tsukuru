@@ -14,6 +14,11 @@ export type Device =Schemas['Device']
 export type NodeInfo = Schemas['NodeInfo']
 export type NodeConfig = Schemas['NodeConfig']
 export type PairingCode = Schemas['PairingCode']
+export type ProjectSummary = Schemas['ProjectSummary']
+export type ProviderStatus = Schemas['ProviderStatus']
+export type RepoSummary = Schemas['RepoSummary']
+export type DirsResponse = Schemas['DirsResponse']
+export type Suggestion = Schemas['Suggestion']
 
 // status 0 / code 'network' when fetch rejects; a body that is not the error envelope is `http_<status>`.
 export class ApiError extends Error {
@@ -116,6 +121,33 @@ export const api = {
       if (!(e instanceof ApiError && (e.status === 401 || e.status === 404))) throw e
     }
   },
+  // --- projects, providers and folders (spec 2026-11-02 sections 1-4) ---
+  // Reads carry no Idempotency-Key. Project edits are not commands (the Node answers them at once,
+  // and a second rename or delete is harmless), so only starting a session gets one.
+  providers: async () => read<Schemas['ProvidersResponse']>(await request('/providers')),
+  projects: async () => read<Schemas['ProjectsResponse']>(await request('/projects')),
+  createProject: async (path: string, name?: string) =>
+    read<Schemas['Project']>(
+      await request('/projects', { method: 'POST', body: name === undefined ? { path } : { path, name } }),
+    ),
+  renameProject: async (id: string, name: string) =>
+    read<Schemas['Project']>(await request(`/projects/${enc(id)}`, { method: 'PATCH', body: { name } })),
+  deleteProject: async (id: string) => {
+    await request(`/projects/${enc(id)}`, { method: 'DELETE' })
+  },
+  suggestions: async () => read<Schemas['SuggestionsResponse']>(await request('/projects/suggestions')),
+  // The folder rides the query as the API defines it; it is never logged or put anywhere else.
+  dirs: async (path?: string) =>
+    read<Schemas['DirsResponse']>(await request(path === undefined ? '/fs/dirs' : `/fs/dirs?path=${enc(path)}`)),
+  repo: async (id: string) => read<Schemas['RepoSummary']>(await request(`/projects/${enc(id)}/repo`)),
+  createSession: async (projectId: string, provider: string, prompt: string) =>
+    read<Schemas['CreateSessionResponse']>(
+      await request(`/projects/${enc(projectId)}/sessions`, {
+        method: 'POST',
+        body: { provider, prompt },
+        idempotent: true,
+      }),
+    ),
   // the head of the log as_of_seq, used to detect a reset
   probe: async (from: number) =>
     (await read<Schemas['EventsResponse']>(await request(`/events?from_seq=${from}&limit=1`))).as_of_seq,

@@ -18,7 +18,7 @@ jest.mock("../stream/signals", () => ({ rnSignals: () => ({ subscribe: () => () 
 
 const routes = {
   _layout: RootLayout,
-  index: () => null,
+  "(app)/index": () => null,
   pair: () => null,
   "(app)/_layout": AppLayout,
   "(app)/approvals": () => null,

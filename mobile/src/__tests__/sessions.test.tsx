@@ -2,9 +2,9 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
 import { renderRouter } from "expo-router/testing-library";
 
 import AppLayout from "../app/(app)/_layout";
+import Projects from "../app/(app)/index";
 import SessionsList from "../app/(app)/sessions/index";
 import RootLayout from "../app/_layout";
-import Home from "../app/index";
 import Pair from "../app/pair";
 import { fakeNode, sessionOf, statusEvent } from "../../test/fakenode";
 import { mem, pairedSession } from "../../test/memstore";
@@ -17,7 +17,7 @@ jest.mock("../stream/signals", () => ({ rnSignals: () => ({ subscribe: () => () 
 const TITLE = "<script>alert(1)</script>";
 const routes = {
   _layout: RootLayout,
-  index: Home,
+  "(app)/index": Projects,
   pair: Pair,
   "(app)/_layout": AppLayout,
   "(app)/approvals": () => null,
@@ -85,9 +85,9 @@ it("never shows the empty text before the sessions snapshot lands, even once app
   expect(await screen.findByText("billing work")).toBeTruthy();
 });
 
-it("is reachable from home", async () => {
+it("is reachable from the projects as All sessions", async () => {
   await open("/", fakeNode(), false);
-  await fireEvent.press(await screen.findByText("Sessions"));
+  await fireEvent.press(await screen.findByText("All sessions"));
   expect(await screen.findByText("No sessions yet.")).toBeTruthy();
 });
 

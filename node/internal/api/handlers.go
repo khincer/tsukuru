@@ -23,6 +23,8 @@ import (
 
 	"tsukuru/node/internal/commands"
 	"tsukuru/node/internal/events"
+	"tsukuru/node/internal/folders"
+	"tsukuru/node/internal/procattr"
 	"tsukuru/node/internal/provider"
 )
 
@@ -50,6 +52,8 @@ type handlers struct {
 	origins      []string        // the library's origin patterns
 	writeTimeout time.Duration
 	ping         time.Duration
+
+	fsg *folders.Gate // bounds the disk reads of the browse routes
 }
 
 // New builds the REST and WS API over the service, the store and the provider.
@@ -70,12 +74,18 @@ func New(c Config, svc *commands.Service, st *events.Store, p provider.Provider)
 	route(m, "GET", prefix+"/sessions/{session_id}/commands", h.sessionCommands)
 	route(m, "GET", prefix+"/sessions/{session_id}/messages", h.messages)
 	route(m, "GET", prefix+"/sessions/{session_id}/usage", h.usage)
+	routes(m, prefix+"/projects", map[string]http.HandlerFunc{"GET": h.listProjects, "POST": h.createProject})
+	routes(m, prefix+"/projects/{project_id}", map[string]http.HandlerFunc{"PATCH": h.renameProject, "DELETE": h.deleteProject})
+	routeBeside(m, "GET", prefix+"/projects/suggestions", h.suggestions, "POST", "PUT", "PATCH", "DELETE")
+	routes(m, prefix+"/projects/{project_id}/sessions", map[string]http.HandlerFunc{"GET": h.projectSessions, "POST": h.createSession})
 	route(m, "GET", prefix+"/projects/{project_id}/commands", h.projectCommands)
+	route(m, "GET", prefix+"/projects/{project_id}/repo", h.projectRepo)
 	route(m, "GET", prefix+"/events", h.eventsPage)
 	route(m, "GET", prefix+"/commands/{command_id}", h.command)
 	route(m, "POST", prefix+"/sessions/{session_id}/prompt", h.prompt)
 	route(m, "POST", prefix+"/sessions/{session_id}/abort", h.abort)
 	route(m, "GET", prefix+"/git/status", h.gitStatus)
+	route(m, "GET", prefix+"/fs/dirs", h.dirs)
 	if h.creds != nil { // the carve-out in auth exists only together with this route
 		route(m, "POST", prefix+"/auth/exchange", h.exchange)
 		route(m, "POST", prefix+"/auth/pairing-code", h.pairingCode)
@@ -96,7 +106,8 @@ func newHandlers(c Config, svc *commands.Service, st *events.Store, p provider.P
 		sem:          make(chan struct{}, cmp.Or(c.MaxConns, 16)),
 		origins:      originPatterns(c),
 		writeTimeout: cmp.Or(c.WriteTimeout, 10*time.Second),
-		ping:         cmp.Or(c.PingInterval, 25*time.Second)}
+		ping:         cmp.Or(c.PingInterval, 25*time.Second),
+		fsg:          folders.NewGate(fsSlots, fsTimeout)}
 }
 
 // node reports who this Node is and which provider it runs: the identity, the provider
@@ -404,14 +415,36 @@ func (h *handlers) approvals(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "state must be pending")
 		return
 	}
-	asOf, out, err := h.st.Pending(r.Context())
+	ctx := r.Context()
+	asOf, pending, err := h.st.Pending(ctx)
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
+	ps, err := h.st.Projects(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	// An approval is never hidden: when the listing fails, every one is served with project
+	// null (the inbox's "Other folders") rather than the request failing.
+	ss, err := h.p.Sessions(ctx)
+	if err != nil {
+		h.log.Warn("approvals: listing sessions failed") // fixed text: err may carry a URL
+		ss = nil
+	}
+	of := membership(rootsOf(ps), ss)
+	type view struct {
+		events.Approval
+		Project *string `json:"project"`
+	}
+	out := make([]view, len(pending))
+	for i, a := range pending {
+		out[i] = view{a, projectOf(of, a.SessionID)}
+	}
 	writeJSON(w, 200, struct {
-		AsOf      int64             `json:"as_of_seq"`
-		Approvals []events.Approval `json:"approvals"`
+		AsOf      int64  `json:"as_of_seq"`
+		Approvals []view `json:"approvals"`
 	}{asOf, out})
 }
 
@@ -473,32 +506,7 @@ func (h *handlers) providers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) sessions(w http.ResponseWriter, r *http.Request) {
-	ss, err := h.p.Sessions(r.Context())
-	if err != nil {
-		h.fail(w, r, fmt.Errorf("%w: %w", commands.ErrProvider, err))
-		return
-	}
-	asOf, status, err := h.st.SessionStatus(r.Context())
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	type view struct {
-		provider.Session
-		Status string `json:"status"`
-	}
-	out := make([]view, len(ss))
-	for i, s := range ss {
-		st := status[s.ID]
-		if st != "busy" && st != "idle" { // retry and anything new read as unknown
-			st = "unknown"
-		}
-		out[i] = view{s, st}
-	}
-	writeJSON(w, 200, struct {
-		AsOf     int64  `json:"as_of_seq"`
-		Sessions []view `json:"sessions"`
-	}{asOf, out})
+	h.writeSessions(w, r, "")
 }
 
 func (h *handlers) eventsPage(w http.ResponseWriter, r *http.Request) {
@@ -597,23 +605,40 @@ func (h *handlers) sessionCommands(w http.ResponseWriter, r *http.Request) {
 	h.writeCommandList(w, r, rows)
 }
 
-// projectCommands is sessionCommands for a project: the same envelope, the same cap and the
-// same complete-group rebuild, but across EVERY session of the project, in creation order. There
-// is no projects table, so a project the log has never carried is 404 — the same weak-but-honest
-// notion a session uses — and a project with no commands is 200 and an empty array.
+// projectCommands is sessionCommands for a registered project: the same envelope, the same cap and
+// the same complete-group rebuild, across every session that belongs to the project now, in
+// creation order. History is found through membership, never through the project_id a provider
+// stamped on old rows. An unregistered id is 404; a project with no commands is 200 and an empty
+// array.
 func (h *handlers) projectCommands(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	pid := r.PathValue("project_id")
-	known, err := h.st.ProjectKnown(ctx, pid)
+	_, found, err := h.st.Project(ctx, pid)
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	if !known {
-		writeErr(w, 404, "not_found", "no such project")
+	if !found {
+		writeErr(w, 404, "unknown_project", "no such project")
 		return
 	}
-	rows, err := h.st.ProjectTransitions(ctx, pid)
+	ps, err := h.st.Projects(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	ss, err := h.listSessions(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	var members []string
+	for sid, p := range membership(rootsOf(ps), ss) {
+		if p == pid {
+			members = append(members, sid)
+		}
+	}
+	rows, err := h.st.SessionsTransitions(ctx, members)
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -994,5 +1019,6 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "--no-pager"}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=", "GIT_CONFIG_SYSTEM=", "GIT_TERMINAL_PROMPT=0")
+	procattr.NoWindow(cmd)
 	return cmd
 }

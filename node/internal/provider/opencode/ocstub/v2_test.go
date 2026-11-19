@@ -111,6 +111,14 @@ func TestOcstubV2SchemaConformance(t *testing.T) {
 		t.Fatalf("POST /api/session: %d %s", code, out)
 	}
 	check("resp.createSession", out)
+	// A session created in a folder (location.directory) serves that folder.
+	reqIn := `{"location":{"directory":"C:\\work\\repo"},"permissions":[]}`
+	check("req.createSession", reqIn)
+	code, in := post("/api/session", reqIn)
+	if code != 200 || !strings.Contains(in, `"directory":"C:\\work\\repo"`) {
+		t.Fatalf("POST /api/session in a folder: %d %s", code, in)
+	}
+	check("resp.createSession", in)
 	var created struct{ Data struct{ ID string } }
 	if err := json.Unmarshal([]byte(out), &created); err != nil || created.Data.ID == "" {
 		t.Fatalf("created id: %q %v", out, err)

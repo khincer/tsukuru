@@ -39,12 +39,15 @@ type Stub struct {
 	failList   int               // 0 = GET /session works
 	errs       map[string]any    // session id -> error on its newest assistant message
 	failMsgs   int               // 0 = GET /session/{id}/message works
+	dirs       map[string]string // session id -> directory query of its POST /session (default /stub)
+	createdIn  []string          // directory query of every POST /session that had one
+	failNew    int               // 0 = POST /session works
 }
 
 // New starts a stub. An empty password disables auth.
 func New(password string) *Stub {
 	s := &Stub{pw: password, done: make(chan struct{}), version: "1.18.33", healthy: true,
-		pending: map[string]string{}, busy: map[string]bool{}, projects: map[string]string{}, errs: map[string]any{}, subs: map[chan string]bool{}, drop: make(chan struct{})}
+		pending: map[string]string{}, busy: map[string]bool{}, projects: map[string]string{}, dirs: map[string]string{}, errs: map[string]any{}, subs: map[chan string]bool{}, drop: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /global/health", s.health)
 	mux.HandleFunc("GET /event", s.event)
@@ -265,17 +268,39 @@ func (s *Stub) event(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// createSession records the body and, when given, the directory query (the 1.x scoping, an
+// assumption not checked against a live 1.x server), which the listing then serves.
 func (s *Stub) createSession(w http.ResponseWriter, r *http.Request) {
 	var body json.RawMessage
 	json.NewDecoder(r.Body).Decode(&body)
 	s.mu.Lock()
+	if s.failNew != 0 {
+		code := s.failNew
+		s.mu.Unlock()
+		writeJSON(w, code, map[string]string{"_tag": "StubFailure"})
+		return
+	}
 	s.seq++
 	s.sessions = append(s.sessions, string(body))
 	id := fmt.Sprintf("ses_%d", s.seq)
 	s.know(id)
+	if d := r.URL.Query().Get("directory"); d != "" {
+		s.dirs[id] = d
+		s.createdIn = append(s.createdIn, d)
+	}
 	s.mu.Unlock()
 	writeJSON(w, 200, map[string]string{"id": id})
 }
+
+// CreatedIn lists the directory query of every POST /session that carried one, in order.
+func (s *Stub) CreatedIn() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.createdIn)
+}
+
+// FailCreate makes POST /session answer status; 0 restores it.
+func (s *Stub) FailCreate(status int) { s.mu.Lock(); s.failNew = status; s.mu.Unlock() }
 
 // listSessions answers a bare Session[] carrying every field OpenCode 1.18.33 requires.
 func (s *Stub) listSessions(w http.ResponseWriter, r *http.Request) {
@@ -289,7 +314,7 @@ func (s *Stub) listSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []map[string]any{}
 	for _, id := range s.ids {
-		out = append(out, map[string]any{"id": id, "slug": id, "projectID": cmp.Or(s.projects[id], "prj_stub"), "directory": "/stub",
+		out = append(out, map[string]any{"id": id, "slug": id, "projectID": cmp.Or(s.projects[id], "prj_stub"), "directory": cmp.Or(s.dirs[id], "/stub"),
 			"title": "Session " + id, "version": s.version, "time": map[string]int{"created": 1, "updated": 2}})
 	}
 	s.mu.Unlock()

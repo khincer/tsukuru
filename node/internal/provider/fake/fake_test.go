@@ -572,7 +572,7 @@ func TestFakeUsageErr(t *testing.T) {
 }
 
 func TestFakeCapabilitiesDefaults(t *testing.T) {
-	want := provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: true, Usage: true}
+	want := provider.Capabilities{StartSession: true, PermissionsDurable: true, Transcripts: true, QueuedPrompts: true, Usage: true}
 	if got := New().Capabilities(); got != want {
 		t.Fatalf("Capabilities() = %+v, want %+v", got, want)
 	}
@@ -583,7 +583,7 @@ func TestFakeCapabilitiesOverride(t *testing.T) {
 	c := f.Capabilities()
 	c.PermissionsDurable = false
 	f.SetCapabilities(c)
-	want := provider.Capabilities{Transcripts: true, QueuedPrompts: true, Usage: true}
+	want := provider.Capabilities{StartSession: true, Transcripts: true, QueuedPrompts: true, Usage: true}
 	if got := f.Capabilities(); got != want {
 		t.Fatalf("Capabilities() = %+v, want %+v", got, want)
 	}

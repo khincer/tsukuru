@@ -22,7 +22,7 @@ const N = jest.mocked(Notifications);
 const tap = (data: unknown) => ({ actionIdentifier: "default", notification: { request: { content: { data } } } }) as never;
 const routes = {
   _layout: RootLayout,
-  index: () => <Text>Home screen</Text>,
+  "(app)/index": () => <Text>Home screen</Text>,
   pair: Pair,
   "(app)/_layout": () => <Slot />,
   "(app)/approvals": () => <Text>Approvals screen</Text>,

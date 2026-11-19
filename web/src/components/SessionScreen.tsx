@@ -1,10 +1,11 @@
-import { Fragment, useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { api, type GitStatus, type Reply, type ReplyResponse } from '../api/client'
 import type { components } from '../api/schema'
 import { projectHref } from '../route'
 import type { State } from '../state/reducer'
 import { parseDiff, unquotePath, type DiffFile, type DiffLine } from '../state/diff'
-import { commandTraces, TERMINAL, type Trace } from '../state/trace'
+import { TERMINAL, type Trace } from '../state/trace'
+import { BackIcon, CloseIcon, GitIcon, SendIcon, StopIcon } from './icons'
 import { GLYPH, StatusBadge } from './ProjectScreens'
 import { SessionUsage } from './SessionUsage'
 import { Transcript } from './Transcript'
@@ -24,6 +25,8 @@ export interface SessionProps {
   approvals: Approval[]
   /** Re-read the pending snapshot. The Node owns the pending rule, so the list is never derived here. */
   refetch: () => void
+  /** The name of the Tsukuru project the session is in, when it is in one. */
+  projectName?: string
 }
 
 // design.md 14: a chronicle, not a wall of cards. A clock time, a word, and the provider's own words
@@ -66,21 +69,43 @@ export function chronicle(events: Event[], sessionId?: string): Event[] {
   return Array.from(new Map(mine.map((e) => [e.seq, e])).values()).sort((a, b) => a.seq - b.seq)
 }
 
-export function SessionScreen({ session, events, status, commands, approvals, refetch }: SessionProps) {
+export function SessionScreen({ session, events, status, commands, approvals, refetch, projectName }: SessionProps) {
+  const [changes, setChanges] = useState(false)
+  const toggle = useRef<HTMLButtonElement>(null)
+  const closeChanges = () => {
+    setChanges(false)
+    toggle.current?.focus()
+  }
   return (
+    <div className="session-layout" {...(changes ? { 'data-changes': 'true' } : {})}>
     <section className="session">
-      <div className="project-head">
+      {/* Pinned while the chat scrolls, so the way back never needs a scroll to the top. The way
+          back is the Tsukuru project the Node put the session in; project_id is the provider's own
+          stamp and names no screen here. A session in no project goes back to Projects. */}
+      <div className="project-head session-head">
+        <div className="session-head-row">
+          <a className="back" href={session.project ? projectHref(session.project) : '#/'}>
+            <BackIcon />
+            <span>{session.project ? 'Back to project' : 'Back to projects'}</span>
+          </a>
+          <button
+            type="button"
+            className="button button--icon"
+            ref={toggle}
+            aria-label="Changes"
+            title="Changes"
+            aria-expanded={changes}
+            aria-controls="changes-panel"
+            onClick={() => (changes ? closeChanges() : setChanges(true))}
+          >
+            <GitIcon size={18} />
+          </button>
+        </div>
         <div className="row-link">
           <h2 className="project-name">{session.title}</h2>
           <span className="row-dir">{session.directory}</span>
           <SessionUsage sessionId={session.id} state={status[session.id]?.value} />
         </div>
-        {/* An empty project_id cannot round-trip through a hash, so that row gets no way back. */}
-        {session.project_id ? (
-          <a className="link" href={projectHref(session.project_id)}>
-            Back to project
-          </a>
-        ) : null}
       </div>
       <ResultBanner session={session} events={events} status={status} commands={commands} />
       {/* The approval is the reason this screen exists, so it sits above the chronicle rather than
@@ -90,20 +115,15 @@ export function SessionScreen({ session, events, status, commands, approvals, re
         session={session}
         events={events}
         refetch={refetch}
+        projectName={projectName}
       />
-      {/* Uncontrolled and closed: the trace is derived from held events, so it needs no state, and a
-          pending approval above it is never pushed down. The h3 gives the list its heading. */}
-      <details className="trace">
-        <summary>Commands</summary>
-        <h3 className="trace-head">Commands</h3>
-        <CommandTrace rows={commandTraces(events, new Set([session.id]))} />
-      </details>
       <Feed rows={chronicle(events, session.id)} />
-      <ChangesTab session={session} />
       {/* Keyed on the session: a new session is a new mount, so the old one never paints for a frame under the new name. */}
-      <Transcript key={session.id} session={session} />
+      <Transcript key={session.id} session={session} state={status[session.id]?.value} />
       <Controls session={session} />
     </section>
+    {changes ? <ChangesSidebar key={session.id} session={session} onClose={closeChanges} /> : null}
+    </div>
   )
 }
 
@@ -222,6 +242,7 @@ export function Approvals({
   events,
   refetch,
   title,
+  projectName,
 }: {
   rows: Approval[]
   session: Session
@@ -229,6 +250,8 @@ export function Approvals({
   refetch: () => void
   /** A heading for the group, rendered only while the group itself renders (the inbox uses it). */
   title?: ReactNode
+  /** The Tsukuru project the session is in, by name; absent when it is in none. */
+  projectName?: string
 }) {
   // One answer in flight for the whole screen: the operator should never be halfway through two
   // decisions, and a second click is not a second request.
@@ -280,6 +303,7 @@ export function Approvals({
           key={approval.permission_id}
           approval={approval}
           session={session}
+          projectName={projectName}
           busy={busy !== null}
           onReply={(reply) => void answer(approval.permission_id, reply)}
         />
@@ -303,11 +327,13 @@ export function Approvals({
 function ApprovalCard({
   approval,
   session,
+  projectName,
   busy,
   onReply,
 }: {
   approval: Approval
   session: Session
+  projectName?: string
   busy: boolean
   onReply: (reply: Reply) => void
 }) {
@@ -323,7 +349,8 @@ function ApprovalCard({
       <dl className="facts">
         <div className="fact">
           <dt>Project</dt>
-          <dd>{session.project_id || '(no project)'}</dd>
+          {/* The Tsukuru project, never project_id: that is the provider's own stamp. */}
+          <dd>{projectName ?? 'Not in a project'}</dd>
         </div>
         <div className="fact">
           <dt>Directory</dt>
@@ -402,26 +429,41 @@ function Controls({ session }: { session: Session }) {
     }
   }
 
-  // A form, so Enter sends and a browser form submit does the keyboard work. Neither button takes the
-  // accent: the approval is the only decision on this screen, and these two must not look like one.
+  // A form docked at the bottom like a chat's message box, so Enter sends and a browser form submit
+  // does the keyboard work. Neither button takes the accent: the approval is the only decision on this
+  // screen, and these two must not look like one. Each is an icon named by aria-label and title.
   return (
     <form className="controls" onSubmit={send}>
-      <label className="label" htmlFor={id}>
+      <label className="label visually-hidden" htmlFor={id}>
         Prompt
       </label>
       <input
         id={id}
         className="input"
+        placeholder="Message the agent"
         value={text}
         onChange={(event) => setText(event.target.value)}
         disabled={sending}
       />
-      <button type="submit" className="quiet" disabled={sending || !text.trim()}>
-        Send
+      <button
+        type="submit"
+        className="button button--icon"
+        aria-label="Send"
+        title="Send"
+        disabled={sending || !text.trim()}
+      >
+        <SendIcon />
       </button>
       {/* Abort stays available on an idle session: stopping nothing is legal and costs nothing. */}
-      <button type="button" className="quiet" onClick={() => void abort()} disabled={aborting}>
-        Abort
+      <button
+        type="button"
+        className="button button--icon"
+        aria-label="Abort"
+        title="Abort"
+        onClick={() => void abort()}
+        disabled={aborting}
+      >
+        <StopIcon />
       </button>
       {notice ? (
         <p className="notice" role="alert">
@@ -613,8 +655,19 @@ function DiffFileView({ file, code }: { file: DiffFile; code: string }) {
   )
 }
 
-export function ChangesTab({ session }: { session: Session }) {
+// The folded form, where the work tree sits inside a page (the project screen's Changes cell).
+export function ChangesTab({ session, summary = 'Changes' }: { session: Session; summary?: string }) {
   const [open, setOpen] = useState(false)
+  return (
+    <details className="changes" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>{summary}</summary>
+      <ChangesBody session={session} open={open} />
+    </details>
+  )
+}
+
+// The work tree itself: read when `open` first turns true and on Refresh, never while closed.
+function ChangesBody({ session, open }: { session: Session; open: boolean }) {
   const [nonce, setNonce] = useState(0) // Refresh: a new read of the same tree
   const [tree, setTree] = useState<GitStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -659,9 +712,7 @@ export function ChangesTab({ session }: { session: Session }) {
   const sectioned = new Set(parsed.map((d) => d.newPath || d.oldPath))
   const codes = new Map(files.map((f) => [unquotePath(f.path), f.status]))
   return (
-    <details className="changes" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>Changes</summary>
-      <div className="changes-body">
+    <div className="changes-body">
         <div className="changes-actions">
           <button type="button" className="quiet" disabled={loading} onClick={() => setNonce((n) => n + 1)}>
             Refresh
@@ -695,7 +746,22 @@ export function ChangesTab({ session }: { session: Session }) {
             ))}
           </>
         ) : null}
+    </div>
+  )
+}
+
+// The work tree beside the conversation, on the right. It mounts only while open, so a closed
+// sidebar costs no git process; the close button hands focus back to the header button.
+function ChangesSidebar({ session, onClose }: { session: Session; onClose: () => void }) {
+  return (
+    <aside className="changes-panel" id="changes-panel" aria-label="Changes">
+      <div className="changes-panel-head">
+        <h3 className="cell-name">Changes</h3>
+        <button type="button" className="button button--icon" aria-label="Close changes" title="Close changes" onClick={onClose}>
+          <CloseIcon size={16} />
+        </button>
       </div>
-    </details>
+      <ChangesBody session={session} open />
+    </aside>
   )
 }

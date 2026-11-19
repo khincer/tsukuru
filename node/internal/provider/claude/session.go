@@ -13,7 +13,8 @@ import (
 type spawnConfig struct {
 	Bin            string   // resolved executable (see resolveBin)
 	Dir            string   // the session's working directory
-	SessionID      string   // must be a UUID
+	SessionID      string   // must be a UUID, unless New
+	New            bool     // start a new session (no --resume); SessionID is then empty
 	PermissionMode string   // "", "default" or "acceptEdits"
 	Env            []string // base environment; nil means os.Environ(). Filtered by childEnv.
 }
@@ -43,6 +44,9 @@ type stdioSession struct {
 // value is ever included.
 func newStdioSession(cfg spawnConfig) (*stdioSession, error) {
 	argv, err := buildArgv(cfg.SessionID, cfg.PermissionMode)
+	if cfg.New {
+		argv, err = buildNewArgv(cfg.PermissionMode)
+	}
 	if err != nil {
 		return nil, err
 	}

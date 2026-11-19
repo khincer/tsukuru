@@ -125,9 +125,8 @@ body {
   opacity: 1;
 }
 
+/* The app fills the window: on a wide screen the bento gains tracks instead of empty margins. */
 .shell {
-  max-width: 72rem;
-  margin: 0 auto;
   padding: 0 24px 64px;
   display: grid;
   grid-template-columns: 12rem minmax(0, 1fr);
@@ -168,8 +167,30 @@ body {
 }
 
 .nav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   color: var(--muted);
   text-decoration: none;
+}
+
+/* design.md 18: line icons take the colour of the text beside them and never shrink in a row. */
+.icon {
+  flex: none;
+}
+
+/* A provider: its neutral symbol and its name, muted, like every other piece of metadata. */
+.provider {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.provider-count {
+  font-variant-numeric: tabular-nums;
 }
 
 /* The current item is told by weight and underline, never by colour alone and never by the accent. */
@@ -183,8 +204,17 @@ body {
 /* The far end of the bar: what the connection is, and the way out of it. */
 .bar-end {
   display: flex;
-  align-items: baseline;
-  gap: 16px;
+  align-items: center;
+  gap: 8px;
+}
+
+.bar-end .pill {
+  margin-right: 8px;
+}
+
+/* The current screen's bar icon reads as current by its border, never by colour alone. */
+.bar-end [aria-current='page'] {
+  border-color: var(--text);
 }
 
 /* Connection state, in muted type: the accent belongs to the operator, not to the transport. */
@@ -231,6 +261,58 @@ body {
   margin-bottom: 24px;
 }
 
+/* The session header is pinned while the chat scrolls under it, like the prompt box at the bottom:
+   the way back is always in view. */
+.session-head {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  margin-bottom: 0;
+  padding: 16px 0 12px;
+  background: var(--canvas);
+  border-bottom: 1px solid var(--border);
+}
+
+.session-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+/* The chat column, and the Changes sidebar beside it on the right while it is open. */
+.session-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 24px;
+  align-items: start;
+}
+
+.session-layout[data-changes] {
+  grid-template-columns: minmax(0, 1fr) minmax(18rem, 36%);
+}
+
+/* Pinned beside the chat and scrolled on its own, so a long diff never moves the conversation. */
+.changes-panel {
+  position: sticky;
+  top: 0;
+  max-height: 100vh;
+  overflow-y: auto;
+  padding: 16px 0 16px 24px;
+  border-left: 1px solid var(--border);
+  background: var(--canvas);
+}
+
+.changes-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 /* The wordmark scale, so a project name reads as a context line and not as a headline. */
 .project-name {
   margin: 0;
@@ -269,10 +351,332 @@ body {
   grid-column: span 2;
 }
 
+/* The one cell holding what waits on the operator (a project with a pending approval, the sessions
+   of a project). It asks for two tracks and two rows; the track still decides where it lands. */
+.cell--large {
+  grid-column: span 2;
+  grid-row: span 2;
+}
+
+/* A whole row: a cell whose content is a set of fields read left to right (the repository). */
+.cell--full {
+  grid-column: 1 / -1;
+}
+
 @container (max-width: 41.5rem) {
   .cell--wide {
     grid-column: auto;
   }
+
+  .cell--large {
+    grid-column: auto;
+    grid-row: auto;
+  }
+}
+
+/* An invitation, not a fact: dashed, on the canvas, so it never reads as one more project. */
+.cell--add {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 8rem;
+  border-style: dashed;
+  background: transparent;
+}
+
+.add-link,
+.cell-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.add-link {
+  color: var(--muted);
+}
+
+.add-link:hover,
+.cell-title:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.cell-title {
+  font-size: 15px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.cell .row-dir {
+  margin: 4px 0 0;
+}
+
+/* One line of facts: counts and provider badges, separated by space rather than punctuation. */
+.cell-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 12px 0 0;
+}
+
+.cell .list {
+  margin-top: 16px;
+}
+
+/* The project header: the way back, the name with its edits, the fixed path, then one summary line. */
+.project-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 24px;
+}
+
+.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: start;
+  color: var(--muted);
+  font-size: 13px;
+  text-decoration: none;
+}
+
+.back:hover {
+  color: var(--text);
+}
+
+.project-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.project-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.project-actions,
+.inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.project-header .project-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin: 0;
+}
+
+.project-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 32rem;
+  padding: 16px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.cell .facts {
+  margin: 0;
+}
+
+/* The inbox: one group per project, named by the project, then Other folders. */
+.inbox-group {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.inbox-group[aria-label] {
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.inbox-project {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+/* Add project: suggestions beside the browser, placed by the same track as every bento. */
+.add-grid {
+  display: grid;
+  gap: 24px;
+  grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
+  margin-bottom: 24px;
+}
+
+.crumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.crumbs li + li::before {
+  content: '›';
+  margin-right: 8px;
+  color: var(--subtle);
+}
+
+.crumbs [aria-current] {
+  color: var(--text);
+}
+
+.crumb,
+.folder {
+  padding: 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.crumb:hover,
+.folder:hover span {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.folder {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+/* The new session sheet: a region of its own under the header, never a floating card. */
+.sheet {
+  max-width: 40rem;
+  margin-bottom: 24px;
+  padding: 24px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.sheet-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sheet-form textarea {
+  resize: vertical;
+}
+
+.providers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+}
+
+.provider-choice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  cursor: pointer;
+}
+
+/* Unavailable is said in words beside it; the dimming only repeats it. */
+.provider-choice[data-unavailable] {
+  color: var(--subtle);
+  cursor: default;
+}
+
+/* A screen's own title: the section scale, so the page has one clear name above its grid. */
+.page-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* A secondary action drawn as a quiet border button, whether it is a button or a link. */
+.button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font: inherit;
+  font-size: 14px;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 180ms ease;
+}
+
+.button:hover:not(:disabled) {
+  border-color: var(--subtle);
+}
+
+/* An icon-only button carries its name in aria-label and title. */
+.button--icon {
+  padding: 8px;
+}
+
+/* A non-modal popup under the button that opened it: a quiet surface like a cell, never a shadow. */
+.popover-anchor {
+  position: relative;
+}
+
+.popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 10;
+  width: min(32rem, calc(100vw - 48px));
+  padding: 16px;
+  border: 1px solid var(--subtle);
+  background: var(--surface);
+}
+
+.popover dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.button:disabled {
+  color: var(--subtle);
+  cursor: default;
 }
 
 /* design.md 7.3: the accent is for the operator's attention, so only a waiting approval brings it. */
@@ -621,16 +1025,15 @@ body {
   cursor: default;
 }
 
-/* The work tree, folded away until asked for: a summary line, the changed paths, the diff. */
+/* The work tree, folded away until asked for: a summary line, the changed paths, the diff. The
+   transcript under it opens on the same rule. */
 .changes,
 .transcript {
   border-top: 1px solid var(--border);
   padding-top: 12px;
 }
 
-.changes > summary,
-.transcript > summary,
-.trace > summary {
+.changes > summary {
   cursor: pointer;
   color: var(--muted);
   font-size: 12px;
@@ -638,8 +1041,7 @@ body {
   text-transform: uppercase;
 }
 
-.changes-actions,
-.transcript-actions {
+.changes-actions {
   margin: 12px 0;
 }
 
@@ -699,20 +1101,70 @@ body {
   overflow-x: auto;
 }
 
-/* A transcript is text the operator reads, so it wraps instead of scrolling the page sideways. */
-.transcript-body {
-  margin-top: 12px;
+/* Text that is read by assistive tech and not drawn: the transcript's roles, the prompt's label. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* The transcript is a conversation, open on arrival: the operator's words on the right in a bubble,
+   the agent's on the left on the canvas. It wraps instead of scrolling the page sideways. */
+.transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.transcript-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.transcript-title {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .transcript-messages {
-  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin: 8px 0 0;
   padding: 0;
   list-style: none;
 }
 
 .transcript-message {
-  padding: 8px 0;
-  border-top: 1px solid var(--border);
+  max-width: min(44rem, 100%);
+  min-width: 0;
+  /* the docked prompt box covers the bottom of the viewport; the newest message stops above it */
+  scroll-margin-bottom: 8rem;
+}
+
+.transcript-message[data-role='user'] {
+  align-self: flex-end;
+  max-width: min(36rem, 90%);
+  padding: 8px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+}
+
+.transcript-message[data-role='user'] .transcript-who {
+  justify-content: flex-end;
 }
 
 .transcript-who {
@@ -721,11 +1173,15 @@ body {
   align-items: baseline;
 }
 
-.transcript-role {
-  color: var(--muted);
-  font-size: 12px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+/* A message's own words read as prose, not as code. */
+.transcript-say {
+  margin: 4px 0 0;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .transcript-text {
@@ -784,22 +1240,8 @@ body {
   color: var(--muted);
 }
 
-/* The command trace (design.md 14): the session folds it away like the work tree; each command is one
-   compact row, time first, every state it passed through on a single wrapping line. */
-.trace {
-  border-top: 1px solid var(--border);
-  padding-top: 12px;
-}
-
-.trace-head {
-  margin: 12px 0 4px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
+/* The command trace (design.md 14), on the project screen: each command is one compact row, time
+   first, every state it passed through on a single wrapping line. */
 .entry[data-command] {
   display: flex;
   flex-wrap: wrap;
@@ -841,21 +1283,28 @@ body {
   overflow-wrap: anywhere;
 }
 
-/* The prompt row is the quiet end of the screen: one field and two border buttons, no accent. */
+/* The prompt row is the quiet end of the screen, docked like a chat's message box: it stays at the
+   bottom of the viewport while the transcript scrolls, on the canvas and ruled off above, never a
+   shadow. One field and two square icon buttons, no accent. */
 .controls {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  padding: 12px 0 16px;
+  background: var(--canvas);
+  border-top: 1px solid var(--border);
 }
 
-.controls .label,
 .controls .notice {
   flex-basis: 100%;
 }
 
 .controls .input {
-  flex: 1 1 16rem;
+  flex: 1 1 12rem;
   width: auto;
 }
 
@@ -863,6 +1312,20 @@ body {
 @media (max-width: 48rem) {
   .shell {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* No room for two columns: the open sidebar covers the screen, and its close button returns. */
+  .session-layout[data-changes] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .changes-panel {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    max-height: none;
+    padding: 16px;
+    border-left: 0;
   }
 
   .nav {

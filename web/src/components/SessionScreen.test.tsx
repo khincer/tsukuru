@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import type { components } from '../api/schema'
 import type { State } from '../state/reducer'
-import { json, stubUsage } from '../test/fetch'
+import { json, stubSide, stubUsage } from '../test/fetch'
 import { approvalsFor, boot, fold, gate, one, openGate, snap, statusEvent, TOKEN } from '../test/harness'
 import { lastSocket } from '../test/mockws'
 import { App } from './App'
@@ -80,6 +80,7 @@ const view = ({
   commands = {},
   approvals = [],
   refetch = () => {},
+  projectName,
 }: {
   session?: components['schemas']['Session']
   events?: Event[]
@@ -87,12 +88,13 @@ const view = ({
   commands?: Record<string, Command>
   approvals?: components['schemas']['Approval'][]
   refetch?: () => void
-}) => ({ session, events, status, commands, approvals, refetch })
+  projectName?: string
+}) => ({ session, events, status, commands, approvals, refetch, projectName })
 
 const show = (over: Parameters<typeof view>[0] = {}) => render(<SessionScreen {...view(over)} />)
 
-// The Commands disclosure repeats the badge word of every command, so the outcome banner is read
-// through its own container rather than by a bare word.
+// The feed and the status badge can repeat a word, so the outcome banner is read through its own
+// container rather than by a bare word.
 const inBanner = () => within(document.querySelector('.result') as HTMLElement)
 
 const seqs = () => [...document.querySelectorAll('[data-seq]')].map((el) => el.getAttribute('data-seq'))
@@ -257,12 +259,12 @@ it('already_resolved is information and FAILED is a fault, with or without a rea
 
 it('shows what will happen, the project, the risk and the full payload as text', () => {
   const raw = { tool: 'bash', command: 'rm -rf ./data', cwd: 'services/billing-api', why: 'the agent asked' }
-  show({ approvals: [approval({ raw })] })
+  show({ approvals: [approval({ raw })], projectName: 'Champions Draw' })
   const c = card()
 
   expect(within(c).getByText('rm -rf ./data')).toBeInTheDocument()
   expect(within(c).getByText('the agent asked')).toBeInTheDocument()
-  expect(within(c).getByText('p1')).toBeInTheDocument() // the affected project
+  expect(within(c).getByText('Champions Draw')).toBeInTheDocument() // the affected project, by its Tsukuru name
   expect(within(c).getByText('src/web')).toBeInTheDocument() // the affected environment
   expect(within(c).getByText('high')).toBeInTheDocument()
   expect(within(c).getByText(/matched/i)).toHaveTextContent('rm -rf')
@@ -490,6 +492,36 @@ it('Send is disabled for the length of the request, and only clears once it land
   await openGate(() => held.open({}, 202))
   expect(promptBox()).toHaveValue('')
   expect(send()).toBeDisabled() // nothing left to send, which is a different reason to be disabled
+})
+
+it('the prompt box is a chat message box: a form whose Enter sends, its label kept as the accessible name only', async () => {
+  const { calls } = boot(json(202, {}))
+  show({})
+  const box = screen.getByRole('textbox', { name: 'Prompt' })
+  expect(box.getAttribute('placeholder')).toBe('Message the agent')
+  expect(box.closest('form')?.className).toContain('controls')
+  // the word is for assistive tech; the placeholder and the dock say it for the eye
+  expect(screen.getByText('Prompt', { selector: 'label' }).className).toContain('visually-hidden')
+  await userEvent.type(box, 'hi{Enter}')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]?.url).toBe('/api/v1/sessions/s1/prompt')
+})
+
+it('Send and Abort are icon buttons, each named by aria-label and title, with a hidden line icon', () => {
+  boot()
+  show({})
+  for (const [b, name] of [
+    [send(), 'Send'],
+    [abortBtn(), 'Abort'],
+  ] as const) {
+    expect(b.getAttribute('aria-label')).toBe(name)
+    expect(b.getAttribute('title')).toBe(name)
+    expect(b.className).toContain('button--icon')
+    expect(b.querySelector('svg[aria-hidden="true"]')).not.toBeNull()
+    expect(b.textContent).toBe('')
+  }
+  expect(send().getAttribute('type')).toBe('submit')
+  expect(abortBtn().getAttribute('type')).toBe('button')
 })
 
 // --- abort --------------------------------------------------------------------------------
@@ -1298,77 +1330,144 @@ const twoCommands = [
   transition(3, 'cmd-b', 's1', 'REQUESTED', { reply: 'reject' }),
   transition(4, 'cmd-c', 's2', 'REQUESTED', { reply: 'once' }),
 ]
-const commandsPanel = () => screen.getByText('Commands', { selector: 'summary' }).closest('details') as HTMLDetailsElement
-
-it('disclosure: Commands is closed by default and a pending approval stays visible', () => {
+it('the session screen has no Commands section: the commands still show in the feed, and a pending approval stays visible', () => {
   show({ events: twoCommands, approvals: [approval()] })
-  expect(commandsPanel().open).toBe(false)
+  expect(screen.queryByText('Commands')).toBeNull()
+  expect(screen.queryByRole('heading', { name: 'Commands', hidden: true })).toBeNull()
+  expect(document.querySelector('.trace')).toBeNull()
+  expect(document.querySelector('[data-command]')).toBeNull()
+  // the chronicle keeps this session's command rows, and only this session's
+  expect(seqs()).toEqual(['1', '2', '3'])
   expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Reject' })).toBeTruthy()
 })
 
-it('disclosure: the focusable summary opens it, with an h3 Commands above a list of two', async () => {
-  const user = userEvent.setup()
-  show({ events: twoCommands.slice(0, 3) })
-  const summary = screen.getByText('Commands', { selector: 'summary' })
-  // A native <summary> is focusable and a browser activates it on Enter or Space; user-event does not
-  // synthesize that default action, so the activation itself is the click it would produce.
-  summary.focus()
-  expect(document.activeElement).toBe(summary)
-  await user.click(summary)
-  expect(commandsPanel().open).toBe(true)
-  const head = within(commandsPanel()).getByRole('heading', { level: 3, name: 'Commands' })
-  const list = within(commandsPanel()).getByRole('list')
-  expect(within(list).getAllByRole('listitem')).toHaveLength(2)
-  expect(head.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-})
-
-it('disclosure: sits after the approvals and before the feed; other sessions are excluded', () => {
-  show({ events: twoCommands, approvals: [approval()] })
-  const panel = commandsPanel()
-  expect(panel.querySelectorAll('li')).toHaveLength(2)
-  expect(panel.textContent).not.toContain('cmd-c')
-  const follows = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
-  expect(follows(document.querySelector('.approvals') as Element, panel)).toBe(true)
-  const feedRow = [...document.querySelectorAll('[data-seq]')].find((el) => !panel.contains(el)) as Element
-  expect(follows(panel, feedRow)).toBe(true)
-})
-
-it('disclosure: the screen keeps exactly one h2, so the route focus rule cannot land on the Commands h3', () => {
+it('the screen keeps exactly one h2, so the route focus rule lands on the title', () => {
   show({ events: twoCommands })
   expect(document.querySelectorAll('h2')).toHaveLength(1)
-  expect(screen.getByRole('heading', { level: 3, name: 'Commands', hidden: true }).tagName).toBe('H3')
 })
 
-it('mounts a closed Transcript section right after Changes, and a closed section reads nothing', () => {
+const talk = (t: string) =>
+  json(200, { messages: [{ id: 'm1', role: 'user', time: 1, parts: [{ type: 'text', text: t, truncated: false }] }], truncated: false })
+
+it('the screen reads header, banner, approvals, feed, Transcript, then the docked prompt box', () => {
+  boot()
+  show({ events: [note(1, 's1', 'hello')], approvals: [approval()] })
+  const order = [
+    document.querySelector('.project-head'),
+    document.querySelector('.result'),
+    document.querySelector('.approvals'),
+    document.querySelector('.feed'),
+    document.querySelector('.transcript'),
+    document.querySelector('form.controls'),
+  ] as Element[]
+  for (const el of order) expect(el).not.toBeNull()
+  expect([...(document.querySelector('.session') as Element).children]).toEqual(order)
+})
+
+// --- the Changes sidebar ----------------------------------------------------------------------
+// The work tree is not part of the conversation: it opens beside it, on the right, from a header
+// button, and reads git only once it is open.
+
+const changesToggle = () => screen.getByRole('button', { name: 'Changes' })
+const sidebar = () => screen.queryByRole('complementary', { name: 'Changes' })
+
+it('changes sidebar: closed by default, toggled from the header, and nothing is read while closed', () => {
   const { calls } = boot()
   show()
-  const changes = screen.getByText('Changes', { selector: 'summary' }).closest('details') as HTMLDetailsElement
-  const transcript = screen.getByText('Transcript', { selector: 'summary' }).closest('details') as HTMLDetailsElement
-  expect(changes.nextElementSibling).toBe(transcript)
-  expect(transcript.open).toBe(false)
-  expect(calls).toHaveLength(0)
+  expect(screen.queryByText('Changes', { selector: 'summary' })).toBeNull()
+  expect(sidebar()).toBeNull()
+  const toggle = changesToggle()
+  expect(toggle.closest('.session-head')).not.toBeNull()
+  expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  expect(toggle).toHaveAttribute('title', 'Changes')
+  expect(calls.filter((c) => c.url.includes('/git/status'))).toHaveLength(0)
+})
+
+it('changes sidebar: opening it shows the work tree on the right of the chat and reads git once', async () => {
+  const { calls } = boot(
+    json(200, tree({ status: ' M src/main.go\n', files: [{ path: 'src/main.go', status: ' M' }], diff: '' })),
+  )
+  show()
+  await userEvent.click(changesToggle())
+  expect(changesToggle()).toHaveAttribute('aria-expanded', 'true')
+  const panel = sidebar() as HTMLElement
+  expect(panel).not.toBeNull()
+  expect(panel.closest('.session')).toBeNull() // beside the chat column, not inside it
+  expect(panel.closest('.session-layout')).not.toBeNull()
+  expect(await within(panel).findByText('src/main.go')).toBeInTheDocument()
+  expect(calls.filter((c) => c.url.includes('/git/status'))).toHaveLength(1)
+})
+
+it('changes sidebar: its close button folds it away and gives focus back to the header button', async () => {
+  boot(json(200, tree()))
+  show()
+  await userEvent.click(changesToggle())
+  await userEvent.click(within(sidebar() as HTMLElement).getByRole('button', { name: 'Close changes' }))
+  expect(sidebar()).toBeNull()
+  expect(changesToggle()).toHaveAttribute('aria-expanded', 'false')
+  expect(changesToggle()).toHaveFocus()
+})
+
+it('mounting the screen reads the transcript once, shown as a chat with no disclosure to open', async () => {
+  boot()
+  const calls = stubSide({ messages: [talk('hi there')] })
+  show()
+  await waitFor(() => expect(screen.getByText('hi there')).toBeTruthy())
+  expect(screen.queryByText('Transcript', { selector: 'summary' })).toBeNull()
+  expect(screen.getByText('hi there').closest('details')).toBeNull()
+  expect(calls.map((c) => c.url)).toEqual(['/api/v1/sessions/s1/messages'])
+})
+
+it('a busy to idle status reads the transcript again, so the new reply appears without a refresh', async () => {
+  boot()
+  const calls = stubSide({ messages: [talk('before'), talk('after the run')] })
+  const { rerender } = show({ status: statusOf('s1', 'busy') })
+  await waitFor(() => expect(screen.getByText('before')).toBeTruthy())
+  rerender(<SessionScreen {...view({ status: statusOf('s1', 'busy') })} />)
+  expect(calls).toHaveLength(1)
+  rerender(<SessionScreen {...view({ status: statusOf('s1', 'idle') })} />)
+  await waitFor(() => expect(screen.getByText('after the run')).toBeTruthy())
+  expect(calls).toHaveLength(2)
 })
 
 it('switching session remounts the Transcript, so the previous session talk is gone in the same commit', async () => {
-  const { calls } = boot(json(200, { messages: [{ id: 'm1', role: 'user', time: 1, parts: [{ type: 'text', text: 'belongs to s1', truncated: false }] }], truncated: false }))
+  boot()
+  const calls = stubSide({ messages: [talk('belongs to s1'), gate()] })
   const { rerender } = show()
-  const before = screen.getByText('Transcript', { selector: 'summary' }).closest('details') as HTMLDetailsElement
-  await userEvent.click(screen.getByText('Transcript', { selector: 'summary' }))
+  const before = document.querySelector('.transcript') as HTMLElement
   await waitFor(() => expect(screen.getByText('belongs to s1')).toBeTruthy())
 
   rerender(<SessionScreen {...view({ session: S2 })} />)
 
   // a reset that runs in an effect lets one frame show s1 words under s2; a new mount cannot
-  const after = screen.getByText('Transcript', { selector: 'summary' }).closest('details') as HTMLDetailsElement
+  const after = document.querySelector('.transcript') as HTMLElement
   expect(after).not.toBe(before)
   expect(before.isConnected).toBe(false)
-  expect(after.open).toBe(false)
   expect(screen.queryByText('belongs to s1')).toBeNull()
-  expect(calls).toHaveLength(1) // closed again: nothing is read for s2 until it is opened
+  await waitFor(() => expect(calls.map((c) => c.url)).toEqual(['/api/v1/sessions/s1/messages', '/api/v1/sessions/s2/messages']))
 })
 
 // --- the usage line in the header ------------------------------------------------------------
+
+// The header stays pinned while the chat scrolls, so the way back is always one click away.
+it('the session header is pinned and starts with the way back to its project', () => {
+  boot()
+  show({ session: { ...S1, project: 'prj-1' } })
+  const head = document.querySelector('.session-head') as HTMLElement
+  expect(head).not.toBeNull()
+  const back = within(head).getByRole('link', { name: 'Back to project' })
+  expect(back).toHaveAttribute('href', '#/projects/prj-1')
+  // first in the header: the first focusable thing in it, ahead of the title and the Changes button
+  expect(head.querySelector('a, button')).toBe(back)
+})
+
+it('a session in no project still has a way back, to Projects', () => {
+  boot()
+  show({ session: { ...S1, project: null } })
+  const head = document.querySelector('.session-head') as HTMLElement
+  expect(within(head).getByRole('link', { name: 'Back to projects' })).toHaveAttribute('href', '#/')
+})
 
 it('the header shows the provider-reported usage under the title and directory, inside .project-head', async () => {
   boot()

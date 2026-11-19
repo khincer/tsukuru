@@ -110,6 +110,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	lg := logger(os.Getenv(EnvLog))
 	lg(logEntry{K: "argv", Args: args})
 	lg(logEntry{K: "env", Names: envNames()})
+	if wd, err := os.Getwd(); err == nil {
+		lg(logEntry{K: "dir", Line: wd})
+	}
 
 	for _, a := range args {
 		if a == "--version" {
@@ -245,6 +248,7 @@ type Log struct {
 	Args     []string
 	EnvNames []string
 	Stdin    []string
+	Dir      string // the working directory the stub ran in
 }
 
 func logger(path string) func(logEntry) {
@@ -292,6 +296,8 @@ func ReadLog(path string) (Log, error) {
 			lg.EnvNames = e.Names
 		case "stdin":
 			lg.Stdin = append(lg.Stdin, e.Line)
+		case "dir":
+			lg.Dir = e.Line
 		}
 	}
 	return lg, nil

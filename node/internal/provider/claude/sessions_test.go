@@ -289,6 +289,85 @@ func TestSessionsTitleFromSummaryEntryWhenPresent(t *testing.T) {
 	}
 }
 
+// Current Claude Code writes no summary line: a name the user chose is a custom-title line and
+// a generated one is an ai-title line. The user's name wins over the generated one, the newest
+// of each kind wins, and both win over a summary and over the first prompt.
+func TestSessionsTitleFromCustomAndAITitle(t *testing.T) {
+	root := t.TempDir()
+	filler := strings.Repeat(jsonLine(t, map[string]any{"type": "attachment", "pad": strings.Repeat("x", 1000)}), 200)
+	title := func(kind, key, sid, v string) string {
+		return jsonLine(t, map[string]any{"type": kind, key: v, "sessionId": sid})
+	}
+	cases := []struct {
+		sid, want, content string
+	}{
+		{"b0000000-0000-4000-8000-000000000001", "Placeholder generated name",
+			userEntry(t, "b0000000-0000-4000-8000-000000000001", "/w", "Placeholder first prompt", nil) +
+				filler + title("ai-title", "aiTitle", "b0000000-0000-4000-8000-000000000001", "Placeholder generated name")},
+		{"b0000000-0000-4000-8000-000000000002", "Placeholder chosen name",
+			userEntry(t, "b0000000-0000-4000-8000-000000000002", "/w", "Placeholder first prompt", nil) +
+				title("custom-title", "customTitle", "b0000000-0000-4000-8000-000000000002", "Placeholder chosen name") +
+				title("ai-title", "aiTitle", "b0000000-0000-4000-8000-000000000002", "Placeholder generated name") +
+				jsonLine(t, map[string]any{"type": "summary", "summary": "Placeholder summary"})},
+		{"b0000000-0000-4000-8000-000000000003", "Placeholder newer generated name",
+			userEntry(t, "b0000000-0000-4000-8000-000000000003", "/w", "Placeholder first prompt", nil) +
+				title("ai-title", "aiTitle", "b0000000-0000-4000-8000-000000000003", "Placeholder older generated name") +
+				title("ai-title", "aiTitle", "b0000000-0000-4000-8000-000000000003", "Placeholder newer generated name")},
+		{"b0000000-0000-4000-8000-000000000004", "Placeholder first prompt",
+			userEntry(t, "b0000000-0000-4000-8000-000000000004", "/w", "Placeholder first prompt", nil) +
+				title("ai-title", "aiTitle", "b0000000-0000-4000-8000-000000000099", "Placeholder other session")},
+	}
+	for _, c := range cases {
+		writeFile(t, filepath.Join(root, "projects", "p", c.sid+".jsonl"), c.content)
+	}
+	s, _ := scanFor(root)
+	got := map[string]string{}
+	for _, v := range list(t, s) {
+		got[v.ID] = v.Title
+	}
+	for _, c := range cases {
+		if got[c.sid] != c.want {
+			t.Errorf("session %s title = %q, want %q", c.sid, got[c.sid], c.want)
+		}
+	}
+}
+
+// A slash command or a shell escape is stored as a user message wrapped in tags. It is never
+// shown raw: a later real prompt is the title, and with none the command itself is.
+func TestSessionsTitleSkipsCommandWrappers(t *testing.T) {
+	clear := "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"
+	stdout := "<local-command-stdout></local-command-stdout>"
+	cases := []struct {
+		name, content, want string
+	}{
+		{"a prompt after a command is the title",
+			userEntry(t, fxA, "/w", clear, nil) + userEntry(t, fxA, "/w", stdout, nil) +
+				userEntry(t, fxA, "/w", "Placeholder real prompt", nil),
+			"Placeholder real prompt"},
+		{"only a command: the command and its arguments",
+			userEntry(t, fxA, "/w", "<command-name>/review</command-name>\n<command-message>review</command-message>\n<command-args>Placeholder args</command-args>", nil),
+			"/review Placeholder args"},
+		{"a shell escape is shown as the command it ran",
+			userEntry(t, fxA, "/w", "<bash-input>Placeholder cmd</bash-input>", nil) +
+				userEntry(t, fxA, "/w", "<bash-stdout>Placeholder out</bash-stdout><bash-stderr></bash-stderr>", nil),
+			"! Placeholder cmd"},
+		{"command output alone leaves the title empty",
+			userEntry(t, fxA, "/w", stdout, nil),
+			""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, filepath.Join(root, "projects", "p", fxA+".jsonl"), c.content)
+			s, _ := scanFor(root)
+			got := list(t, s)
+			if len(got) != 1 || got[0].Title != c.want {
+				t.Fatalf("sessions = %+v, want one with title %q", got, c.want)
+			}
+		})
+	}
+}
+
 func TestSessionsReadsAtMostHeadAndTailWindows(t *testing.T) {
 	root := t.TempDir()
 	big := strings.Repeat(jsonLine(t, map[string]any{"type": "attachment", "pad": strings.Repeat("x", 1000)}), 1100)

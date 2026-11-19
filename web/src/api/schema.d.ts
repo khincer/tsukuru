@@ -118,6 +118,95 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every registered project, oldest first, with what its sessions are doing
+         * @description A session belongs to the deepest project whose folder is its working directory or contains it, compared on whole path segments (case-insensitively on Windows). Membership is computed on every read and never stored. sessions counts the member sessions per provider (only providers with at least one); waiting counts the pending approvals of member sessions; busy counts member sessions whose latest status is busy. A failed provider listing is 502, as on listSessions.
+         */
+        get: operations["listProjects"];
+        put?: never;
+        /**
+         * Register a folder as a project
+         * @description path must be an absolute path to an existing folder (on Windows, a drive-letter path; UNC and device paths are refused). It is cleaned and then never changes. Without name, the name comes from the folder name: dashes and underscores become spaces and each word starts upper-case. A refused path is 400 with a fixed message that never echoes it; a folder already added (same comparison key) is 409 project_exists.
+         */
+        post: operations["createProject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Folders where agents already worked that are not projects yet
+         * @description Every session of an available provider is lifted to its Git repository root (the nearest of its folder and its ancestors holding .git, up to the volume root), so sessions in repo/web suggest repo; a folder with no repository above it is suggested as itself with git false. Sessions are grouped by that folder (compared like project paths) and counted per provider. A registered folder is never suggested, nor a folder that no longer exists. Session folders that are relative, UNC, device paths or on a network drive are skipped unread. Sorted by total sessions, most first, then by path. A failed provider listing is 502; a folder read that is slow or already running too many times is 503 folder_busy.
+         */
+        get: operations["listProjectSuggestions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Unregister a project
+         * @description Removes the registration only. The folder, the provider's sessions and the event log are untouched.
+         */
+        delete: operations["deleteProject"];
+        options?: never;
+        head?: never;
+        /** Rename a project; the path never changes */
+        patch: operations["renameProject"];
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The sessions of one project, from every provider, with status and provider
+         * @description The same envelope as listSessions, keeping only the sessions that belong to this project (the deepest registered folder holding their directory). An unregistered id is 404 unknown_project.
+         */
+        get: operations["listProjectSessions"];
+        put?: never;
+        /**
+         * Start a session on the named provider in the project's folder, with its first prompt
+         * @description The folder is always the registered project's path; the request cannot name another, so a paired device can start agents only in folders the user added. The prompt is required (400 when empty after trimming) and is recorded as the new session's first node.prompt row, whose payload names this project. An unregistered id is 404 unknown_project. A provider that is not configured, is unavailable or cannot start sessions (capability start_session) is 409 provider_unavailable with a fixed text. A provider failure is 502 provider_error: when the session was created but its prompt failed, the session exists and a node.error row records the failure. With an Idempotency-Key, a repeat of the same provider and prompt is a replay: the provider is not called again and the response is 202 with the first session_id and Idempotency-Replayed: true. A key whose first call created no session is not consumed, so a retry with it creates. The same key with a different provider, prompt, project or endpoint is 422 idempotency_key_reused.
+         */
+        post: operations["createProjectSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/commands": {
         parameters: {
             query?: never;
@@ -127,9 +216,29 @@ export interface paths {
         };
         /**
          * Every command of a project, terminal and open alike
-         * @description The project-scoped twin of listSessionCommands, and the same envelope: commands come back in creation order, each rebuilt from its own complete group of transition rows, across every session of the project. There is no projects table, so a project the log has never carried is 404 and a project with no commands is 200 with an empty array. The list is read-only and appends nothing, so as_of_seq does not move. At most 1000 commands are returned: truncated is then true and the OLDEST commands are the ones kept.
+         * @description The project-scoped twin of listSessionCommands, and the same envelope: commands come back in creation order, each rebuilt from its own complete group of transition rows, across every session that belongs to the project now. project_id is a registered Tsukuru project id: history is found through the member sessions, never through the project id a provider stamped on old rows. An unregistered id is 404 unknown_project, a project with no commands is 200 with an empty array, and a failed provider listing is 502. The list is read-only and appends nothing, so as_of_seq does not move. At most 1000 commands are returned: truncated is then true and the OLDEST commands are the ones kept.
          */
         get: operations["listProjectCommands"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/repo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The repository summary of a project, read-only
+         * @description Runs read-only git calls (and `gh api user --jq .login` when gh is on PATH) in the project's folder, each with its own timeout and output cap. Nothing is fetched, so ahead and behind reflect the last fetch; nothing is written. Every field but git is filled only when its own call succeeds: a failing sub-call leaves its field absent and never fails the response. origin never carries a credential: userinfo, query and fragment are removed, and scp-style user@host:path is shown as host/path. A folder that is not a work tree is 200 {"git": false}. An unregistered id is 404 unknown_project and git absent from PATH 503 git_unavailable.
+         */
+        get: operations["getProjectRepo"];
         put?: never;
         post?: never;
         delete?: never;
@@ -250,6 +359,26 @@ export interface paths {
          * @description Reads `git status --porcelain`, `git diff --stat HEAD` and `git diff HEAD` in the session's directory and returns them, so staged and unstaged edits both show (a branch with no commit yet is compared with the empty tree); nothing is staged, committed or written, so there is nothing to approve here. paths are repository-root-relative. diff is cut at the earlier of 500 lines or 50 KiB and truncated says whether that happened; files always lists every changed path. A directory that is not a work tree is 200 with not_git_repo true, not an error. An unknown session is 404, a missing session_id 400 and git absent from PATH 503 git_unavailable.
          */
         get: operations["getGitStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/fs/dirs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The subfolders of one folder on the Node's disk, read-only
+         * @description Without path: the user's home folder, then the local drive roots (never a network drive), with path and parent null. With path (absolute; on Windows a drive-letter path): its subfolders, folders only and never a file name, sorted by name case-insensitively, at most 500 with truncated true when cut. Nothing inside a folder is read except to test for .git; a symbolic link or junction is listed by name when its target is a folder and always has git false. project_id is the registered project whose folder is exactly that entry. parent is the folder above, null at a volume root. An empty, relative, UNC or device path, or a repeated path, is 400; a missing path, a file, an unreadable folder or a network drive is 404 unknown_folder; a listing that is slow or already running too many times is 503 folder_busy. No error message echoes the path, and the path is never logged.
+         */
+        get: operations["listDirs"];
         put?: never;
         post?: never;
         delete?: never;
@@ -424,7 +553,7 @@ export interface components {
         Error: {
             error: {
                 /** @enum {string} */
-                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "credential_required" | "git_unavailable" | "internal";
+                code: "bad_request" | "unauthorized" | "host_forbidden" | "origin_forbidden" | "not_found" | "method_not_allowed" | "unsupported_media_type" | "payload_too_large" | "unknown_permission" | "unknown_command" | "idempotency_key_reused" | "provider_error" | "too_many_connections" | "invalid_code" | "credential_required" | "git_unavailable" | "unknown_project" | "project_exists" | "unknown_folder" | "folder_busy" | "provider_unavailable" | "internal";
                 message: string;
             };
         };
@@ -548,6 +677,45 @@ export interface components {
             /** @description True when the session's directory is not a git work tree; every other field is then empty */
             not_git_repo: boolean;
         };
+        /** @description Every field but git is absent when its own read failed or does not apply */
+        RepoSummary: {
+            /** @description False when the folder is not a git work tree; nothing else is then present */
+            git: boolean;
+            /** @description `git remote get-url origin` with any credential removed (no userinfo, query or fragment); scp-style is host/path */
+            origin?: string;
+            /** @description The current branch (also an unborn one); absent on a detached HEAD */
+            branch?: string;
+            /** @description The upstream (e.g. origin/main), else init.defaultBranch; absent when neither gives one */
+            base?: string;
+            /** @description Commits on HEAD not on the upstream */
+            ahead?: number;
+            /** @description Commits on the upstream not on HEAD */
+            behind?: number;
+            /** @description The commit identity from git config; absent when neither key is set */
+            identity?: {
+                name?: string;
+                email?: string;
+            };
+            /** @description The login gh is signed in as; absent when gh is not on PATH */
+            github_user?: string;
+            /** @description The number of `git stash list` entries */
+            stashes?: number;
+            /** @description The newest tag reachable from HEAD; absent when there is none */
+            tags?: string;
+            /** @description HEAD's commit; absent before the first commit */
+            last_commit?: {
+                /** @description The short hash */
+                hash: string;
+                subject: string;
+                /** @description The author name */
+                author: string;
+                /**
+                 * Format: date-time
+                 * @description The author time
+                 */
+                time: string;
+            };
+        };
         Approval: {
             permission_id: string;
             session_id: string;
@@ -555,6 +723,8 @@ export interface components {
             raw?: Record<string, unknown>;
             command_id?: string;
             command_state?: components["schemas"]["CommandState"];
+            /** @description The Tsukuru project of the session, or null when the session is in no project or the provider does not list it (the inbox groups those under Other folders) */
+            project: string | null;
         };
         ApprovalsResponse: {
             as_of_seq: number;
@@ -578,6 +748,78 @@ export interface components {
             provider: string;
             /** @enum {string} */
             status: "busy" | "idle" | "unknown";
+            /** @description The Tsukuru project the session belongs to (the deepest registered folder holding its directory), or null. project_id is the provider's own stamp. */
+            project: string | null;
+        };
+        Project: {
+            id: string;
+            name: string;
+            /** @description Absolute and cleaned */
+            path: string;
+            /** Format: date-time */
+            created_at: string;
+        };
+        ProjectSummary: {
+            id: string;
+            name: string;
+            path: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Member sessions per provider name; a provider with none is absent */
+            sessions: {
+                [key: string]: number;
+            };
+            /** @description Pending approvals of member sessions */
+            waiting: number;
+            /** @description Member sessions whose latest status is busy */
+            busy: number;
+        };
+        ProjectsResponse: {
+            as_of_seq: number;
+            projects: components["schemas"]["ProjectSummary"][];
+        };
+        CreateProjectRequest: {
+            path: string;
+            /** @description Trimmed; defaults to a name derived from the folder */
+            name?: string;
+        };
+        RenameProjectRequest: {
+            /** @description Trimmed */
+            name: string;
+        };
+        Suggestion: {
+            /** @description Absolute path of the suggested folder */
+            path: string;
+            /** @description The default project name for this folder */
+            name: string;
+            /** @description Sessions per provider name in this folder or below it; a provider with none is absent */
+            sessions: {
+                [key: string]: number;
+            };
+            /** @description The folder is a Git repository root */
+            git: boolean;
+        };
+        SuggestionsResponse: {
+            suggestions: components["schemas"]["Suggestion"][];
+        };
+        DirEntry: {
+            /** @description The folder name; a volume root is named by its path */
+            name: string;
+            /** @description Absolute path of the folder */
+            path: string;
+            /** @description The folder holds .git; always false for a link */
+            git: boolean;
+            /** @description The registered project at exactly this folder */
+            project_id: string | null;
+        };
+        DirsResponse: {
+            /** @description The listed folder; null for the roots */
+            path: string | null;
+            /** @description The folder above; null at a volume root and for the roots */
+            parent: string | null;
+            entries: components["schemas"]["DirEntry"][];
+            /** @description More than 500 folders; the first 500 by name are kept */
+            truncated: boolean;
         };
         SessionsResponse: {
             as_of_seq: number;
@@ -672,6 +914,15 @@ export interface components {
         };
         PromptRequest: {
             text: string;
+        };
+        CreateSessionRequest: {
+            /** @description A provider name as GET /providers lists it */
+            provider: string;
+            /** @description The first message; not only whitespace */
+            prompt: string;
+        };
+        CreateSessionResponse: {
+            session_id: string;
         };
         Event: components["schemas"]["EventCommandTransitioned"] | components["schemas"]["EventPermissionAsked"] | components["schemas"]["EventPermissionReplied"] | components["schemas"]["EventSessionStatus"] | components["schemas"]["EventSessionError"] | components["schemas"]["EventNodePrompt"] | components["schemas"]["EventNodeAbort"] | components["schemas"]["EventNodeError"];
         EventEnvelope: {
@@ -803,6 +1054,8 @@ export interface components {
         NodePromptPayload: {
             session_id: string;
             text: string;
+            /** @description Set only on the first prompt of a session the Node created (POST /projects/{project_id}/sessions): the Tsukuru project it was created in. */
+            project?: string;
             idempotency_key?: components["schemas"]["IdempotencyKey"];
         };
         NodeAbortPayload: {
@@ -1007,6 +1260,210 @@ export interface operations {
             500: components["responses"]["Error"];
         };
     };
+    listProjects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The projects */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectsResponse"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+        };
+    };
+    createProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Registered */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            415: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    listProjectSuggestions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The suggestions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuggestionsResponse"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+            503: components["responses"]["Error"];
+        };
+    };
+    deleteProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unregistered */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    renameProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            415: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+        };
+    };
+    listProjectSessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sessions at as_of_seq */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionsResponse"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+        };
+    };
+    createProjectSession: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Makes a retry safe. A repeat of the same request with the same key is a replay, and a different request with that key is 422. Keys are global to the node, never expire, and are stored verbatim. They are visible in /events and the command trace and are not a secret: never put sensitive data in one. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description The session exists and its first prompt was delivered; the run is not awaited */
+            202: {
+                headers: {
+                    "Idempotency-Replayed": components["headers"]["IdempotencyReplayed"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateSessionResponse"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            415: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+        };
+    };
     listProjectCommands: {
         parameters: {
             query?: never;
@@ -1031,6 +1488,34 @@ export interface operations {
             403: components["responses"]["Error"];
             404: components["responses"]["Error"];
             500: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+        };
+    };
+    getProjectRepo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The repository summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoSummary"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["Error"];
         };
     };
     listSessionCommands: {
@@ -1213,6 +1698,34 @@ export interface operations {
             404: components["responses"]["Error"];
             500: components["responses"]["Error"];
             502: components["responses"]["Error"];
+            503: components["responses"]["Error"];
+        };
+    };
+    listDirs: {
+        parameters: {
+            query?: {
+                path?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The folders */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DirsResponse"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            500: components["responses"]["Error"];
             503: components["responses"]["Error"];
         };
     };

@@ -78,6 +78,26 @@ func TestArgvGolden(t *testing.T) {
 	})
 }
 
+// A new session has the resume argv without --resume and its id; an empty id is refused for
+// a resume, so only an explicit new spawn can start without one.
+func TestArgvNewSession(t *testing.T) {
+	got, err := buildNewArgv("acceptEdits")
+	want := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+		"--permission-mode", "acceptEdits", "--permission-prompt-tool", "stdio"}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("argv = %q, %v\nwant   %q", got, err, want)
+	}
+	if _, err := buildNewArgv("bypassPermissions"); !errors.Is(err, errMode) {
+		t.Fatalf("bypass mode: %v, want errMode", err)
+	}
+	if _, err := buildArgv("", ""); !errors.Is(err, provider.ErrSessionNotFound) {
+		t.Fatalf("empty resume id: %v, want ErrSessionNotFound", err)
+	}
+	if _, err := newStdioSession(spawnConfig{Bin: "x", Dir: t.TempDir()}); !errors.Is(err, provider.ErrSessionNotFound) {
+		t.Fatalf("a spawn without an id that is not New: %v, want ErrSessionNotFound", err)
+	}
+}
+
 func TestArgvNeverBareNeverBypass(t *testing.T) {
 	forbidden := []string{"--bare", "dangerously-skip", "bypassPermissions", "--allowedTools", "--continue", "--fork-session", "--mcp-config"}
 	for _, mode := range []string{"", "default", "acceptEdits"} {

@@ -25,6 +25,8 @@ it('has exactly one @media rule: max-width 48rem', () => {
 it('wide: .shell is a two-column grid with a sidebar and a stacked nav list', () => {
   const wide = css.slice(0, css.indexOf('@media'))
   expect(decl(wide, '.shell')).toMatch(/grid-template-columns:\s*12rem minmax\(0, 1fr\)/)
+  // the app fills the window: no centred column with empty margins on a wide screen
+  expect(decl(wide, '.shell')).not.toMatch(/max-width/)
   expect(decl(wide, '.nav-list')).toMatch(/flex-direction:\s*column/)
 })
 
@@ -32,6 +34,38 @@ it('narrow: the same .shell collapses to one column and .nav-list becomes a row'
   const narrow = block(css, css.indexOf('@media'))
   expect(decl(narrow, '.shell')).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\)/)
   expect(decl(narrow, '.nav-list')).toMatch(/flex-direction:\s*row/)
+})
+
+it('session: the prompt box docks at the bottom of the viewport on the canvas, ruled off above, no shadow', () => {
+  const wide = css.slice(0, css.indexOf('@media'))
+  const dock = decl(wide, '.controls')
+  expect(dock).toMatch(/position:\s*sticky/)
+  expect(dock).toMatch(/bottom:\s*0/)
+  expect(dock).toMatch(/background:\s*var\(--canvas\)/)
+  expect(dock).toMatch(/border-top:\s*1px solid var\(--border\)/)
+  expect(css).not.toMatch(/box-shadow/)
+})
+
+it('session: the header is pinned to the top on the canvas, ruled off below, no shadow', () => {
+  const wide = css.slice(0, css.indexOf('@media'))
+  const head = decl(wide, '.session-head')
+  expect(head).toMatch(/position:\s*sticky/)
+  expect(head).toMatch(/top:\s*0/)
+  expect(head).toMatch(/background:\s*var\(--canvas\)/)
+  expect(head).toMatch(/border-bottom:\s*1px solid var\(--border\)/)
+})
+
+it('session: an open Changes sidebar is a right-hand column that scrolls on its own, and covers the screen when narrow', () => {
+  const wide = css.slice(0, css.indexOf('@media'))
+  expect(decl(wide, '.session-layout[data-changes]')).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\) minmax\(18rem, 36%\)/)
+  const panel = decl(wide, '.changes-panel')
+  expect(panel).toMatch(/position:\s*sticky/)
+  expect(panel).toMatch(/top:\s*0/)
+  expect(panel).toMatch(/overflow-y:\s*auto/)
+  expect(panel).toMatch(/border-left:\s*1px solid var\(--border\)/)
+  const narrow = block(css, css.indexOf('@media'))
+  expect(decl(narrow, '.session-layout[data-changes]')).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\)/)
+  expect(decl(narrow, '.changes-panel')).toMatch(/position:\s*fixed/)
 })
 
 it('bento: the overview grid lets the track place cells, and a wide cell drops its span when one track remains', () => {
@@ -44,6 +78,22 @@ it('bento: the overview grid lets the track place cells, and a wide cell drops i
   expect(decl(css, '.cell--wide')).toMatch(/grid-column:\s*span 2/)
   const narrow = block(css, css.indexOf('@container'))
   expect(decl(narrow, '.cell--wide')).toMatch(/grid-column:\s*auto/)
+})
+
+it('bento: a waiting project asks for two tracks and two rows, and drops both when one track remains', () => {
+  const large = decl(css, '.cell--large')
+  expect(large).toMatch(/grid-column:\s*span 2/)
+  expect(large).toMatch(/grid-row:\s*span 2/)
+  const narrow = block(css, css.indexOf('@container'))
+  expect(decl(narrow, '.cell--large')).toMatch(/grid-column:\s*auto/)
+  expect(decl(narrow, '.cell--large')).toMatch(/grid-row:\s*auto/)
+  expect(decl(css, '.cell--full')).toMatch(/grid-column:\s*1 \/ -1/)
+})
+
+it('bento: the Add project cell is dashed, on the canvas, never a filled card', () => {
+  const add = decl(css, '.cell--add')
+  expect(add).toMatch(/border-style:\s*dashed/)
+  expect(add).toMatch(/background:\s*transparent/)
 })
 
 it('bento: a cell is quiet — border and surface, no shadow — and only waiting approvals earn the accent', () => {

@@ -9,6 +9,9 @@ export type ReplyResponse = Schemas["ReplyResponse"];
 export type Reply = Schemas["Reply"];
 export type Device = Schemas["Device"];
 export type NodeInfo = Schemas["NodeInfo"];
+export type ProjectsResponse = Schemas["ProjectsResponse"];
+export type ProvidersResponse = Schemas["ProvidersResponse"];
+export type RepoSummary = Schemas["RepoSummary"];
 
 // status 0 / code 'network' when fetch rejects; a body that is not the error envelope is `http_<status>`.
 export class ApiError extends Error {
@@ -109,6 +112,15 @@ export function createClient(o: ClientOptions) {
     deletePushToken: async () => {
       await request("/auth/push-token", { method: "DELETE" });
     },
+    // projects and providers (spec 2026-11-02 sections 1-4): reads carry no Idempotency-Key
+    projects: () => read<ProjectsResponse>(request("/projects")),
+    providers: () => read<ProvidersResponse>(request("/providers")),
+    repo: (id: string) => read<RepoSummary>(request(`/projects/${enc(id)}/repo`)),
+    // one Start is one call, so one fresh Idempotency-Key; the Node answers 202 with the new id
+    createSession: (projectId: string, provider: string, prompt: string) =>
+      read<Schemas["CreateSessionResponse"]>(
+        request(`/projects/${enc(projectId)}/sessions`, { method: "POST", body: { provider, prompt }, idempotent: true }),
+      ),
     devices: () => read<Device[]>(request("/auth/devices")),
     node: () => read<NodeInfo>(request("/node")),
     // the log head: what the stream asks after repeated failures to learn of a revoked credential or a reset log

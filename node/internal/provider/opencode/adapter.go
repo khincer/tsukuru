@@ -75,14 +75,14 @@ type Adapter struct {
 }
 
 // Capabilities reports what this adapter supports, without any I/O. Permissions are
-// durable (OpenCode keeps them across a Node restart) and transcripts are real; neither
-// session creation nor an "always" reply is offered. QueuedPrompts and Usage are final once
+// durable (OpenCode keeps them across a Node restart), transcripts are real and a session can
+// be created in a folder (1.x unverified); an "always" reply is not offered. QueuedPrompts and Usage are final once
 // Connect has returned: true on a 2.x server, false on 1.x (QueuedPrompts unverified, kept
 // conservative; Usage has no 1.x source).
 func (a *Adapter) Capabilities() provider.Capabilities {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return provider.Capabilities{PermissionsDurable: true, Transcripts: true, QueuedPrompts: a.queued, Usage: a.usage}
+	return provider.Capabilities{StartSession: true, PermissionsDurable: true, Transcripts: true, QueuedPrompts: a.queued, Usage: a.usage}
 }
 
 // New validates the URL: no userinfo, http(s) only, and plain http only to loopback.
@@ -724,9 +724,32 @@ func (a *Adapter) Messages(ctx context.Context, sid string, limit int) ([]provid
 	return a.backend().messages(ctx, sid, limit)
 }
 
-// CreateSession creates a session with the given permission rules and returns its id.
-func (a *Adapter) CreateSession(ctx context.Context, rules []Rule) (string, error) {
-	return a.backend().createSession(ctx, rules)
+// CreateSessionWithRules creates a session with the given permission rules and returns its
+// id (tests and the live check).
+func (a *Adapter) CreateSessionWithRules(ctx context.Context, rules []Rule) (string, error) {
+	return a.backend().createSession(ctx, "", rules)
+}
+
+// Session creation errors are fixed text: the client's would name the request path, which on
+// 1.x carries the folder.
+var (
+	errCreate      = errors.New("opencode: creating the session failed")
+	errFirstPrompt = errors.New("opencode: the first prompt failed")
+)
+
+// CreateSession creates a session bound to dir with the rule list the adapter always sends
+// (empty: the server's own permission config applies), then sends prompt through the
+// backend's prompt route. A session whose prompt failed is returned with errFirstPrompt.
+func (a *Adapter) CreateSession(ctx context.Context, dir, prompt string) (string, error) {
+	be := a.backend()
+	id, err := be.createSession(ctx, dir, nil)
+	if err != nil || id == "" {
+		return "", errCreate
+	}
+	if err := be.prompt(ctx, id, prompt); err != nil {
+		return id, errFirstPrompt
+	}
+	return id, nil
 }
 
 // Usage reads the session's provider-reported totals through the backend: OpenCode 2.x

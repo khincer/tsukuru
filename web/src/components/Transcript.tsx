@@ -1,15 +1,16 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { api, type MessagesResponse } from '../api/client'
 import type { components } from '../api/schema'
+import { RefreshIcon } from './icons'
 import { errorText } from './ui'
 
 type Session = components['schemas']['Session']
 type Message = MessagesResponse['messages'][number]
 type Part = Message['parts'][number]
 
-// What the session said, read through the Node when the operator opens the panel: nothing is kept
-// between visits to the screen and the closed panel costs no request. Every string below is the
-// server's, already scrubbed, and goes on screen as a text node and nothing else.
+// What the session said, read through the Node as soon as the screen opens and again after each run
+// that ends: nothing is kept between visits to the screen. Every string below is the server's, already
+// scrubbed, and goes on screen as a text node and nothing else.
 
 const clock = (ms: number): string => {
   const at = new Date(ms)
@@ -24,7 +25,7 @@ function PartView({ part }: { part: Part }) {
     case 'text':
       return (
         <>
-          <pre className="transcript-text">{part.text ?? ''}</pre>
+          <pre className="transcript-say">{part.text ?? ''}</pre>
           <Cut part={part} />
         </>
       )
@@ -61,17 +62,34 @@ function PartView({ part }: { part: Part }) {
   return <p className="meta">[other]</p>
 }
 
-export function Transcript({ session }: { session: Session }) {
-  const [open, setOpen] = useState(false)
-  const [nonce, setNonce] = useState(0) // Refresh: a new read of the same session
+export function Transcript({ session, state }: { session: Session; state?: string }) {
+  const [nonce, setNonce] = useState(0) // Refresh or a finished run: a new read of the same session
   // The answer and the read it came from: the effect compares that read with the one being asked for.
   const [held, setHeld] = useState<{ nonce: number; data: MessagesResponse } | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const previous = useRef(state)
+  const list = useRef<HTMLUListElement>(null)
+  const title = useId()
   const data = held?.data ?? null
   const heldNonce = held?.nonce
   // Nothing held and nothing failed means a read is in flight; storing that too would be a second way
   // to say it, and the two would eventually disagree.
-  const loading = open && data === null && error === null
+  const loading = data === null && error === null
+
+  // A run that was seen to end has a new reply to show, as SessionUsage reads its figures again. A
+  // status that first shows up as idle is not one.
+  useEffect(() => {
+    const was = previous.current
+    previous.current = state
+    if (state === 'idle' && was !== undefined && was !== 'idle') setNonce((n) => n + 1)
+  }, [state])
+
+  // A chat opens at its newest message, and every read lands there again. jsdom has no
+  // scrollIntoView, so the call is guarded rather than assumed.
+  useEffect(() => {
+    const last = list.current?.lastElementChild
+    if (last && typeof last.scrollIntoView === 'function') last.scrollIntoView({ block: 'end' })
+  }, [data])
 
   // A different session is a different transcript: the old one must never sit under the new name, so a
   // session change drops what is on screen. A refresh does not — see below.
@@ -80,11 +98,11 @@ export function Transcript({ session }: { session: Session }) {
     setError(null)
   }, [session.id])
 
-  // One effect owns every read: the panel opened, the route moved to another session, or the operator
-  // pressed Refresh. Closing and opening again keeps what is held; `stale` drops an answer that
-  // arrives after any of those, so one session's words can never be painted under another one's name.
+  // One effect owns every read: the screen mounted, the route moved to another session, a run ended or
+  // the operator pressed Refresh. A re-render reads nothing; `stale` drops an answer that arrives after
+  // any of those, so one session's words can never be painted under another one's name.
   useEffect(() => {
-    if (!open || heldNonce === nonce) return
+    if (heldNonce === nonce) return
     let stale = false
     // A failure leaves the held transcript alone on purpose: the last read plus the reason it is out of
     // date says more than a blank panel.
@@ -102,38 +120,46 @@ export function Transcript({ session }: { session: Session }) {
     return () => {
       stale = true
     }
-  }, [open, session.id, nonce, heldNonce])
+  }, [session.id, nonce, heldNonce])
 
+  // A conversation, shown as soon as the screen opens: the operator's words on the right in a bubble,
+  // the agent's on the left. The side is for the eye; the role stays as text for assistive tech.
   return (
-    <details className="transcript" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>Transcript</summary>
-      <div className="transcript-body">
-        <div className="transcript-actions">
-          <button type="button" className="quiet" onClick={() => setNonce((n) => n + 1)}>
-            Refresh
-          </button>
-        </div>
-        <p className="meta">Secrets in tool input and output may not be fully redacted.</p>
-        {data?.truncated ? <p className="meta">Older messages or long parts were cut — this is not the whole transcript.</p> : null}
-        {error ? <p className="problem" role="alert">{error}</p> : null}
-        {loading ? <p className="meta">Reading the transcript…</p> : null}
-        {data ? (
-          <ul className="transcript-messages">
-            {data.messages.map((m, n) => (
-              // the provider's id is not promised unique, and a repeated key makes React drop or double a row
-              <li key={`${n}:${m.id}`} className="transcript-message">
-                <div className="transcript-who">
-                  <span className="transcript-role">{m.role}</span>
-                  <span className="meta">{clock(m.time)}</span>
-                </div>
-                {m.parts.map((p, i) => (
-                  <PartView key={i} part={p} />
-                ))}
-              </li>
-            ))}
-          </ul>
-        ) : null}
+    <section className="transcript" aria-labelledby={title}>
+      <div className="transcript-head">
+        <h3 className="transcript-title" id={title}>
+          Transcript
+        </h3>
+        <button
+          type="button"
+          className="button button--icon"
+          aria-label="Refresh"
+          title="Refresh"
+          onClick={() => setNonce((n) => n + 1)}
+        >
+          <RefreshIcon />
+        </button>
       </div>
-    </details>
+      <p className="meta">Secrets in tool input and output may not be fully redacted.</p>
+      {data?.truncated ? <p className="meta">Older messages or long parts were cut — this is not the whole transcript.</p> : null}
+      {error ? <p className="problem" role="alert">{error}</p> : null}
+      {loading ? <p className="meta">Reading the transcript…</p> : null}
+      {data ? (
+        <ul className="transcript-messages" ref={list}>
+          {data.messages.map((m, n) => (
+            // the provider's id is not promised unique, and a repeated key makes React drop or double a row
+            <li key={`${n}:${m.id}`} className="transcript-message" data-role={m.role}>
+              <div className="transcript-who">
+                <span className="transcript-role visually-hidden">{m.role}</span>
+                <span className="meta">{clock(m.time)}</span>
+              </div>
+              {m.parts.map((p, i) => (
+                <PartView key={i} part={p} />
+              ))}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
   )
 }

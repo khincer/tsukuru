@@ -5,7 +5,7 @@ export type Route =
   | { name: 'project'; id: string }
   | { name: 'session'; id: string }
   | { name: 'approvals' }
-  | { name: 'activity' }
+  | { name: 'add' }
   | { name: 'settings' }
   | { name: 'notfound' }
 
@@ -21,7 +21,9 @@ export function parseRoute(hash: string): Route {
   if (extra !== undefined) return { name: 'notfound' }
   if (kind === 'projects' && id === undefined) return { name: 'projects' }
   if (kind === 'approvals' && id === undefined) return { name: 'approvals' }
-  if (kind === 'activity' && id === undefined) return { name: 'activity' }
+  // The Activity tab is gone (spec 2026-11-02 section 4): an old bookmark lands on the home.
+  if (kind === 'activity' && id === undefined) return { name: 'projects' }
+  if (kind === 'add' && id === undefined) return { name: 'add' }
   if (kind === 'settings' && id === undefined) return { name: 'settings' }
   if (!id) return { name: 'notfound' }
 
@@ -31,6 +33,7 @@ export function parseRoute(hash: string): Route {
 }
 
 export const projectHref = (id: string): string => `#/projects/${encodeURIComponent(id)}`
+export const addHref = '#/add'
 export const sessionHref = (id: string): string => `#/sessions/${encodeURIComponent(id)}`
 
 function decodeSegment(v: string): string | null {

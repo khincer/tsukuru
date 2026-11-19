@@ -268,7 +268,7 @@ func TestV2CreateSessionRules(t *testing.T) {
 	}))
 	defer srv.Close()
 	b := v2{newClient(srv.URL, "")}
-	id, err := b.createSession(bg, []Rule{{Permission: "bash", Pattern: "*", Action: "ask"}, {Permission: "read", Pattern: "/x", Action: "allow"}})
+	id, err := b.createSession(bg, "", []Rule{{Permission: "bash", Pattern: "*", Action: "ask"}, {Permission: "read", Pattern: "/x", Action: "allow"}})
 	if err != nil || id != "ses_new" {
 		t.Fatalf("id %q err %v", id, err)
 	}
@@ -279,7 +279,7 @@ func TestV2CreateSessionRules(t *testing.T) {
 		t.Errorf("request %s %s", req.Method, req.URL.Path)
 	}
 	// No rules still sends a valid body.
-	if _, err := b.createSession(bg, nil); err != nil || body != `{"permissions":[]}` {
+	if _, err := b.createSession(bg, "", nil); err != nil || body != `{"permissions":[]}` {
 		t.Errorf("no rules: %q %v", body, err)
 	}
 }
@@ -307,7 +307,7 @@ func TestV2ReadsHeaderAuthOnly(t *testing.T) {
 		_, e2 := b.status(bg)
 		_, e3 := b.permissions(bg, []string{"s1"})
 		_, e4 := b.lastRun(bg, "s1")
-		_, e5 := b.createSession(bg, nil)
+		_, e5 := b.createSession(bg, "", nil)
 		return map[string]error{"sessions": e1, "status": e2, "permissions": e3, "lastRun": e4, "createSession": e5}
 	}
 	for op, err := range reads(v2{newClient(srv.URL, pw)}) {

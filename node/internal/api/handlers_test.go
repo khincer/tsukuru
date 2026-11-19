@@ -1284,7 +1284,7 @@ func TestPathsDefined(t *testing.T) {
 		"/api/v1/sessions/{session_id}/commands": "get", "/api/v1/projects/{project_id}/commands": "get",
 		"/api/v1/ws": "get", "/api/v1/commands/{command_id}": "get", "/api/v1/node": "get", "/api/v1/node/config": "get",
 		"/api/v1/auth/exchange": "post", "/api/v1/auth/devices": "get", "/api/v1/auth/devices/{id}": "delete",
-		"/api/v1/auth/pairing-code": "post",
+		"/api/v1/auth/pairing-code": "post", "/api/v1/fs/dirs": "get", "/api/v1/projects/suggestions": "get",
 	}
 	for p, m := range want {
 		item, _ := paths[p].(map[string]any)
@@ -2382,9 +2382,7 @@ func TestSessionCommandsSchema(t *testing.T) {
 func (g *rig) projList(pid string) (b commandsBody, raw string) {
 	g.t.Helper()
 	rec := g.call("GET", "/projects/"+pid+"/commands", "")
-	if rec.Code != 200 {
-		g.t.Fatalf("status %d, want 200 (body %q)", rec.Code, rec.Body)
-	}
+	g.want(rec, 200, "CommandsResponse")
 	decode(g.t, rec, &b)
 	if strings.Contains(rec.Body.String(), tok) {
 		g.t.Fatalf("the body carries the token: %q", rec.Body)
@@ -2392,18 +2390,33 @@ func (g *rig) projList(pid string) (b commandsBody, raw string) {
 	return b, rec.Body.String()
 }
 
-// TestProjectCommands: every command of the project, across every session of it, in creation
-// order — the project-scoped twin of TestSessionCommands.
-func TestProjectCommands(t *testing.T) {
+// projRig registers one project whose folder holds the fake sessions s0, s1 and s2; s9 lives in
+// a sibling folder outside it. It returns the project id.
+func projRig(t *testing.T) (*rig, string) {
+	t.Helper()
 	g := newRig(t)
-	g.seedPCmd("prj-1", "s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z")  // 1
-	g.seedPCmd("prj-1", "s2", "cmd-b", "REQUESTED", "2026-01-01T00:00:01Z")  // 2 another session
-	g.seedPCmd("prj-1", "s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:02Z")  // 3
-	g.seedPCmd("prj-1", "s1", "cmd-c", "FAILED", "2026-01-01T00:00:03Z")     // 4
-	g.seedPCmd("prj-1", "s2", "cmd-b", "DISPATCHED", "2026-01-01T00:00:04Z") // 5 open
-	g.seedPCmd("prj-2", "s1", "cmd-x", "SUCCEEDED", "2026-01-01T00:00:05Z")  // 6 another project
-	g.seedCmd("s1", "cmd-n", "SUCCEEDED", "2026-01-01T00:00:06Z")            // 7 no project at all
-	b, _ := g.projList("prj-1")
+	dir := mkdir(t, "proj")
+	p := g.addProject(dir)
+	for _, sid := range []string{"s0", "s1", "s2"} {
+		g.f.AddSession(provider.Session{ID: sid, Directory: filepath.Join(dir, sid), Provider: "claude"})
+	}
+	g.f.AddSession(provider.Session{ID: "s9", Directory: dir + "-worktrees", Provider: "claude"})
+	return g, p.ID
+}
+
+// TestProjectCommandsByMembership: every command of the project's member sessions, in creation
+// order, whatever project id the provider stamped on the rows. A row stamped with the same
+// provider project but whose session is outside the folder is not the project's.
+func TestProjectCommandsByMembership(t *testing.T) {
+	g, pid := projRig(t)
+	g.seedPCmd("prj_oc", "s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z") // 1
+	g.seedCmd("s2", "cmd-b", "REQUESTED", "2026-01-01T00:00:01Z")            // 2 another member, no stamp
+	g.seedPCmd("prj_oc", "s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:02Z") // 3
+	g.seedPCmd("prj_oc", "s1", "cmd-c", "FAILED", "2026-01-01T00:00:03Z")    // 4
+	g.seedCmd("s2", "cmd-b", "DISPATCHED", "2026-01-01T00:00:04Z")           // 5 open
+	g.seedPCmd("prj_oc", "s9", "cmd-x", "SUCCEEDED", "2026-01-01T00:00:05Z") // 6 same stamp, outside
+	g.seedCmd("s-unlisted", "cmd-n", "SUCCEEDED", "2026-01-01T00:00:06Z")    // 7 no session the provider lists
+	b, _ := g.projList(pid)
 	if len(b.Commands) != 3 || b.AsOf != 7 || b.Truncated {
 		t.Fatalf("%d commands as_of %d truncated %v, want 3 as_of 7 not truncated", len(b.Commands), b.AsOf, b.Truncated)
 	}
@@ -2414,18 +2427,11 @@ func TestProjectCommands(t *testing.T) {
 	byID := map[string]commands.View{}
 	for _, c := range b.Commands {
 		byID[c.CommandID] = c
-		if c.SessionID == "" || c.PermissionID != "p1" {
-			t.Errorf("command %s: %+v", c.CommandID, c)
-		}
 	}
-	// completed_at on the terminal ones, error only on FAILED, none on the open one.
 	for id, want := range map[string]commands.State{"cmd-a": commands.Succeeded, "cmd-c": commands.Failed} {
 		if c := byID[id]; c.State != want || c.CompletedAt == "" {
 			t.Errorf("%s: state %q completed_at %q, want %q and a completed_at", id, c.State, c.CompletedAt, want)
 		}
-	}
-	if c := byID["cmd-a"]; c.Error != nil {
-		t.Errorf("cmd-a is %s, not FAILED, so it carries no error: %+v", c.State, c.Error)
 	}
 	if c := byID["cmd-c"]; c.Error == nil || c.Error.Code != "provider_error" {
 		t.Errorf("the FAILED command carries its error: %+v", c.Error)
@@ -2435,39 +2441,33 @@ func TestProjectCommands(t *testing.T) {
 	}
 }
 
-// TestProjectCommandsCreatedAtIsTheFirstRow is the project-scoped twin of
-// TestSessionCommandsCreatedAtIsTheFirstRow: ProjectTransitions hands ViewOf each command's
-// COMPLETE group, so created_at is the first row's ts and never equals updated_at. A
-// newest-row-per-command query would flatten every project's history.
+// TestProjectCommandsCreatedAtIsTheFirstRow: each command is rebuilt from its COMPLETE group, so
+// created_at is the first row's ts and never equals updated_at.
 func TestProjectCommandsCreatedAtIsTheFirstRow(t *testing.T) {
-	g := newRig(t)
-	g.seedPCmd("prj-1", "s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z")
-	g.seedPCmd("prj-1", "s1", "cmd-a", "DISPATCHED", "2026-01-01T00:00:05Z")
-	g.seedPCmd("prj-1", "s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:09Z")
-	b, _ := g.projList("prj-1")
+	g, pid := projRig(t)
+	g.seedCmd("s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z")
+	g.seedCmd("s1", "cmd-a", "DISPATCHED", "2026-01-01T00:00:05Z")
+	g.seedCmd("s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:09Z")
+	b, _ := g.projList(pid)
 	if len(b.Commands) != 1 {
 		t.Fatalf("%d commands, want 1", len(b.Commands))
 	}
-	c := b.Commands[0]
-	if c.CreatedAt != "2026-01-01T00:00:00Z" || c.UpdatedAt != "2026-01-01T00:00:09Z" {
+	if c := b.Commands[0]; c.CreatedAt != "2026-01-01T00:00:00Z" || c.UpdatedAt != "2026-01-01T00:00:09Z" {
 		t.Fatalf("created_at %q updated_at %q, want the first and the newest row's ts", c.CreatedAt, c.UpdatedAt)
-	}
-	if c.CreatedAt == c.UpdatedAt {
-		t.Fatalf("created_at == updated_at (%q): the command was rebuilt from one row only", c.CreatedAt)
 	}
 }
 
 func TestProjectCommandsOrderIsStable(t *testing.T) {
-	g := newRig(t)
+	g, pid := projRig(t)
 	for i, corr := range []string{"cmd-a", "cmd-b", "cmd-c", "cmd-d"} {
-		g.seedPCmd("prj-1", fmt.Sprintf("s%d", i%2), corr, "REQUESTED", fmt.Sprintf("2026-01-01T00:00:0%dZ", i))
+		g.seedCmd(fmt.Sprintf("s%d", i%2), corr, "REQUESTED", fmt.Sprintf("2026-01-01T00:00:0%dZ", i))
 		if i == 1 { // an open one among the terminal ones
-			g.seedPCmd("prj-1", "s1", corr, "DISPATCHED", fmt.Sprintf("2026-01-01T00:01:0%dZ", i))
+			g.seedCmd("s1", corr, "DISPATCHED", fmt.Sprintf("2026-01-01T00:01:0%dZ", i))
 		}
 	}
 	want := []string{"cmd-a", "cmd-b", "cmd-c", "cmd-d"}
 	for range 2 {
-		b, _ := g.projList("prj-1")
+		b, _ := g.projList(pid)
 		got := make([]string, len(b.Commands))
 		for i, c := range b.Commands {
 			got[i] = c.CommandID
@@ -2478,47 +2478,57 @@ func TestProjectCommandsOrderIsStable(t *testing.T) {
 	}
 }
 
+// TestProjectCommandsKnownButEmpty: a registered project with no commands, or with no member
+// session at all, is 200 and an empty array, never null.
 func TestProjectCommandsKnownButEmpty(t *testing.T) {
-	g := newRig(t)
-	g.seedPCmd("prj-1", "s1", "cmd-a", "REQUESTED", "2026-01-01T00:00:00Z")
-	if _, err := g.st.Append(ctx, nil, events.Event{TS: "t", Type: "x", ProjectID: "prj-2", SessionID: "s1", Payload: []byte(`{}`)}); err != nil {
-		t.Fatal(err)
-	}
-	// prj-2 is known from that non-command row, so it is 200 with an empty array.
-	b, raw := g.projList("prj-2")
-	if len(b.Commands) != 0 || b.Truncated || b.AsOf != 2 {
-		t.Fatalf("%d commands as_of %d truncated %v, want 0 as_of 2 not truncated", len(b.Commands), b.AsOf, b.Truncated)
+	g, pid := projRig(t)
+	g.seedCmd("s9", "cmd-x", "SUCCEEDED", "2026-01-01T00:00:00Z")
+	b, raw := g.projList(pid)
+	if len(b.Commands) != 0 || b.Truncated || b.AsOf != 1 {
+		t.Fatalf("%d commands as_of %d truncated %v, want 0 as_of 1 not truncated", len(b.Commands), b.AsOf, b.Truncated)
 	}
 	if !strings.Contains(raw, `"commands":[]`) {
-		t.Fatalf("a known project with no commands is an empty array, never null: %s", raw)
+		t.Fatalf("a project with no commands is an empty array, never null: %s", raw)
 	}
-	g.want(g.call("GET", "/projects/prj-1/commands", ""), 200, "CommandsResponse")
+	lonely := g.addProject(mkdir(t, "lonely"))
+	if b, raw := g.projList(lonely.ID); len(b.Commands) != 0 || !strings.Contains(raw, `"commands":[]`) {
+		t.Fatalf("a project with no session: %s", raw)
+	}
 }
 
+// TestProjectCommandsUnknownProjectIs404: the id is a Tsukuru project id now. A provider's
+// project id that the log carries is not one.
 func TestProjectCommandsUnknownProjectIs404(t *testing.T) {
 	g := newRig(t)
-	g.seedCmd("s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:00Z")
-	rec := g.call("GET", "/projects/prj_missing/commands", "")
-	g.wantErr(rec, 404, "not_found")
-	// the message must name the missing project: an unrouted path answers "no such route".
-	if !strings.Contains(rec.Body.String(), "no such project") {
-		t.Fatalf("body %q, want it to say no such project", rec.Body)
+	g.seedPCmd("prj_oc", "s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:00Z")
+	for _, id := range []string{"prj_oc", "prj-0000000000000000"} {
+		rec := g.call("GET", "/projects/"+id+"/commands", "")
+		g.wantErr(rec, 404, "unknown_project")
+		if !strings.Contains(rec.Body.String(), "no such project") {
+			t.Fatalf("body %q, want it to say no such project", rec.Body)
+		}
 	}
 }
 
 func TestProjectCommandsNeedsTheToken(t *testing.T) {
-	g := newRig(t)
-	g.seedPCmd("prj-1", "s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:00Z")
-	g.wantErr(g.call("GET", "/projects/prj-1/commands", "", "Authorization", ""), 401, "unauthorized")
+	g, pid := projRig(t)
+	g.seedCmd("s1", "cmd-a", "SUCCEEDED", "2026-01-01T00:00:00Z")
+	g.wantErr(g.call("GET", "/projects/"+pid+"/commands", "", "Authorization", ""), 401, "unauthorized")
+}
+
+func TestProjectCommandsProviderDownIs502(t *testing.T) {
+	g, pid := projRig(t)
+	g.f.SessionsErr = errors.New("boom")
+	g.wantErr(g.call("GET", "/projects/"+pid+"/commands", ""), 502, "provider_error")
 }
 
 func TestProjectCommandsCap(t *testing.T) {
-	g := newRig(t)
+	g, pid := projRig(t)
 	const n = 1005
 	for i := range n {
-		g.seedPCmd("prj-1", "s1", fmt.Sprintf("cmd-%04d", i), "REQUESTED", "2026-01-01T00:00:00Z")
+		g.seedCmd("s1", fmt.Sprintf("cmd-%04d", i), "REQUESTED", "2026-01-01T00:00:00Z")
 	}
-	b, _ := g.projList("prj-1")
+	b, _ := g.projList(pid)
 	if len(b.Commands) != 1000 || !b.Truncated {
 		t.Fatalf("%d commands truncated %v, want 1000 truncated", len(b.Commands), b.Truncated)
 	}

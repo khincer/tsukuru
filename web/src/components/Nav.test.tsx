@@ -13,18 +13,26 @@ const current = (route: Route) => {
     .map((a) => [a.textContent, a.getAttribute('aria-current')])
 }
 
-it('lists Projects, Approvals, Activity then Settings as anchors and no placeholder item', () => {
+it('lists Projects then Approvals as anchors: Activity is gone, Settings lives in the bar', () => {
   render(<Nav route={{ name: 'projects' }} pending={0} />)
   const all = links()
   expect(all.map((a) => [a.tagName, a.textContent, a.getAttribute('href')])).toEqual([
     ['A', 'Projects', '#/'],
     ['A', 'Approvals', '#/approvals'],
-    ['A', 'Activity', '#/activity'],
-    ['A', 'Settings', '#/settings'],
   ])
-  for (const absent of ['Agents', 'Usage']) {
+  for (const absent of ['Agents', 'Usage', 'Activity', 'Settings']) {
     expect(screen.queryByText(absent)).toBeNull()
   }
+})
+
+it('every item carries a hidden line icon, so the accessible name is the word alone', () => {
+  render(<Nav route={{ name: 'projects' }} pending={2} />)
+  for (const a of links()) {
+    const svg = a.querySelector('svg')
+    expect(svg).not.toBeNull()
+    expect(svg).toHaveAttribute('aria-hidden', 'true')
+  }
+  expect(screen.getByRole('link', { name: 'Approvals (2)' })).toBeInTheDocument()
 })
 
 it('receives focus in DOM order with Tab', async () => {
@@ -34,24 +42,19 @@ it('receives focus in DOM order with Tab', async () => {
   expect(screen.getByRole('link', { name: 'Projects' })).toHaveFocus()
   await u.tab()
   expect(screen.getByRole('link', { name: 'Approvals' })).toHaveFocus()
-  await u.tab()
-  expect(screen.getByRole('link', { name: 'Activity' })).toHaveFocus()
-  await u.tab()
-  expect(screen.getByRole('link', { name: 'Settings' })).toHaveFocus()
 })
 
 it('marks only the current item with aria-current=page', () => {
   expect(current({ name: 'approvals' })).toEqual([['Approvals', 'page']])
   cleanup()
-  expect(current({ name: 'activity' })).toEqual([['Activity', 'page']])
-  cleanup()
-  expect(current({ name: 'settings' })).toEqual([['Settings', 'page']])
+  expect(current({ name: 'settings' })).toEqual([])
 })
 
-it('marks Projects for the projects, project and session routes', () => {
+it('marks Projects for the projects, project, add and session routes', () => {
   for (const route of [
     { name: 'projects' },
     { name: 'project', id: 'p1' },
+    { name: 'add' },
     { name: 'session', id: 's1' },
   ] satisfies Route[]) {
     expect(current(route)).toEqual([['Projects', 'page']])

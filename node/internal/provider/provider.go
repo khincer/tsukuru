@@ -110,7 +110,7 @@ type Usage struct {
 // the destructive recovery rule. QueuedPrompts is final once Connect has returned (a
 // version probe may set it); before that it holds the adapter's construction default.
 type Capabilities struct {
-	// StartSession: a new session can be created.
+	// StartSession: CreateSession can create a new session in a folder.
 	StartSession bool `json:"start_session"`
 	// AlwaysReply: a reply other than once|reject is accepted.
 	AlwaysReply bool `json:"always_reply"`
@@ -137,6 +137,13 @@ type Provider interface {
 	ReplyPermission(ctx context.Context, sessionID, permissionID string, r Reply) error
 	SendPrompt(ctx context.Context, sessionID, text string) error
 	Abort(ctx context.Context, sessionID string) error
+
+	// CreateSession creates a session working in dir and sends prompt as its first message.
+	// A non-empty id with an error means the session exists but the prompt was not delivered.
+	// Errors are fixed text: never the prompt, the folder or a provider body. A provider
+	// without the StartSession capability returns errors.ErrUnsupported (wrapped).
+	CreateSession(ctx context.Context, dir, prompt string) (sessionID string, err error)
+
 	// Sessions lists the provider's sessions (P0: one project, no scoping).
 	Sessions(ctx context.Context) ([]Session, error)
 

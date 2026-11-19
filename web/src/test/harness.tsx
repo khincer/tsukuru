@@ -1,7 +1,7 @@
 import { act } from '@testing-library/react'
 import { vi } from 'vitest'
 import type { components } from '../api/schema'
-import { answerUsage, json, type Call } from './fetch'
+import { answerSide, answerUsage, json, type Call } from './fetch'
 import { stubWebSocket, type MockWebSocket } from './mockws'
 import { setToken } from '../token/token'
 
@@ -48,6 +48,8 @@ export function stubQueuedFetch(...items: Array<Response | Gate | Error>): Call[
     vi.fn(async (url: string, init: RequestInit = {}) => {
       const usage = answerUsage(url, init)
       if (usage) return usage
+      const side = answerSide(url, init)
+      if (side) return side
       calls.push({
         url,
         method: init.method ?? 'GET',
@@ -83,7 +85,9 @@ export const statusEvent = (seq: number, type: string, sessionId = 's1') =>
 // A row for a snapshot the routing rows need, where the project and the status are the point. Kept
 // apart from the sessionsRes shape in App.test.tsx, which several of its rows pin to s1..sn / p1.
 export const one = (
-  over: Partial<Record<'id' | 'project_id' | 'directory' | 'title' | 'status', string>> = {},
+  over: Partial<Record<'id' | 'project_id' | 'directory' | 'title' | 'status' | 'provider', string>> & {
+    project?: string | null
+  } = {},
 ): Session => ({
   id: 's1',
   project_id: 'p1',
@@ -91,19 +95,22 @@ export const one = (
   title: 'i18n work',
   updated: 0,
   provider: 'fake',
+  // the Tsukuru project the Node put it in: the side channel's default project p1
+  project: 'p1',
   ...over,
   // the fixture takes plain strings so the call sites read as data; the schema is a narrower union
   status: (over.status ?? 'idle') as Session['status'],
 })
 export const snap = (asOf: number, rows: ReturnType<typeof one>[]) => json(200, { as_of_seq: asOf, sessions: rows })
 
-export const approvalsFor = (asOf: number, sessionId: string, n: number) =>
+export const approvalsFor = (asOf: number, sessionId: string, n: number, project: string | null = 'p1') =>
   json(200, {
     as_of_seq: asOf,
     approvals: Array.from({ length: n }, (_, i) => ({
       permission_id: `per_${i}`,
       session_id: sessionId,
       asked_seq: 1,
+      project,
     })),
   })
 

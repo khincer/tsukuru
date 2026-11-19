@@ -1,77 +1,63 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo } from "react";
 import { FlatList, Pressable, StyleSheet, Text, View } from "react-native";
 
-import { ApiError, type Reply } from "../../api/client";
 import type { components } from "../../api/schema";
 import { ApprovalCard } from "../../approvals/ApprovalCard";
-import { replyNote, SENT_TEXT, type ReplyNote } from "../../approvals/describeApproval";
 import { useInbox } from "../../approvals/InboxProvider";
+import { useReplies } from "../../approvals/useReplies";
 import { useSession } from "../../session/SessionProvider";
 
 type Approval = components["schemas"]["Approval"];
-
-// Fixed texts only: nothing the Node or the provider wrote is shown as a failure reason.
-const CONFLICT = "This request changed before your answer arrived. The list was refreshed.";
-const NETWORK = "Could not reach the Node. Try again.";
-const GENERIC = "The reply could not be sent.";
-
-function failure(e: unknown): ReplyNote {
-  const text = e instanceof ApiError ? (e.status === 409 ? CONFLICT : e.status === 0 ? NETWORK : GENERIC) : GENERIC;
-  return { tone: "error", text };
-}
+const OTHER = "Other folders";
 
 type Row =
+  | { kind: "group"; key: string; title: string }
   | { kind: "header"; key: string; title: string; directory: string | null }
   | { kind: "card"; key: string; approval: Approval };
 
 export default function Approvals() {
   const { state } = useSession();
-  const { approvals, sessions, loaded, loadFailed, settled, refetch } = useInbox();
+  const { approvals, sessions, projects, loaded, loadFailed, settled, refetch } = useInbox();
   const client = state.status === "paired" ? state.client : null;
 
-  // the rows being answered: a ref gates a second press now, the state paints the lock
-  const locked = useRef(new Set<string>());
-  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
-  const [notes, setNotes] = useState<Record<string, ReplyNote>>({});
+  const { busy, onReply, shown } = useReplies(client, refetch, settled);
 
-  const onReply = useCallback(
-    async (permissionId: string, reply: Reply) => {
-      if (!client || locked.current.has(permissionId)) return;
-      locked.current.add(permissionId);
-      setBusy(new Set(locked.current));
-      setNotes(({ [permissionId]: _gone, ...rest }) => rest);
-      let note: ReplyNote;
-      try {
-        const res = await client.reply(permissionId, reply);
-        note = replyNote(res.state, res.reason);
-      } catch (e) {
-        note = failure(e);
-      }
-      setNotes((n) => ({ ...n, [permissionId]: note }));
-      locked.current.delete(permissionId);
-      setBusy(new Set(locked.current));
-      refetch(); // the list is only true after a fresh snapshot, whatever the answer was
-    },
-    [client, refetch],
-  );
-
+  // One group per held project with a pending approval, in the Node's project order, then "Other
+  // folders" for Approval.project null or a project this device does not hold: no approval is ever
+  // left without a card. Inside a group, one heading per session (its id while it is not loaded).
   const rows = useMemo(() => {
-    const bySession = new Map<string, Approval[]>();
-    for (const a of approvals) bySession.set(a.session_id, [...(bySession.get(a.session_id) ?? []), a]);
+    const held = new Set(projects.map((p) => p.id));
+    const groups = new Map<string, Approval[]>();
+    for (const a of approvals) {
+      const g = a.project !== null && held.has(a.project) ? a.project : OTHER;
+      groups.set(g, [...(groups.get(g) ?? []), a]);
+    }
+    const order = [...projects.map((p) => [p.id, p.name] as const), [OTHER, OTHER] as const];
     const out: Row[] = [];
-    for (const [sid, group] of bySession) {
-      const s = sessions.find((x) => x.id === sid);
-      out.push({ kind: "header", key: `h:${sid}`, title: s?.title || sid, directory: s?.directory ?? null });
-      for (const approval of group) out.push({ kind: "card", key: approval.permission_id, approval });
+    for (const [gid, title] of order) {
+      const asks = groups.get(gid);
+      if (!asks) continue;
+      out.push({ kind: "group", key: `g:${gid}`, title });
+      const bySession = new Map<string, Approval[]>();
+      for (const a of asks) bySession.set(a.session_id, [...(bySession.get(a.session_id) ?? []), a]);
+      for (const [sid, group] of bySession) {
+        const s = sessions.find((x) => x.id === sid);
+        out.push({ kind: "header", key: `h:${gid}:${sid}`, title: s?.title || sid, directory: s?.directory ?? null });
+        for (const approval of group) out.push({ kind: "card", key: approval.permission_id, approval });
+      }
     }
     return out;
-  }, [approvals, sessions]);
-
-  const shown = Object.entries(notes).filter(([id, n]) => !(n.text === SENT_TEXT && settled.has(id)));
+  }, [approvals, sessions, projects]);
 
   const renderItem = useCallback(
     ({ item }: { item: Row }) =>
-      item.kind === "header" ? (
+      item.kind === "group" ? (
+        <View style={styles.group} testID="project-group">
+          <Text accessibilityRole="header" style={styles.groupTitle}>
+            {item.title}
+          </Text>
+        </View>
+      ) : item.kind === "header" ? (
         <View style={styles.header}>
           <Text style={styles.title}>{item.title}</Text>
           {item.directory ? <Text style={styles.small}>{item.directory}</Text> : null}
@@ -115,6 +101,8 @@ export default function Approvals() {
 }
 
 const styles = StyleSheet.create({
+  group: { paddingHorizontal: 16, paddingTop: 24 },
+  groupTitle: { fontSize: 18, fontWeight: "700" },
   header: { paddingHorizontal: 16, paddingTop: 16, paddingBottom: 8 },
   title: { fontWeight: "700" },
   small: { fontSize: 12 },
