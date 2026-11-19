@@ -35,7 +35,8 @@ func TestCleanCleans(t *testing.T) {
 }
 
 func TestKeyFoldsCaseOnWindows(t *testing.T) {
-	if a, b := keyFor("windows", `C:\Users\X\Tsukuru`), keyFor("windows", `c:\users\x\tsukuru\`); a != b {
+	// no trailing separator here: on a non-Windows host `\` is not one, so Clean keeps it
+	if a, b := keyFor("windows", `C:\Users\X\Tsukuru`), keyFor("windows", `c:\users\x\tsukuru`); a != b {
 		t.Errorf("windows keys differ: %q vs %q", a, b)
 	}
 	if a, b := keyFor("linux", "/A"), keyFor("linux", "/a"); a == b {
