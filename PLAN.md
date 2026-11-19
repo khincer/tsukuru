@@ -1,7 +1,6 @@
 # Tsukuru — plan and status
 
-Last reviewed: 2026-11-01 against `origin/main` (`8062a27`) plus the local `feat/p3-followups`
-branch.
+Last reviewed: 2026-11-19 against `origin/main` (`b10389c`) plus `feat/projects` (53 commits ahead).
 Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 [design.md](design.md). SDD artifacts live in Engram under `sdd/{change}/…` (see
 "Where the records are" at the end).
@@ -10,10 +9,11 @@ Working conventions live in [AGENTS.md](AGENTS.md); the visual language in
 
 | Check | State |
 |---|---|
-| `origin/main` | `8062a27`, PRs #1–#100 merged |
-| CI (`go-ubuntu`, `go-windows`, `web`, `desktop-windows`) | green on PR #100 |
-| Go tests (`go test -count=1 ./...`, 14 Node packages, 6 desktop packages) | pass |
-| Web tests (Vitest, 514 tests) | pass |
+| `origin/main` | `b10389c` |
+| CI (`go-ubuntu`, `go-windows`, `web`, `mobile`, `desktop-windows`) | runs on the `feat/projects` PR |
+| Go tests (`go test -count=1 ./...`, 17 Node packages, 6 desktop packages) | pass locally (2026-11-19) |
+| Web tests (Vitest, 603 tests) | pass locally |
+| Mobile tests (jest-expo, 201 tests) | pass locally; one `approvals.test.tsx` failure seen once under load, not reproduced |
 | Typegen drift (`npm run gen:types`) | none |
 | Remote | `github.com/khincer/tsukuru` |
 
@@ -482,7 +482,7 @@ A direct change, no SDD record. Each commit is green on its own.
   socket closes 1008 and the probe 401s) no longer shows "Node restarted": `signOutNow` claims the
   sign-out before the revoke goes out and sets the final message after it.
 
-### Projects and multiple providers — `feat/projects` (local branch, not pushed)
+### Projects and multiple providers — `feat/projects` (pushed 2026-11-19, PR to `main`)
 
 Spec `docs/superpowers/specs/2026-11-02-projects-multi-provider-design.md`; one plan per slice under
 `docs/superpowers/plans/` (2026-11-02 and 2026-11-09-*), each with its own deviations.
@@ -493,6 +493,16 @@ Spec `docs/superpowers/specs/2026-11-02-projects-multi-provider-design.md`; one 
   - Deviation (user-approved in the spec): the primary navigation is Projects, Approvals, Settings.
     The Activity tab and its route are removed (`#/activity` lands on Projects); the activity lives
     on as each project's Recent activity cell. `design.md` §8 is updated in the same change.
+- Web, after slice 6 (direct changes, no plan): the session screen opens on the transcript as a
+  chat, with a pinned header, a docked prompt box (icon send and abort) and the session's changes in
+  a right sidebar sized as a share of the width; the commands section is gone. Project header
+  actions, Settings and sign-out are icon buttons in the top bar; the repository opens from a
+  header button.
+- Node fixes: `git`, `gh` and `claude` start without a console window; Claude sessions are titled
+  by their chosen or generated name.
+- Slice 7 (mobile, `2026-11-09-mobile-projects.md`): the projects list is the home, the project
+  screen, starting a session from a project, and the approvals inbox grouped by project. The app now
+  targets Android only. Open: the plan's Task 7 (README pass and its Deviations section).
 
 ### Repository
 
