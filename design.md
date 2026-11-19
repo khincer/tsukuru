@@ -233,8 +233,8 @@ It is wrong wherever one thing outranks the rest:
 * the **session screen** — the approval outranks the chronicle, so it does not get a turn in the
   grid. See §12.
 * the **chronicle** — an hour of activity is a run of lines, not a set of cells. See §14.
-* the **project overview** — when the agents worked and waited is one picture over time, so it is a
-  thread of lanes and a chronicle, not a grid of cells. See §9.
+* the **project overview and the home** — when the agents worked and waited is one picture over
+  time, so each is a thread of lanes and a chronicle, not a grid of cells. See §9.
 * the **token gate** — one field, one column, never a grid.
 
 Refusing bento where it would flatten a decision is what keeps the system honest. A design language
@@ -384,6 +384,12 @@ the last commit. Repository facts that are looked up rather than watched stay be
 
 On one column the rail's waiting region comes first, then the lanes, the chronicle, the working tree
 and the last commit (§20.1).
+
+The home is the same thread one level up. One lane per registered project — the union of its
+sessions, waiting projects first, then working ones, then the rest by latest activity — and each lane
+opens its project. The chronicle runs across projects, each row naming its project. The rail answers
+the first two waiting approvals in place and links the inbox for the rest, then lists the agents
+working now and for how long.
 
 ## 10. Agent Cards
 

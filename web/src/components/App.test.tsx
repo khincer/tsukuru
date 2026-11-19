@@ -823,18 +823,19 @@ it('S8: the handshake probe carries the from_seq captured when it was issued', a
 const projectLinks = () => document.querySelectorAll('a[href^="#/projects/"]')
 const onProject = () => history.replaceState(null, '', '/#/projects/p1')
 
-it('the home is the projects the Node registered, each a cell linking to its project', async () => {
+it('the home is the projects the Node registered, each a lane linking to its project', async () => {
   boot(snap(0, [one()]), approvalsRes(0))
   const u = userEvent.setup()
   render(<App />)
 
-  const cell = await screen.findByRole('region', { name: 'p1' })
-  expect(within(cell).getByRole('link', { name: 'p1' })).toHaveAttribute('href', '#/projects/p1')
+  const lanes = await screen.findByRole('region', { name: 'Across your projects, last 2 hours' })
+  const lane = within(lanes).getByRole('link', { name: /^p1/ })
+  expect(lane).toHaveAttribute('href', '#/projects/p1')
   expect(screen.getByRole('heading', { level: 2, name: 'Projects' })).toBeInTheDocument()
   // the home names projects; it does not list a quiet project's sessions
   expect(screen.queryByText('i18n work')).toBeNull()
 
-  await u.click(within(cell).getByRole('link', { name: 'p1' }))
+  await u.click(lane)
 
   expect(await screen.findByText('i18n work')).toBeInTheDocument()
 })
@@ -875,10 +876,10 @@ it('shows Loading until the sessions snapshot lands, never an empty state', asyn
   render(<App />)
 
   expect(screen.getByText('Loading')).toBeInTheDocument()
-  expect(screen.queryByRole('region', { name: 'p1' })).toBeNull()
+  expect(screen.queryByRole('link', { name: /^p1/ })).toBeNull()
 
   await openGate(() => sessionsGate.open({ as_of_seq: 0, sessions: [] }))
-  expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
+  expect(await screen.findByRole('link', { name: /^p1/ })).toBeInTheDocument()
 })
 
 it('shows Loading until the project list lands too', async () => {
@@ -891,7 +892,7 @@ it('shows Loading until the project list lands too', async () => {
   expect(screen.getByText('Loading')).toBeInTheDocument()
 
   await openGate(() => projectsGate.open({ as_of_seq: 0, projects: [SIDE_PROJECT] }))
-  expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
+  expect(await screen.findByRole('link', { name: /^p1/ })).toBeInTheDocument()
 })
 
 it('a failed project read says why and Retry reads it again', async () => {
@@ -903,7 +904,7 @@ it('a failed project read says why and Retry reads it again', async () => {
   expect(await screen.findByRole('alert')).toHaveTextContent('The agent provider is unavailable — provider down')
   await u.click(screen.getByRole('button', { name: 'Retry' }))
 
-  expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
+  expect(await screen.findByRole('link', { name: /^p1/ })).toBeInTheDocument()
   expect(sideCalls.filter((c) => c.url === '/api/v1/projects')).toHaveLength(2)
 })
 it('removing a project goes home and re-reads the projects, the sessions and the approvals', async () => {

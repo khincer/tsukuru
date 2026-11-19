@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { ago, askedAt, NOW, promptAt, repliedAt, statusAt, stepAt } from '../test/events'
-import { duration, hourMarks, laneOf, laneSentence, merge, place, total, WINDOW } from './lanes'
+import { duration, hourMarks, laneOf, laneSentence, merge, place, total, unionLanes, WINDOW } from './lanes'
 
 const t = (min: number) => Date.parse(ago(min))
 const opts = (over: Partial<{ busyNow: boolean; pending: Set<string> }> = {}) => ({
@@ -96,6 +96,22 @@ it('merge joins overlapping and touching spans; total sums what is left', () => 
     { start: 30, end: 50 },
   ])
   expect(total(spans)).toBe(35)
+})
+
+it('a project lane is the union of its sessions: busy if any is, waits on top, every prompt', () => {
+  const a = laneOf([statusAt(1, 60, 'busy'), statusAt(2, 40, 'idle'), promptAt(3, 61, 'a')], 's1', opts())
+  const b = laneOf(
+    [statusAt(4, 50, 'busy', 's2'), askedAt(5, 20, 'p', {}, 's2'), promptAt(6, 51, 'b', 's2')],
+    's2',
+    opts({ busyNow: true, pending: new Set(['p']) }),
+  )
+  const u = unionLanes([a, b])
+  expect(u.busy).toEqual([{ start: t(60), end: NOW }])
+  expect(u.waiting).toEqual([{ start: t(20), end: NOW }])
+  expect(u.prompts).toEqual([t(61), t(51)])
+  expect(u.busySince).toBe(t(50))
+  expect(u.idleSince).toBe(t(40))
+  expect(unionLanes([])).toEqual({ busy: [], waiting: [], prompts: [] })
 })
 
 it('place turns a span into left and width percentages of the window', () => {

@@ -120,6 +120,21 @@ export function merge(spans: Span[]): Span[] {
 
 export const total = (spans: Span[]): number => spans.reduce((n, s) => n + (s.end - s.start), 0)
 
+// A project's lane (the home): busy while any member is busy, waiting while any member waits, every
+// member's prompts.
+export function unionLanes(lanes: Lane[]): Lane {
+  const union: Lane = {
+    busy: merge(lanes.flatMap((l) => l.busy)),
+    waiting: merge(lanes.flatMap((l) => l.waiting)),
+    prompts: lanes.flatMap((l) => l.prompts).sort((a, b) => a - b),
+  }
+  const since = lanes.flatMap((l) => (l.busySince === undefined ? [] : [l.busySince]))
+  const idle = lanes.flatMap((l) => (l.idleSince === undefined ? [] : [l.idleSince]))
+  if (since.length) union.busySince = Math.min(...since)
+  if (idle.length) union.idleSince = Math.max(...idle)
+  return union
+}
+
 const pct = (n: number): number => Math.round(n * 1000) / 1000
 
 /** Where a time sits on the track, as a percentage from its left edge. */

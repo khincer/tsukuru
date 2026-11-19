@@ -1505,6 +1505,7 @@ body {
   color: inherit;
   font: inherit;
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
   transition: background-color 180ms ease;
 }
@@ -1911,6 +1912,65 @@ body {
   gap: 8px;
   margin: 0;
   font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+/* The home: a lane is a project, named in weight; the rail lists the agents working now. */
+.lane-title--project {
+  font-weight: 600;
+}
+
+.lane-empty {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.working-now {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.working-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+
+.working-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 44px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  color: inherit;
+  text-decoration: none;
+}
+
+.working-row:hover .working-title {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.working-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.working-for {
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.working-title {
+  font-size: 14px;
   overflow-wrap: anywhere;
 }
 

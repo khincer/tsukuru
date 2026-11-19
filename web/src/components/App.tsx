@@ -364,7 +364,14 @@ function Screens({
       // With no project yet the app opens on the welcome screen: it is the same Add project screen.
       if (projects.length === 0) return <AddProject first onAdded={onAdded} />
       return (
-        <ProjectsHome projects={projects} sessions={state.sessions} status={state.status} approvals={state.approvals} />
+        <ProjectsHome
+          projects={projects}
+          sessions={state.sessions}
+          status={state.status}
+          approvals={state.approvals}
+          events={state.events}
+          refetch={refetch}
+        />
       )
     case 'project': {
       const found = projects.find((p) => p.id === route.id)
