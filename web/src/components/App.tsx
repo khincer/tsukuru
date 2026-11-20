@@ -4,7 +4,6 @@ import type { components } from '../api/schema'
 import { coalesce } from '../state/coalesce'
 import { initialState, isReset, needsApprovals, reducer, type State } from '../state/reducer'
 import { projectHref, useRoute, sessionHref, type Route } from '../route'
-import { commandTraces } from '../state/trace'
 import { useEventStream } from '../stream/useEventStream'
 import { getToken, isSessionOnly, subscribe } from '../token/token'
 import { ProjectScreen, type Project } from './ProjectScreens'
@@ -14,7 +13,7 @@ import { SettingsIcon, SignOutIcon } from './icons'
 import { ApprovalsScreen } from './ApprovalsScreen'
 import { Nav } from './Nav'
 import { SettingsScreen } from './SettingsScreen'
-import { CommandTrace, SessionScreen } from './SessionScreen'
+import { SessionScreen } from './SessionScreen'
 import { connect, RESTARTED, SESSION_ONLY, signOut } from './session'
 import { TokenPrompt } from './TokenPrompt'
 import { errorText, NotFound, pillText } from './ui'
@@ -346,22 +345,6 @@ function Screens({
     name: p.name,
     sessions: state.sessions.filter((s) => s.project === p.id),
   })
-  // A project is its held sessions, so its commands are the ones of those sessions: the envelope
-  // project_id is optional and often empty.
-  const commands = (p: Project) => (
-    <>
-      <h3 className="trace-head">Commands</h3>
-      <CommandTrace
-        rows={commandTraces(state.events, new Set(p.sessions.map((s) => s.id)))}
-        source={(t) => (
-          <a className="link" href={sessionHref(t.sessionId)}>
-            {p.sessions.find((s) => s.id === t.sessionId)?.title || t.sessionId}
-          </a>
-        )}
-      />
-    </>
-  )
-
   switch (route.name) {
     case 'notfound':
       return <NotFound />
@@ -381,7 +364,14 @@ function Screens({
       // With no project yet the app opens on the welcome screen: it is the same Add project screen.
       if (projects.length === 0) return <AddProject first onAdded={onAdded} />
       return (
-        <ProjectsHome projects={projects} sessions={state.sessions} status={state.status} approvals={state.approvals} />
+        <ProjectsHome
+          projects={projects}
+          sessions={state.sessions}
+          status={state.status}
+          approvals={state.approvals}
+          events={state.events}
+          refetch={refetch}
+        />
       )
     case 'project': {
       const found = projects.find((p) => p.id === route.id)
@@ -402,9 +392,7 @@ function Screens({
             onProjects()
           }}
           onStarted={onStarted}
-        >
-          {commands(project)}
-        </ProjectScreen>
+        />
       )
     }
     case 'session': {

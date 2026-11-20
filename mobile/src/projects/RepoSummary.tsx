@@ -28,7 +28,10 @@ export function repoLines(r: Repo, now = Date.now()): { main: string[]; byline: 
   return { main, byline, small: small.length ? small.join(" · ") : null };
 }
 
-export function RepoSummary({ client, projectId }: { client: Client; projectId: string }) {
+export type RepoRead = Read;
+
+// One read per project screen: the header shows the branch and the summary at the bottom the rest.
+export function useRepo(client: Client, projectId: string): { read: Read; retry: () => void } {
   const [read, setRead] = useState<Read>({ kind: "loading" });
   const load = useCallback(() => {
     let live = true;
@@ -43,7 +46,10 @@ export function RepoSummary({ client, projectId }: { client: Client; projectId: 
   }, [client, projectId]);
   const [attempt, setAttempt] = useState(0);
   useEffect(load, [load, attempt]);
+  return { read, retry: useCallback(() => setAttempt((a) => a + 1), []) };
+}
 
+export function RepoSummary({ read, onRetry }: { read: Read; onRetry: () => void }) {
   return (
     <View style={styles.box}>
       <Text accessibilityRole="header" style={styles.title}>
@@ -53,7 +59,7 @@ export function RepoSummary({ client, projectId }: { client: Client; projectId: 
       {read.kind === "failed" ? (
         <View>
           <Text>Could not read the repository.</Text>
-          <Pressable accessibilityRole="button" onPress={() => setAttempt((a) => a + 1)}>
+          <Pressable accessibilityRole="button" onPress={onRetry} style={styles.retry}>
             <Text style={styles.title}>Retry</Text>
           </Pressable>
         </View>
@@ -81,4 +87,5 @@ const styles = StyleSheet.create({
   box: { padding: 16, gap: 4 },
   title: { fontWeight: "700" },
   small: { fontSize: 12 },
+  retry: { minHeight: 44, justifyContent: "center" },
 });

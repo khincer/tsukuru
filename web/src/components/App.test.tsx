@@ -823,18 +823,19 @@ it('S8: the handshake probe carries the from_seq captured when it was issued', a
 const projectLinks = () => document.querySelectorAll('a[href^="#/projects/"]')
 const onProject = () => history.replaceState(null, '', '/#/projects/p1')
 
-it('the home is the projects the Node registered, each a cell linking to its project', async () => {
+it('the home is the projects the Node registered, each a lane linking to its project', async () => {
   boot(snap(0, [one()]), approvalsRes(0))
   const u = userEvent.setup()
   render(<App />)
 
-  const cell = await screen.findByRole('region', { name: 'p1' })
-  expect(within(cell).getByRole('link', { name: 'p1' })).toHaveAttribute('href', '#/projects/p1')
+  const lanes = await screen.findByRole('region', { name: 'Across your projects, last 2 hours' })
+  const lane = within(lanes).getByRole('link', { name: /^p1/ })
+  expect(lane).toHaveAttribute('href', '#/projects/p1')
   expect(screen.getByRole('heading', { level: 2, name: 'Projects' })).toBeInTheDocument()
   // the home names projects; it does not list a quiet project's sessions
   expect(screen.queryByText('i18n work')).toBeNull()
 
-  await u.click(within(cell).getByRole('link', { name: 'p1' }))
+  await u.click(lane)
 
   expect(await screen.findByText('i18n work')).toBeInTheDocument()
 })
@@ -875,10 +876,10 @@ it('shows Loading until the sessions snapshot lands, never an empty state', asyn
   render(<App />)
 
   expect(screen.getByText('Loading')).toBeInTheDocument()
-  expect(screen.queryByRole('region', { name: 'p1' })).toBeNull()
+  expect(screen.queryByRole('link', { name: /^p1/ })).toBeNull()
 
   await openGate(() => sessionsGate.open({ as_of_seq: 0, sessions: [] }))
-  expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
+  expect(await screen.findByRole('link', { name: /^p1/ })).toBeInTheDocument()
 })
 
 it('shows Loading until the project list lands too', async () => {
@@ -891,7 +892,7 @@ it('shows Loading until the project list lands too', async () => {
   expect(screen.getByText('Loading')).toBeInTheDocument()
 
   await openGate(() => projectsGate.open({ as_of_seq: 0, projects: [SIDE_PROJECT] }))
-  expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
+  expect(await screen.findByRole('link', { name: /^p1/ })).toBeInTheDocument()
 })
 
 it('a failed project read says why and Retry reads it again', async () => {
@@ -903,7 +904,7 @@ it('a failed project read says why and Retry reads it again', async () => {
   expect(await screen.findByRole('alert')).toHaveTextContent('The agent provider is unavailable — provider down')
   await u.click(screen.getByRole('button', { name: 'Retry' }))
 
-  expect(await screen.findByRole('region', { name: 'p1' })).toBeInTheDocument()
+  expect(await screen.findByRole('link', { name: /^p1/ })).toBeInTheDocument()
   expect(sideCalls.filter((c) => c.url === '/api/v1/projects')).toHaveLength(2)
 })
 it('removing a project goes home and re-reads the projects, the sessions and the approvals', async () => {
@@ -991,9 +992,19 @@ it('a busy session shows the working glyph and the count from the snapshot', asy
   onProject()
   render(<App />)
 
-  expect(await screen.findByText('busy')).toBeInTheDocument()
-  expect(screen.getByText('●')).toBeInTheDocument()
-  expect(screen.getByText('2 pending')).toBeInTheDocument()
+  // a busy session with a pending approval is waiting, not working: the header counts it once
+  expect(await screen.findByText('◐ Waiting', { selector: '.lane-state' })).toBeInTheDocument()
+  expect(screen.getByText('1 session · 1 waiting · 0 working')).toBeInTheDocument()
+  const waiting = screen.getByRole('region', { name: 'Waiting for you' })
+  expect(within(waiting).getAllByRole('button', { name: 'Approve' })).toHaveLength(2)
+})
+
+it('a busy session shows the working glyph on its lane', async () => {
+  boot(snap(0, [one({ status: 'busy' })]), approvalsRes(0))
+  onProject()
+  render(<App />)
+
+  expect(await screen.findByText('● Working', { selector: '.lane-state' })).toBeInTheDocument()
 })
 
 it('the count follows the snapshot, not the asked event', async () => {
@@ -1006,32 +1017,33 @@ it('the count follows the snapshot, not the asked event', async () => {
   onProject()
   render(<App />)
   await screen.findByText('i18n work')
-  expect(screen.queryByText(/pending/)).toBeNull()
+  expect(screen.getByText('Nothing is waiting.')).toBeInTheDocument()
 
   await fold(lastSocket(sockets), asked(1))
 
   // the event is folded but its refetch has not landed: deriving the count here would show 1
-  expect(screen.queryByText(/pending/)).toBeNull()
+  expect(screen.queryByRole('region', { name: 'Waiting for you' })).toBeNull()
+  expect(screen.queryByText('◐ Waiting')).toBeNull()
   expect(calls).toHaveLength(3)
 
   const pending = { permission_id: 'per_1', session_id: 's1', asked_seq: 1, project: 'p1' }
   await openGate(() => refetch.open({ as_of_seq: 1, approvals: [pending] }))
 
-  expect(await screen.findByText('1 pending')).toBeInTheDocument()
+  expect(await screen.findByRole('region', { name: 'Waiting for you' })).toBeInTheDocument()
+  expect(screen.getByText('One is waiting now.')).toBeInTheDocument()
 })
 
 it('the badge flips to idle from a stream event, with no reload', async () => {
   const { calls, sockets } = boot(snap(0, [one({ status: 'busy' })]), approvalsRes(0))
   onProject()
   render(<App />)
-  expect(await screen.findByText('busy')).toBeInTheDocument()
+  expect(await screen.findByText('● Working', { selector: '.lane-state' })).toBeInTheDocument()
   const before = calls.length
 
   await fold(lastSocket(sockets), statusEvent(1, 'idle'))
 
-  expect(screen.getByText('idle')).toBeInTheDocument()
-  expect(screen.getByText('○')).toBeInTheDocument()
-  expect(screen.queryByText('busy')).toBeNull()
+  expect(screen.getByText('○ Idle', { selector: '.lane-state' })).toBeInTheDocument()
+  expect(screen.queryByText('● Working')).toBeNull()
   expect(calls).toHaveLength(before)
 })
 
@@ -1040,8 +1052,8 @@ it('a session with no status seen shows the unknown badge, with no glyph', async
   onProject()
   render(<App />)
 
-  expect(await screen.findByText('unknown')).toBeInTheDocument()
-  expect(document.querySelector('.glyph')?.textContent).toBe('')
+  const word = await screen.findByText('Status unknown', { selector: '.lane-state' })
+  expect(word.textContent).not.toMatch(/[●○◐]/)
 })
 
 it('percent-encodes a session link', async () => {
@@ -1050,8 +1062,8 @@ it('percent-encodes a session link', async () => {
   onProject()
   render(<App />)
 
-  await screen.findByText('spaced out')
-  const href = document.querySelector('a[href^="#/sessions/"]')?.getAttribute('href') ?? ''
+  await userEvent.click(await screen.findByText('spaced out'))
+  const href = screen.getByRole('link', { name: 'Open the session' }).getAttribute('href') ?? ''
   expect(href).toBe('#/sessions/C%3A%2FUsers%2Fme%2Fproj%20a')
   expect(parseRoute(href)).toEqual({ name: 'session', id })
 })
@@ -1068,7 +1080,7 @@ it('an event for an unknown session id triggers a coalesced sessions refetch', a
 
   await fold(lastSocket(sockets), statusEvent(1, 'idle', 's_new'))
 
-  expect(await screen.findByText('brand new')).toBeInTheDocument()
+  expect(await screen.findByText('brand new', { selector: '.lane-title' })).toBeInTheDocument()
   expect(calls.map((c) => c.url)).toEqual([
     '/api/v1/sessions',
     '/api/v1/approvals?state=pending',
@@ -1227,7 +1239,7 @@ it('an old #/activity bookmark lands on Projects: the Activity tab is gone', asy
   expect(within(nav).getByRole('link', { name: 'Projects' })).toHaveAttribute('aria-current', 'page')
 })
 
-// --- the project command list --------------------------------------------------------
+// --- the project chronicle: one row per command ---------------------------------------
 
 // A command step as the Node streams it. The envelope project_id is whatever the Node had (often
 // nothing), which is why the project screen must not scope by it.
@@ -1251,7 +1263,7 @@ const twoProjects = () => {
   ])
 }
 
-it('a project lists the commands of its held sessions, each linking to its session', async () => {
+it('a project’s chronicle folds the commands of its held sessions into one row each, linking to its session', async () => {
   const { sockets } = boot(twoProjects(), approvalsRes(0), approvalsRes(9), approvalsRes(9), approvalsRes(9))
   history.replaceState(null, '', '/#/projects/p1')
   render(<App />)
@@ -1266,11 +1278,13 @@ it('a project lists the commands of its held sessions, each linking to its sessi
   )
 
   const main = screen.getByRole('main')
-  expect(within(main).getByRole('heading', { level: 3, name: 'Commands' })).toBeInTheDocument()
+  expect(within(main).getByRole('heading', { level: 3, name: 'Chronicle' })).toBeInTheDocument()
+  // newest first, and never one row per transition
   const rows = main.querySelectorAll('li[data-command]')
-  expect([...rows].map((r) => r.getAttribute('data-command'))).toEqual(['cmd-1', 'cmd-2'])
+  expect([...rows].map((r) => r.getAttribute('data-command'))).toEqual(['cmd-2', 'cmd-1'])
   const hrefs = [...rows].map((r) => r.querySelector('a')?.getAttribute('href'))
-  expect(hrefs).toEqual(['#/sessions/s1', '#/sessions/s2'])
+  expect(hrefs).toEqual(['#/sessions/s2', '#/sessions/s1'])
+  expect(within(main).queryByText(/REQUESTED/)).toBeNull()
   expect(main.querySelector('[data-command="cmd-3"]')).toBeNull()
 })
 
@@ -1298,26 +1312,27 @@ it('an envelope project_id naming another project does not move a command out of
   expect(screen.getByRole('main').querySelector('li[data-command="cmd-1"]')).not.toBeNull()
 })
 
-it('a project with no commands shows the empty state under Commands', async () => {
+it('a project with nothing in its chronicle says so, and has no command rows', async () => {
   boot(twoProjects(), approvalsRes(0))
   history.replaceState(null, '', '/#/projects/p2')
   render(<App />)
   await loaded()
 
   const main = screen.getByRole('main')
-  expect(within(main).getByRole('heading', { level: 3, name: 'Commands' })).toBeInTheDocument()
-  expect(within(main).getByText('No commands yet.')).toBeInTheDocument()
+  expect(within(main).getByRole('heading', { level: 3, name: 'Chronicle' })).toBeInTheDocument()
+  expect(within(main).queryByRole('heading', { name: 'Commands' })).toBeNull()
+  expect(within(main).getByText('Nothing has happened yet.')).toBeInTheDocument()
   expect(main.querySelectorAll('li[data-command]')).toHaveLength(0)
 })
 
-it('route focus stays on the project h2, not on the Commands h3', async () => {
+it('route focus stays on the project h2, not on the Chronicle h3', async () => {
   boot(twoProjects(), approvalsRes(0))
   render(<App />)
   await loaded()
 
   await goto('#/projects/p1')
 
-  const h3 = screen.getByRole('heading', { level: 3, name: 'Commands' })
+  const h3 = screen.getByRole('heading', { level: 3, name: 'Chronicle' })
   expect(document.activeElement?.tagName).toBe('H2')
   expect(document.activeElement).toHaveTextContent('p1')
   expect(h3).not.toHaveFocus()
@@ -1330,7 +1345,7 @@ it('command rows add no request beyond the snapshot and approvals reads', async 
   await loaded()
 
   await fold(lastSocket(sockets), step(1, 'cmd-1', 's1', 'REQUESTED'), step(2, 'cmd-1', 's1', 'FAILED'))
-  // the project screen holds the command trace; the session screen shows the same commands in its feed
+  // the project chronicle holds the command row; the session screen shows the same commands in its feed
   expect(screen.getByRole('main').querySelector('li[data-command="cmd-1"]')).not.toBeNull()
   await goto('#/sessions/s1')
 
@@ -1437,8 +1452,8 @@ it('the sessions list never reads usage: the line lives in the session header on
   history.replaceState(null, '', '/#/projects/p1')
   render(<App />)
 
-  expect(await screen.findByText('i18n work')).toBeInTheDocument()
-  expect(screen.getByText('billing work')).toBeInTheDocument()
+  expect(await screen.findByText('i18n work', { selector: '.lane-title' })).toBeInTheDocument()
+  expect(screen.getByText('billing work', { selector: '.lane-title' })).toBeInTheDocument()
   await act(async () => {})
   expect(usageCalls).toHaveLength(0)
 })

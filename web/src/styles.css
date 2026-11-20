@@ -12,8 +12,15 @@
   /* diff tints: muted sage and rust, text stays --text on them (about 13:1); never the only signal */
   --diff-add: #e4ebdc;
   --diff-del: #f2e0d9;
+  /* the lanes' working bar: a neutral, about 4:1 on the surface, so it reads without the accent */
+  --work: #7d7970;
+  /* line counts in ink: sage and rust, both above 4.5:1 on the surface */
+  --add-ink: #4e6b3a;
+  --del-ink: #9a4430;
   --sans: 'Inter', 'Noto Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+  /* design.md 5: the editorial serif, for a page's name and an empty state only; no webfont */
+  --serif: 'Source Serif 4', 'Noto Serif', Georgia, serif;
 }
 
 * {
@@ -458,8 +465,9 @@ body {
 
 .project-title {
   display: flex;
-  align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
   min-width: 0;
 }
 
@@ -1306,6 +1314,716 @@ body {
 .controls .input {
   flex: 1 1 12rem;
   width: auto;
+}
+
+/* --- the thread (design.md 9): the project screen and the home ---------------------------------
+   A main column (the lanes, the large region, then the chronicle) and a rail (what waits on the
+   operator, the working tree, the last commit). The screen itself is the container, so the rail
+   folds under the main column when the content column is narrow, whatever the window is. The DOM
+   order is the one-column order, waiting first (design.md 20.1). */
+.project,
+.home {
+  container-type: inline-size;
+}
+
+.serif {
+  font-family: var(--serif);
+  font-weight: 400;
+}
+
+.thread-title {
+  font-size: 32px;
+  line-height: 1.2;
+}
+
+.crumb {
+  gap: 4px;
+}
+
+.branch-ahead {
+  margin-left: 4px;
+  color: var(--muted);
+}
+
+/* The one filled button on a screen: ink, not the accent, which belongs to the operator's attention. */
+.button--filled {
+  background: var(--text);
+  color: var(--surface);
+  border-color: var(--text);
+  border-radius: 8px;
+}
+
+.button--filled:hover:not(:disabled) {
+  border-color: var(--text);
+  opacity: 0.9;
+}
+
+.thread {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 20rem;
+  grid-template-rows: auto 1fr;
+  gap: 24px 32px;
+  align-items: start;
+}
+
+.thread-main {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  min-width: 0;
+}
+
+.thread-waiting {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* design.md 7.2, 7.3: the one region on the page that may be louder, and only while something waits. */
+.thread-waiting[data-attention] {
+  padding: 16px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.thread-waiting .approvals {
+  gap: 16px;
+}
+
+.thread-waiting .approval {
+  padding: 16px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+}
+
+.thread-waiting .approval-raw {
+  max-height: 12rem;
+  overflow: auto;
+}
+
+.thread-waiting .action,
+.thread-waiting .quiet,
+.thread-rail .quiet {
+  min-height: 44px;
+  border-radius: 8px;
+}
+
+.thread-rail {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-width: 0;
+}
+
+.region {
+  min-width: 0;
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.region-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.quiet-title {
+  margin: 16px 0 4px;
+  font-size: 24px;
+  line-height: 1.3;
+}
+
+.lanes-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 4px 0 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.lanes-now {
+  color: var(--accent);
+}
+
+/* A lane: the label column, then the track. The axis above uses the same two columns. */
+.lane-axis,
+.lane {
+  display: grid;
+  grid-template-columns: 12rem minmax(0, 1fr);
+  gap: 16px;
+  align-items: center;
+}
+
+.lane-axis {
+  color: var(--subtle);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.lane-axis-track {
+  position: relative;
+  height: 16px;
+}
+
+.lane-axis-mark {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.lane-list {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lane-list li + li {
+  border-top: 1px solid var(--border);
+}
+
+.lane {
+  width: calc(100% + 16px);
+  margin: 0 -8px;
+  padding: 12px 8px;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 180ms ease;
+}
+
+.lane:hover .lane-title {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.lane[aria-pressed='true'] {
+  background: var(--surface-2);
+}
+
+.lane-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lane-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.lane-state[data-live] {
+  color: var(--accent);
+}
+
+.lane-title,
+.lane-dir {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lane-title {
+  font-size: 14px;
+}
+
+.lane-dir {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.lane-track {
+  position: relative;
+  display: block;
+  height: 24px;
+  overflow: hidden;
+}
+
+.lane-grid,
+.lane-now {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+}
+
+.lane-grid {
+  background: var(--border);
+}
+
+.lane-now {
+  right: 0;
+  background: var(--text);
+}
+
+.lane-work {
+  position: absolute;
+  top: 9px;
+  min-width: 3px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--work);
+}
+
+.lane-wait {
+  position: absolute;
+  top: 3px;
+  min-width: 4px;
+  height: 18px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+
+.lane-tick {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text);
+}
+
+.lane-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.lane-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lane-key {
+  display: inline-block;
+  border-radius: 3px;
+}
+
+.lane-key--work {
+  width: 16px;
+  height: 6px;
+  background: var(--work);
+}
+
+.lane-key--wait {
+  width: 16px;
+  height: 12px;
+  background: var(--accent);
+}
+
+.lane-key--tick {
+  width: 2px;
+  height: 12px;
+  border-radius: 0;
+  background: var(--text);
+}
+
+/* design.md 14.1: the chronicle is rows under an hour, separated by rules, never cells. */
+.chronicle {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.chronicle-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+}
+
+.chronicle-open {
+  font-size: 13px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  min-height: 32px;
+  padding: 4px 12px;
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 180ms ease;
+}
+
+.chip:hover {
+  border-color: var(--subtle);
+}
+
+.chip[aria-pressed='true'] {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--text);
+}
+
+.chron-hour {
+  margin: 0 0 4px;
+  color: var(--subtle);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.chron-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+
+.chron-row {
+  display: grid;
+  grid-template-columns: 4.5rem 8rem minmax(0, 1fr) auto;
+  gap: 4px 16px;
+  align-items: baseline;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+
+.chron-time {
+  color: var(--subtle);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.chron-who {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.chron-project a {
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.chron-project a:hover {
+  text-decoration: underline;
+}
+
+.chron-text {
+  min-width: 0;
+  color: var(--text);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.chron-text:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.chron-text strong {
+  font-weight: 600;
+}
+
+.chron-text code,
+.last-commit-hash {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.chron-outcome {
+  max-width: 16rem;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.chron-outcome[data-tone='accent'] {
+  color: var(--accent);
+}
+
+.chron-outcome[data-tone='rust'] {
+  color: var(--del-ink);
+}
+
+.chron-earlier {
+  align-self: start;
+}
+
+/* The working tree: totals in ink, then a ruled list of files, each with a tiny pair of bars. */
+.working-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.working-tree-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tree-totals {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.add-ink {
+  color: var(--add-ink);
+}
+
+.del-ink {
+  color: var(--del-ink);
+}
+
+.tree-files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+
+.tree-file {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr) auto 2.5rem;
+  gap: 8px;
+  align-items: baseline;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.tree-code,
+.tree-count {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.tree-path {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tree-name {
+  font-family: var(--mono);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.tree-dir {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.tree-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-self: center;
+}
+
+.tree-bar {
+  display: block;
+  width: 0;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.tree-bar--add {
+  background: var(--add-ink);
+}
+
+.tree-bar--del {
+  background: var(--del-ink);
+}
+
+.tree-bar[data-size='1'] {
+  width: 20%;
+}
+
+.tree-bar[data-size='2'] {
+  width: 40%;
+}
+
+.tree-bar[data-size='3'] {
+  width: 60%;
+}
+
+.tree-bar[data-size='4'] {
+  width: 80%;
+}
+
+.tree-bar[data-size='5'] {
+  width: 100%;
+}
+
+.last-commit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.last-commit-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+/* The home: a lane is a project, named in weight; the rail lists the agents working now. */
+.lane-title--project {
+  font-weight: 600;
+}
+
+.lane-empty {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.working-now {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.working-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+
+.working-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 44px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  color: inherit;
+  text-decoration: none;
+}
+
+.working-row:hover .working-title {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.working-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.working-for {
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.working-title {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+/* One column: the rail folds under the main column, waiting first (it is first in the DOM). */
+@container (max-width: 60rem) {
+  .thread {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+  }
+
+  .thread-main,
+  .thread-waiting,
+  .thread-rail {
+    grid-column: auto;
+    grid-row: auto;
+  }
+}
+
+/* Phone width: a lane's label sits over its track, and a chronicle row wraps under its time. */
+@container (max-width: 36rem) {
+  .lane-axis,
+  .lane {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .lane-axis-gutter {
+    display: none;
+  }
+
+  /* the time takes the width it needs ("07:51 PM" in a 12-hour locale), the sentence the full row */
+  .chron-row {
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 12px;
+  }
+
+  .chron-text,
+  .chron-outcome {
+    grid-column: 1 / -1;
+  }
+
+  .chron-outcome {
+    max-width: none;
+    text-align: left;
+  }
+
+  .region {
+    padding: 16px;
+  }
 }
 
 /* Narrow screens: the sidebar column folds into a compact row of links above the content. CSS only. */

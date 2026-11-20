@@ -49,13 +49,13 @@ const DONE = TERMINAL
 
 // `already_resolved` is the one reason the operator must NOT read as a fault: the answer was already
 // in, so their reply was a no-op. Anything unmapped is shown exactly as the Node wrote it.
-const REASON: Record<string, string> = {
+export const REASON: Record<string, string> = {
   already_resolved: 'Already resolved — the answer was already in.',
 }
 
 // RFC3339 from the Node, read in the reader's own zone. A chronicle that silently showed UTC would
 // put every row hours out for most of the world; a ts the browser cannot parse falls back to itself.
-const clock = (ts: string): string => {
+export const clock = (ts: string): string => {
   const at = new Date(ts)
   return Number.isNaN(at.getTime()) ? ts : at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
 }

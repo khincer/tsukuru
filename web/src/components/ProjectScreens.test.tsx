@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { components } from '../api/schema'
+import { ago, askedAt, NOW, promptAt, repliedAt, statusAt } from '../test/events'
 import { json, SIDE_PROJECT, stubSide } from '../test/fetch'
 import { one, stubQueuedFetch, TOKEN } from '../test/harness'
 import { setToken } from '../token/token'
@@ -13,9 +14,6 @@ type Session = components['schemas']['Session']
 type ProjectSummary = components['schemas']['ProjectSummary']
 
 const PROJECT: ProjectSummary = { ...SIDE_PROJECT, name: 'Champions Draw' }
-
-const event = (seq: number, sessionId: string): Event =>
-  ({ seq, ts: '2026-01-01T19:42:00Z', type: 'provider.session.error', session_id: sessionId, payload: {} }) as unknown as Event
 
 const approval = (sessionId: string, id: string, project: string | null = 'p1'): Approval => ({
   session_id: sessionId,
@@ -60,12 +58,14 @@ const show = (
       onChanged={opts.onChanged ?? (() => {})}
       onRemoved={opts.onRemoved ?? (() => {})}
       onStarted={opts.onStarted ?? (() => {})}
+      now={NOW}
     />,
   )
 }
 
-const cells = () => Array.from(document.querySelectorAll('.bento > .cell')) as HTMLElement[]
+const regions = () => screen.getAllByRole('region').map((r) => r.getAttribute('aria-label'))
 const cellNamed = (name: string) => screen.getByRole('region', { name })
+const lanes = () => Array.from(document.querySelectorAll('button.lane')) as HTMLElement[]
 
 // --- the header --------------------------------------------------------------------------------
 
@@ -140,20 +140,6 @@ it('remove asks first, says what stays, and only the confirm sends the DELETE', 
   expect(calls.map((c) => [c.method, c.url])).toEqual([['DELETE', '/api/v1/projects/p1']])
 })
 
-// --- the cells ----------------------------------------------------------------------------------
-
-it('cells come in the design.md 9 order, which is also the one-column collapse order', () => {
-  stubQueuedFetch()
-  show([member(1)], { events: [event(1, 's1')] })
-  expect(cells().map((c) => c.getAttribute('aria-label'))).toEqual([
-    'Attention',
-    'Sessions',
-    'Changes',
-    'Recent activity',
-  ])
-  expect(cellNamed('Sessions').className).toContain('cell--large')
-})
-
 // The repository facts live behind a header button, not in a cell at the bottom of the page.
 const openRepo = async () => {
   const button = screen.getByRole('button', { name: 'Repository' })
@@ -170,23 +156,26 @@ it('repository opens from a header button as a popup, and Escape closes it back 
   expect(screen.queryByRole('dialog', { name: 'Repository' })).toBeNull()
   const { popup } = await openRepo()
   expect(button).toHaveAttribute('aria-expanded', 'true')
-  expect(popup.closest('.bento')).toBeNull()
+  expect(popup.closest('.thread')).toBeNull()
   await userEvent.keyboard('{Escape}')
   expect(screen.queryByRole('dialog', { name: 'Repository' })).toBeNull()
   expect(button).toHaveFocus()
 })
 
-it('the header actions are icon buttons: the name is the accessible name and shows on hover', () => {
+it('the header actions are icon buttons, and New session is the one filled button with its word', () => {
   stubQueuedFetch()
   show([])
   const actions = document.querySelector('.project-actions') as HTMLElement
   const buttons = within(actions).getAllByRole('button')
-  expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual(['Repository', 'New session', 'Rename', 'Remove'])
-  for (const b of buttons) {
+  expect(buttons.map((b) => b.getAttribute('aria-label') ?? b.textContent)).toEqual(['Repository', 'Rename', 'Remove', 'New session'])
+  for (const b of buttons.slice(0, 3)) {
     expect(b).toHaveAttribute('title', b.getAttribute('aria-label'))
     expect(b.textContent).toBe('')
     expect(b.className).toContain('button--icon')
   }
+  const start = screen.getByRole('button', { name: 'New session' })
+  expect(start).toHaveTextContent('New session')
+  expect(start.className).toContain('button--filled')
 })
 
 it('repository popup closes on a click outside it', async () => {
@@ -197,97 +186,338 @@ it('repository popup closes on a click outside it', async () => {
   expect(screen.queryByRole('dialog', { name: 'Repository' })).toBeNull()
 })
 
-it('attention holds the project’s waiting approvals with Approve and Reject, and earns the accent', () => {
+// --- the thread: lanes, chronicle, and the rail -------------------------------------------------
+
+it('the screen reads waiting first, then the lanes, the chronicle, the working tree and the last commit', async () => {
+  stubQueuedFetch()
+  stubSide({ repo: [json(200, { git: true, branch: 'b', last_commit: { hash: 'c7d07b4', subject: 's', author: 'K', time: ago(30) } })] })
+  show([member(1)], { approvals: [approval('s1', 'a')] })
+  await screen.findByRole('region', { name: 'Last commit' })
+  // DOM order is the one-column order: approvals first on a phone (design.md 20.1)
+  expect(regions()).toEqual([
+    'Waiting for you',
+    'When your agents worked, last 2 hours',
+    'Chronicle',
+    'Working tree',
+    'Last commit',
+  ])
+  expect(document.querySelector('.bento')).toBeNull()
+  expect(screen.queryByRole('region', { name: 'Recent activity' })).toBeNull()
+})
+
+it('waiting for you holds the project’s approvals with Approve and Reject, and earns the accent', () => {
   stubQueuedFetch()
   show([member(1), member(2)], { approvals: [approval('s1', 'a'), approval('elsewhere', 'z', 'p2')] })
-  const cell = cellNamed('Attention')
-  expect(within(cell).getByRole('button', { name: 'Approve' })).toBeInTheDocument()
-  expect(within(cell).getByRole('button', { name: 'Reject' })).toBeInTheDocument()
-  expect(within(cell).getByRole('link', { name: 'work 1' })).toHaveAttribute('href', '#/sessions/s1')
-  expect(cell).toHaveAttribute('data-attention', 'true')
-  expect(within(cell).queryByText('z')).toBeNull()
+  const rail = cellNamed('Waiting for you')
+  expect(within(rail).getByRole('button', { name: 'Approve' })).toBeInTheDocument()
+  expect(within(rail).getByRole('button', { name: 'Reject' })).toBeInTheDocument()
+  expect(within(rail).getByRole('link', { name: 'work 1' })).toHaveAttribute('href', '#/sessions/s1')
+  expect(rail).toHaveAttribute('data-attention', 'true')
+  expect(within(rail).queryByText('z')).toBeNull()
 })
 
 it('an approval of this project whose session is not loaded yet is counted, never hidden', () => {
   stubQueuedFetch()
   show([member(1)], { approvals: [approval('ghost', 'a')] })
-  expect(within(cellNamed('Attention')).getByText('1 pending for a session not loaded yet')).toBeInTheDocument()
+  expect(within(cellNamed('Waiting for you')).getByText('1 pending for a session not loaded yet')).toBeInTheDocument()
 })
 
-it('attention with nothing waiting says so quietly and earns no accent', () => {
+it('with nothing waiting the rail says so in one quiet line: no region and no accent', () => {
   stubQueuedFetch()
   show([member(1)])
-  const cell = cellNamed('Attention')
-  expect(within(cell).getByText('Nothing is waiting.')).toBeInTheDocument()
-  expect(cell).not.toHaveAttribute('data-attention')
+  expect(screen.getByText('Nothing is waiting.')).toBeInTheDocument()
+  expect(screen.queryByRole('region', { name: 'Waiting for you' })).toBeNull()
+  expect(document.querySelector('[data-attention]')).toBeNull()
 })
 
-it('the sessions cell lists every provider’s sessions with subfolder, provider, status and age', () => {
+it('one lane per session: provider, status in a glyph and a word, and the title', () => {
   stubQueuedFetch()
-  const now = Date.now()
   show(
     [
-      member(1, { provider: 'claude', directory: 'C:\\work\\p1\\web', updated: now - 5 * 60_000 }),
-      member(2, { provider: 'opencode', updated: now - 2 * 3600_000 }),
+      member(1, { provider: 'claude', directory: 'C:\\work\\p1\\web' }),
+      member(2, { provider: 'opencode' }),
+      member(3, { provider: 'claude', title: '' }),
     ],
     { busy: ['s2'], approvals: [approval('s1', 'a')] },
   )
-  const cell = cellNamed('Sessions')
-  const rows = within(cell).getAllByRole('listitem')
-  expect(within(rows[0]!).getByRole('link', { name: /work 1/ })).toHaveAttribute('href', '#/sessions/s1')
-  expect(within(rows[0]!).getByText('web')).toBeInTheDocument()
-  expect(within(rows[0]!).getByText('Claude')).toBeInTheDocument()
-  expect(within(rows[0]!).getByText('5m ago')).toBeInTheDocument()
-  expect(within(rows[0]!).getByText('1 pending')).toBeInTheDocument()
-  expect(within(rows[1]!).getByText('OpenCode')).toBeInTheDocument()
-  expect(within(rows[1]!).getByText('busy')).toBeInTheDocument()
-  expect(within(rows[1]!).getByText('2h ago')).toBeInTheDocument()
+  const ls = lanes()
+  expect(ls).toHaveLength(3)
+  expect(within(ls[0]!).getByText('Claude')).toBeInTheDocument()
+  expect(within(ls[0]!).getByText('◐ Waiting')).toBeInTheDocument()
+  expect(within(ls[0]!).getByText('work 1')).toBeInTheDocument()
+  expect(within(ls[0]!).getByText('web', { selector: '.lane-dir' })).toBeInTheDocument()
+  expect(ls[1]!.querySelector('.lane-dir')).toBeNull()
+  expect(within(ls[1]!).getByText('● Working')).toBeInTheDocument()
+  expect(within(ls[2]!).getByText('○ Idle')).toBeInTheDocument()
+  expect(within(ls[2]!).getByText('s3')).toBeInTheDocument()
+  for (const l of ls) expect(l).toHaveAttribute('aria-pressed', 'false')
 })
 
-it('a project with no sessions is quiet, and its sessions cell is not the large one', () => {
+it('a lane draws work, waits and prompts in the window, and its track is one image with a sentence', () => {
+  stubQueuedFetch()
+  show([member(1, { provider: 'claude', title: 'fix login' })], {
+    busy: ['s1'],
+    approvals: [approval('s1', 'per_w')],
+    events: [promptAt(1, 60, 'go'), statusAt(2, 60, 'busy'), askedAt(3, 30, 'per_w', { action: 'Bash', resources: ['ls'] })],
+  })
+  const lane = lanes()[0]!
+  const track = within(lane).getByRole('img')
+  expect(track).toHaveAccessibleName('Claude, fix login: worked 1 h, waited on you 30 min, 1 prompt in the last 2 hours.')
+  // bars are placed from the right edge (now), so their CSS minimum width never crosses the now line
+  const work = lane.querySelector('.lane-work') as HTMLElement
+  expect(work.style.right).toBe('0%')
+  expect(work.style.width).toBe('50%')
+  expect(work.style.left).toBe('')
+  const wait = lane.querySelector('.lane-wait') as HTMLElement
+  expect(wait.style.right).toBe('0%')
+  expect(wait.style.width).toBe('25%')
+  expect((lane.querySelector('.lane-tick') as HTMLElement).style.left).toBe('50%')
+  expect(lane.querySelector('.lane-now')).not.toBeNull()
+  expect(screen.getByText('working')).toBeInTheDocument()
+  expect(screen.getByText('waiting on you')).toBeInTheDocument()
+  expect(screen.getByText('your prompt')).toBeInTheDocument()
+})
+
+it('the lanes sum up the wait, and say how many wait now', () => {
+  stubQueuedFetch()
+  const events = [askedAt(1, 50, 'x', {}, 's1'), repliedAt(2, 40, 'x', {}, 's1'), askedAt(3, 10, 'y', {}, 's2')]
+  const { unmount } = show([member(1), member(2)], { approvals: [approval('s2', 'y')], events })
+  const region = cellNamed('When your agents worked, last 2 hours')
+  expect(within(region).getByText('They waited on you 20 min in total.')).toBeInTheDocument()
+  expect(within(region).getByText('One is waiting now.')).toBeInTheDocument()
+  unmount()
+  show([member(1), member(2)], { approvals: [approval('s1', 'x'), approval('s2', 'y')], events: [] })
+  expect(screen.getByText('2 are waiting now.')).toBeInTheDocument()
+})
+
+it('a wait asked seconds ago still shows: it ends at now and the stylesheet gives it a minimum width', () => {
+  stubQueuedFetch()
+  show([member(1)], { approvals: [approval('s1', 'per_new')], events: [askedAt(1, 0.2, 'per_new')] })
+  const wait = lanes()[0]!.querySelector('.lane-wait') as HTMLElement
+  expect(wait).not.toBeNull()
+  expect(wait.style.right).toBe('0%')
+  expect(parseFloat(wait.style.width)).toBeLessThan(1)
+  expect(within(lanes()[0]!).getByRole('img')).toHaveAccessibleName('Fake, work 1: waited on you under a minute in the last 2 hours.')
+  expect(screen.getByText('They waited on you under a minute in total.')).toBeInTheDocument()
+})
+
+it('with no wait at all the lanes say nothing waited, never "0 min"', () => {
+  stubQueuedFetch()
+  show([member(1)], { events: [statusAt(1, 30, 'busy'), statusAt(2, 10, 'idle')] })
+  expect(screen.getByText('Nothing waited on you.')).toBeInTheDocument()
+  expect(screen.queryByText(/(^|\D)0 min/)).toBeNull()
+})
+
+it('a busy session with a pending approval is waiting, not also working', () => {
+  stubQueuedFetch()
+  show([member(1), member(2)], { busy: ['s1', 's2'], approvals: [approval('s1', 'a')] })
+  expect(screen.getByText('2 sessions · 1 waiting · 1 working')).toBeInTheDocument()
+  expect(within(lanes()[0]!).getByText('◐ Waiting')).toBeInTheDocument()
+  expect(within(lanes()[0]!).queryByText('● Working')).toBeNull()
+})
+
+it('a project with no sessions is quiet, in the editorial voice', () => {
   stubQueuedFetch()
   show([])
-  expect(within(cellNamed('Sessions')).getByText('The project is quiet.')).toBeInTheDocument()
-  expect(cellNamed('Sessions').className).not.toContain('cell--large')
+  const region = cellNamed('When your agents worked, last 2 hours')
+  expect(within(region).getByText('The project is quiet.')).toHaveClass('serif')
+  expect(within(region).getByText('No agent has worked in this folder yet.')).toBeInTheDocument()
+  expect(lanes()).toHaveLength(0)
 })
 
-it('changes reads the work tree of the session at the project folder and sums it up', async () => {
+it('the chronicle tells this project’s sessions in sentences, newest first, never raw payloads', () => {
   stubQueuedFetch()
-  const side = stubSide({
-    git: [
-      json(200, {
-        status: ' M a.ts\nM  b.ts\n?? c.ts\n',
-        files: [
-          { path: 'a.ts', status: ' M' },
-          { path: 'b.ts', status: 'M ' },
-          { path: 'c.ts', status: '??' },
-        ],
-        diff_stat: '',
-        diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n-x\n+y\n+z\n',
-        truncated: false,
-        not_git_repo: false,
-      }),
+  show([member(1, { provider: 'claude' })], {
+    approvals: [approval('s1', 'per_1')],
+    events: [
+      promptAt(1, 30, 'add a test'),
+      askedAt(2, 20, 'per_1', { action: 'Bash', resources: ['npm test'] }),
+      promptAt(3, 10, 'not mine', 'other'),
     ],
   })
+  const chron = cellNamed('Chronicle')
+  const said = Array.from(chron.querySelectorAll('.chron-row .chron-text')).map((a) => a.textContent)
+  expect(said).toEqual(['Claude asked to run npm test', 'You asked “add a test”'])
+  expect(within(chron).getByText('◐ Waiting')).toHaveAttribute('data-tone', 'accent')
+  expect(chron.querySelector('pre')).toBeNull()
+  expect(within(chron).getAllByRole('link')[0]).toHaveAttribute('href', '#/sessions/s1')
+  expect(within(chron).getAllByText('Claude', { selector: '.chron-who span' })).toHaveLength(2)
+})
+
+it('the chronicle holds the latest rows only, and the rest is one click away', async () => {
+  stubQueuedFetch()
+  const events = Array.from({ length: 15 }, (_, i) => promptAt(i + 1, 60 - i, `p${i + 1}`))
+  show([member(1)], { events })
+  const chron = cellNamed('Chronicle')
+  const said = () => Array.from(chron.querySelectorAll('.chron-text')).map((a) => a.textContent)
+  expect(said()).toHaveLength(12)
+  expect(said()).not.toContain('You asked “p3”')
+  expect(said()).toContain('You asked “p4”')
+  await userEvent.click(within(chron).getByRole('button', { name: 'Show 3 earlier' }))
+  expect(said()).toHaveLength(15)
+})
+
+it('a lane and a chip are one filter: pressing either shows that session only, pressing again clears', async () => {
+  stubQueuedFetch()
+  const u = userEvent.setup()
+  show([member(1, { provider: 'claude' }), member(2, { provider: 'opencode' })], {
+    events: [promptAt(1, 30, 'one', 's1'), promptAt(2, 20, 'two', 's2')],
+  })
+  const chron = cellNamed('Chronicle')
+  const rows = () => Array.from(chron.querySelectorAll('.chron-text')).map((a) => a.textContent)
+  const chips = within(within(chron).getByRole('group', { name: 'Show' })).getAllByRole('button')
+  expect(chips.map((c) => c.textContent)).toEqual(['All', 'Claude', 'OpenCode'])
+  expect(chips[0]).toHaveAttribute('aria-pressed', 'true')
+
+  await u.click(lanes()[1]!)
+  expect(rows()).toEqual(['You asked “two”'])
+  expect(lanes()[1]).toHaveAttribute('aria-pressed', 'true')
+  expect(within(chron).getByRole('button', { name: 'OpenCode' })).toHaveAttribute('aria-pressed', 'true')
+  expect(within(chron).getByRole('link', { name: 'Open the session' })).toHaveAttribute('href', '#/sessions/s2')
+
+  await u.click(lanes()[1]!)
+  expect(rows()).toEqual(['You asked “two”', 'You asked “one”'])
+
+  await u.click(within(chron).getByRole('button', { name: 'Claude' }))
+  expect(rows()).toEqual(['You asked “one”'])
+  expect(lanes()[0]).toHaveAttribute('aria-pressed', 'true')
+  await u.click(within(chron).getByRole('button', { name: 'All' }))
+  expect(rows()).toHaveLength(2)
+})
+
+it('two sessions of one provider are told apart by their titles', () => {
+  stubQueuedFetch()
+  show([member(1, { provider: 'claude', title: 'api' }), member(2, { provider: 'claude', title: 'web' })], {
+    events: [promptAt(1, 30, 'x', 's2')],
+  })
+  const chron = cellNamed('Chronicle')
+  const chips = within(within(chron).getByRole('group', { name: 'Show' })).getAllByRole('button')
+  expect(chips.map((c) => c.textContent)).toEqual(['All', 'api', 'web'])
+  expect(within(chron).getByText('web', { selector: '.chron-who span' })).toBeInTheDocument()
+})
+
+it('a project with no events says nothing has happened yet', () => {
+  stubQueuedFetch()
+  show([member(1)])
+  expect(within(cellNamed('Chronicle')).getByText('Nothing has happened yet.')).toBeInTheDocument()
+})
+
+const TREE = {
+  status: ' M a.ts\nM  web/b.ts\n?? docs/c.md\n',
+  files: [
+    { path: 'a.ts', status: ' M' },
+    { path: 'web/b.ts', status: 'M ' },
+    { path: 'docs/c.md', status: '??' },
+  ],
+  diff_stat: '',
+  diff:
+    'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n-x\n+y\n+z\n' +
+    'diff --git a/web/b.ts b/web/b.ts\n--- a/web/b.ts\n+++ b/web/b.ts\n@@ -1,2 +1 @@\n-p\n-q\n+r\n',
+  truncated: false,
+  not_git_repo: false,
+}
+
+it('the working tree reads through the session at the project folder, sums it up and lists the files', async () => {
+  stubQueuedFetch()
+  const side = stubSide({ git: [json(200, TREE)] })
   show([member(1, { directory: 'C:\\work\\p1\\web' }), member(2)])
 
-  const cell = cellNamed('Changes')
-  expect(await within(cell).findByText('3 files changed')).toBeInTheDocument()
-  expect(within(cell).getByText('+2 −1')).toBeInTheDocument()
-  expect(within(cell).getByText('1 staged · 2 unstaged')).toBeInTheDocument()
-  expect(within(cell).getByText('Show the diff')).toBeInTheDocument()
+  const tree = cellNamed('Working tree')
+  expect(await within(tree).findByText('+3', { selector: '.add-ink' })).toBeInTheDocument()
+  expect(tree.querySelector('.tree-totals')).toHaveTextContent('+3 −3')
+  expect(tree.querySelector('.del-ink')).toHaveTextContent('−3')
+  expect(
+    within(tree).getByText('3 files · 1 staged · 2 unstaged. One tree for every session in this repository.'),
+  ).toBeInTheDocument()
+  const files = within(tree).getAllByRole('listitem')
+  expect(files.map((f) => f.querySelector('.tree-name')?.textContent)).toEqual(['a.ts', 'b.ts', 'c.md'])
+  expect(files.map((f) => f.querySelector('.tree-dir')?.textContent ?? '')).toEqual(['', 'web', 'docs'])
+  expect(files.map((f) => f.querySelector('.tree-code')?.getAttribute('title'))).toEqual(['Modified', 'Modified', 'Untracked'])
+  expect(files.map((f) => f.querySelector('.tree-code')?.textContent)).toEqual(['M', 'M', '?'])
+  expect(files.map((f) => f.querySelector('.tree-count')?.textContent)).toEqual(['+2 −1', '+1 −2', 'new'])
+  expect(within(tree).getByText('Show the diff')).toBeInTheDocument()
   expect(side.filter((c) => c.url.startsWith('/api/v1/git/status')).map((c) => c.url)).toEqual([
     '/api/v1/git/status?session_id=s2',
   ])
 })
 
-it('changes says when the folder is not a repository, and waits for a session otherwise', async () => {
+it('the working tree lists eight files, then says how many more', async () => {
+  stubQueuedFetch()
+  const files = Array.from({ length: 11 }, (_, i) => ({ path: `f${i}.ts`, status: ' M' }))
+  stubSide({ git: [json(200, { ...TREE, files, diff: '', truncated: true })] })
+  show([member(1)])
+  const tree = cellNamed('Working tree')
+  expect(await within(tree).findByText('and 3 more')).toBeInTheDocument()
+  expect(within(tree).getAllByRole('listitem')).toHaveLength(8)
+  expect(within(tree).getByText('The diff was cut: the line counts are not the whole change.')).toBeInTheDocument()
+})
+
+it('an untracked folder keeps its trailing slash as the name, and the letters follow git', async () => {
+  stubQueuedFetch()
+  const files = [
+    { path: 'node/', status: '??' },
+    { path: 'web/dist/', status: '??' },
+    { path: 'a.ts', status: 'UU' },
+    { path: 'b.ts', status: 'AA' },
+    { path: 'c.ts', status: 'DD' },
+    { path: 'd.ts', status: 'DU' },
+    { path: 'e.ts', status: 'A ' },
+  ]
+  stubSide({ git: [json(200, { ...TREE, files, diff: '' })] })
+  show([member(1)])
+  const tree = cellNamed('Working tree')
+  await within(tree).findByText('node/')
+  const rows = within(tree).getAllByRole('listitem')
+  expect(rows.map((f) => f.querySelector('.tree-name')?.textContent)).toEqual(['node/', 'dist/', 'a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts'])
+  expect(rows.map((f) => f.querySelector('.tree-dir')?.textContent ?? '')).toEqual(['', 'web', '', '', '', '', ''])
+  expect(rows.map((f) => f.querySelector('.tree-code')?.textContent)).toEqual(['?', '?', 'U', 'U', 'U', 'U', 'A'])
+  expect(rows.map((f) => f.querySelector('.tree-code')?.getAttribute('title'))).toEqual([
+    'Untracked',
+    'Untracked',
+    'Conflict',
+    'Conflict',
+    'Conflict',
+    'Conflict',
+    'Added',
+  ])
+})
+
+it('the working tree says when the folder is not a repository, and waits for a session otherwise', async () => {
   stubQueuedFetch()
   const { unmount } = show([member(1)])
-  expect(await within(cellNamed('Changes')).findByText('Not a Git repository')).toBeInTheDocument()
+  expect(await within(cellNamed('Working tree')).findByText('Not a Git repository')).toBeInTheDocument()
   unmount()
   show([])
-  expect(within(cellNamed('Changes')).getByText('Changes show once an agent works here.')).toBeInTheDocument()
+  expect(within(cellNamed('Working tree')).getByText('Changes show once an agent works here.')).toBeInTheDocument()
+})
+
+it('the last commit sits under the tree with its age, how far behind, its hash and subject', async () => {
+  stubQueuedFetch()
+  stubSide({
+    repo: [json(200, { git: true, behind: 2, last_commit: { hash: 'c7d07b4', subject: 'docs: <b>x</b>', author: 'K', time: new Date(Date.now() - 3 * 3600_000).toISOString() } })],
+  })
+  show([])
+  const block = await screen.findByRole('region', { name: 'Last commit' })
+  expect(within(block).getByText('Last commit · 3h ago · 2 behind')).toBeInTheDocument()
+  expect(within(block).getByText('c7d07b4')).toBeInTheDocument()
+  expect(within(block).getByText('docs: <b>x</b>')).toBeInTheDocument()
+  expect(document.querySelector('b')).toBeNull()
+})
+
+it('no last commit, no block', async () => {
+  stubQueuedFetch()
+  stubSide({ repo: [json(200, { git: true, branch: 'main' })] })
+  show([])
+  await screen.findByText('main', { selector: '.project-branch span' })
+  expect(screen.queryByRole('region', { name: 'Last commit' })).toBeNull()
+})
+
+it('the header puts the branch and how far ahead of its base beside the name', async () => {
+  stubQueuedFetch()
+  stubSide({ repo: [json(200, { git: true, branch: 'feat/projects', base: 'origin/main', ahead: 4 })] })
+  show([])
+  expect(await screen.findByText('4 ahead of origin/main')).toBeInTheDocument()
+  expect(screen.getByRole('heading', { level: 2, name: 'Champions Draw' })).toHaveClass('serif')
 })
 
 it('repository shows every field the Node read, as text', async () => {
@@ -327,21 +557,6 @@ it('repository says "Not a Git repository" when the Node answers git:false', asy
   show([])
   const { popup } = await openRepo()
   expect(await within(popup).findByText('Not a Git repository')).toBeInTheDocument()
-})
-
-it('recent activity holds the top of this project’s chronicle only', () => {
-  stubQueuedFetch()
-  const events = [...Array.from({ length: 8 }, (_, i) => event(i + 1, 's1')), event(9, 'other')]
-  show([member(1)], { events })
-  const cell = cellNamed('Recent activity')
-  const seqs = Array.from(cell.querySelectorAll('li.entry')).map((li) => li.getAttribute('data-seq'))
-  expect(seqs).toEqual(['4', '5', '6', '7', '8'])
-})
-
-it('a project with no events has no activity cell: an empty cell is filler', () => {
-  stubQueuedFetch()
-  show([member(1)])
-  expect(screen.queryByRole('region', { name: 'Recent activity' })).toBeNull()
 })
 
 it('New session opens the sheet under the header; Cancel closes it and gives focus back', async () => {

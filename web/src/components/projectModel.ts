@@ -58,13 +58,6 @@ export function projectViews(
   return projects.map((p) => viewOf(p, sessions, status, approvals)).sort((a, b) => RANK[a.size] - RANK[b.size])
 }
 
-// The sessions worth a glance first: waiting, then working, then the most recently updated.
-export function urgent(view: ProjectView, status: Status): Session[] {
-  const score = (s: Session) =>
-    view.waitingIds.has(s.id) ? 0 : (status[s.id]?.value ?? s.status) === 'busy' ? 1 : 2
-  return [...view.sessions].sort((a, b) => score(a) - score(b) || b.updated - a.updated)
-}
-
 // Session.updated is the provider's time: milliseconds since the epoch for Claude and OpenCode. A
 // value that small enough to be seconds is read as seconds; 0 means the provider gave none.
 export function age(updated: number, now = Date.now()): string {

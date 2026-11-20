@@ -2,11 +2,14 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } 
 import { api, ApiError, type GitStatus, type ProjectSummary, type RepoSummary } from '../api/client'
 import type { components } from '../api/schema'
 import { sessionHref } from '../route'
-import { parseDiff } from '../state/diff'
+import { parseDiff, unquotePath } from '../state/diff'
+import { duration, laneOf, merge, total, type Lane } from '../state/lanes'
 import { age, plural, subfolder, type Status } from './projectModel'
-import { BackIcon, FolderIcon, GitHubIcon, GitIcon, PencilIcon, PlusIcon, ProviderBadge, TrashIcon } from './icons'
+import { storyRows, type StoryRow } from './chronicleModel'
+import { GitHubIcon, GitIcon, PencilIcon, PlusIcon, providerLabel, TrashIcon } from './icons'
 import { NewSessionSheet } from './NewSession'
-import { Approvals, ChangesTab, chronicle, Feed } from './SessionScreen'
+import { Approvals, ChangesTab } from './SessionScreen'
+import { Chips, ChronicleList, LaneAxis, LaneLegend, LaneTrack, type Chip } from './Thread'
 import { errorText } from './ui'
 
 type Session = components['schemas']['Session']
@@ -51,9 +54,6 @@ export function StatusBadge({ value }: { value: string }) {
   )
 }
 
-// How much of the chronicle the overview holds: its top, never the whole of it (design.md 14.1).
-const RECENT = 5
-
 const NAME_MAX = 80
 
 // The Node's words for a refused rename or remove are not shown: they are fixed per code here.
@@ -65,9 +65,33 @@ function editError(e: unknown): string {
   return errorText(e)
 }
 
-// design.md 9: the project overview is a bento grid. The cells are in the 9 order, which is also the
-// 20 priority order and the DOM order, so the one-column collapse reads attention, sessions, then what
-// changed. The command trace stays outside the grid as a sequence.
+// What one agent is doing now, in a glyph and a word (design.md 11). A status never seen is the
+// absence of one, so it carries no glyph.
+export function stateWord(waiting: boolean, value: string): { text: string; live: boolean } {
+  if (waiting) return { text: '◐ Waiting', live: true }
+  if (value === 'busy') return { text: '● Working', live: true }
+  if (value === 'idle') return { text: '○ Idle', live: false }
+  return { text: 'Status unknown', live: false }
+}
+
+// How a session is named where a provider alone would be ambiguous: by its provider, unless two
+// sessions here share one, then by its title.
+function namer(sessions: Session[]): (s: Session) => string {
+  const count = new Map<string, number>()
+  for (const s of sessions) count.set(s.provider, (count.get(s.provider) ?? 0) + 1)
+  return (s) => ((count.get(s.provider) ?? 0) > 1 ? s.title || s.id : providerLabel(s.provider))
+}
+
+export const waitingNow = (n: number): string => (n === 1 ? 'One is waiting now.' : `${n} are waiting now.`)
+
+export const NOTHING_WAITED = 'Nothing waited on you.'
+
+const waitedLine = (ms: number): string => (ms > 0 ? `They waited on you ${duration(ms)} in total.` : NOTHING_WAITED)
+
+// design.md 9: the project overview is a thread. The main column holds the lanes (the large region:
+// when each agent worked and when it waited on the operator) and the chronicle told in sentences; the
+// rail holds what waits on the operator, the working tree and the last commit. The DOM order is the
+// one-column order: the waiting region first, because on a phone the approval is the point (20.1).
 export function ProjectScreen({
   project,
   sessions,
@@ -78,6 +102,7 @@ export function ProjectScreen({
   onChanged,
   onRemoved,
   onStarted,
+  now = Date.now(),
   children,
 }: {
   project: ProjectSummary
@@ -94,11 +119,14 @@ export function ProjectScreen({
   onRemoved: () => void
   /** A session was started here: open it. */
   onStarted: (sessionId: string) => void | Promise<void>
+  /** The end of the lanes' window; a parameter so a test draws the same track every run. */
+  now?: number
   children?: ReactNode
 }) {
   const [repo, setRepo] = useState<RepoSummary | null>(null)
   const [repoError, setRepoError] = useState<string | null>(null)
   const [sheet, setSheet] = useState(false)
+  const [selected, setSelected] = useState<string | null>(null)
   const opener = useRef<HTMLButtonElement>(null)
   const closeSheet = () => {
     setSheet(false)
@@ -125,12 +153,25 @@ export function ProjectScreen({
   // The Node owns the pending rule: this only counts what the snapshot says.
   const mine = approvals.filter((a) => a.project === project.id)
   const ids = new Set(sessions.map((s) => s.id))
-  const pending = new Map<string, number>()
-  for (const a of mine) pending.set(a.session_id, (pending.get(a.session_id) ?? 0) + 1)
+  const pending = new Map<string, Set<string>>()
+  for (const a of mine) pending.set(a.session_id, (pending.get(a.session_id) ?? new Set()).add(a.permission_id))
   const orphans = mine.filter((a) => !ids.has(a.session_id)).length
   const waiting = pending.size
-  const working = sessions.filter((s) => (status[s.id]?.value ?? s.status) === 'busy').length
-  const recent = chronicle(events.filter((e) => e.session_id !== undefined && ids.has(e.session_id))).slice(-RECENT)
+  const isBusy = (s: Session) => (status[s.id]?.value ?? s.status) === 'busy'
+  // a session with a pending approval is waiting on the operator, not working, whatever its status says
+  const working = sessions.filter((s) => isBusy(s) && !pending.has(s.id)).length
+  const name = namer(sessions)
+
+  const lanes = sessions.map((s) => ({
+    session: s,
+    lane: laneOf(events, s.id, { now, busyNow: isBusy(s), pending: pending.get(s.id) ?? new Set() }),
+  }))
+  const waited = lanes.reduce((n, l) => n + total(merge(l.lane.waiting)), 0)
+  const story = storyRows(events, { sessions, pending: new Set(mine.map((a) => a.permission_id)) })
+  const shown = selected === null ? story : story.filter((r) => r.sessionId === selected)
+  const byId = new Map(sessions.map((s) => [s.id, s]))
+  const chips: Chip[] = sessions.map((s) => ({ id: s.id, label: name(s) }))
+  const pick = (id: string | null) => setSelected((cur) => (id === null || cur === id ? null : id))
 
   return (
     <section className="project">
@@ -138,43 +179,31 @@ export function ProjectScreen({
         project={project}
         onChanged={onChanged}
         onRemoved={onRemoved}
-        actions={
-          <>
-            <RepositoryButton repo={repo} error={repoError} />
-            <button
-              type="button"
-              className="button button--icon"
-              ref={opener}
-              aria-label="New session"
-              title="New session"
-              aria-expanded={sheet}
-              onClick={() => setSheet((open) => !open)}
-            >
-              <PlusIcon size={18} />
-            </button>
-          </>
+        beside={repo?.branch ? <BranchLine repo={repo} /> : null}
+        actions={<RepositoryButton repo={repo} error={repoError} />}
+        trailing={
+          <button
+            type="button"
+            className="button button--filled"
+            ref={opener}
+            aria-expanded={sheet}
+            onClick={() => setSheet((open) => !open)}
+          >
+            <PlusIcon size={16} />
+            <span>New session</span>
+          </button>
         }
       >
         <p className="project-summary">
-          {repo?.branch ? (
-            <span className="project-branch">
-              <GitIcon size={14} />
-              <span>{repo.branch}</span>
-            </span>
-          ) : null}
           <span>{`${plural(sessions.length, 'session', 'sessions')} · ${waiting} waiting · ${working} working`}</span>
         </p>
       </ProjectHeader>
       {sheet ? <NewSessionSheet projectId={project.id} onCancel={closeSheet} onStarted={onStarted} /> : null}
-      <div className="bento">
-        <section
-          className={mine.length > 0 ? 'cell cell--wide' : 'cell'}
-          aria-label="Attention"
-          {...(mine.length > 0 ? { 'data-attention': 'true' } : {})}
-        >
-          <h3 className="cell-name">Attention</h3>
-          {mine.length === 0 ? <p className="meta">Nothing is waiting.</p> : null}
-          {sessions.map((s) => (
+      <div className="thread">
+        <WaitingRail
+          live={mine.length > 0}
+          orphans={orphans}
+          rail={sessions.map((s) => (
             <Approvals
               key={s.id}
               rows={mine.filter((a) => a.session_id === s.id)}
@@ -189,47 +218,148 @@ export function ProjectScreen({
               }
             />
           ))}
-          {orphans > 0 ? <p className="meta">{`${orphans} pending for a session not loaded yet`}</p> : null}
-        </section>
-        <section className={sessions.length > 0 ? 'cell cell--large' : 'cell'} aria-label="Sessions">
-          <h3 className="cell-name">Sessions</h3>
-          {sessions.length === 0 ? (
-            <>
-              <p className="lede">The project is quiet.</p>
-              <p className="meta">No agent has worked in this folder yet.</p>
-            </>
-          ) : (
-            <ul className="list">
-              {sessions.map((s) => {
-                const sub = subfolder(s.directory, project.path)
-                const n = pending.get(s.id) ?? 0
-                const when = age(s.updated)
-                return (
-                  <li className="row" key={s.id}>
-                    <a className="row-link" href={sessionHref(s.id)}>
-                      {/* text, never markup: both are whatever the provider put there */}
-                      <span className="row-title">{s.title || s.id}</span>
-                      {sub ? <span className="row-dir">{sub}</span> : null}
-                    </a>
-                    <ProviderBadge name={s.provider} />
-                    <StatusBadge value={status[s.id]?.value ?? s.status} />
-                    {when ? <span className="meta">{when}</span> : null}
-                    {n > 0 ? <span className="count">{n} pending</span> : null}
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-        </section>
-        <ChangesCell sessions={sessions} root={project.path} />
-        {recent.length > 0 ? (
-          <section className="cell cell--wide" aria-label="Recent activity">
-            <h3 className="cell-name">Recent activity</h3>
-            <Feed rows={recent} />
+        />
+        <div className="thread-main">
+          <section className="region lanes" aria-label="When your agents worked, last 2 hours">
+            <h3 className="region-title">When your agents worked, last 2 hours</h3>
+            {sessions.length === 0 ? (
+              <>
+                <p className="serif quiet-title">The project is quiet.</p>
+                <p className="meta">No agent has worked in this folder yet.</p>
+              </>
+            ) : (
+              <>
+                <p className="lanes-summary">
+                  <span>{waitedLine(waited)}</span>
+                  {waiting > 0 ? <span className="lanes-now">{waitingNow(waiting)}</span> : null}
+                </p>
+                <LaneAxis now={now} />
+                <ul className="lane-list">
+                  {lanes.map(({ session: s, lane }) => (
+                    <li key={s.id}>
+                      <SessionLane
+                        session={s}
+                        lane={lane}
+                        now={now}
+                        word={stateWord(pending.has(s.id), status[s.id]?.value ?? s.status)}
+                        dir={subfolder(s.directory, project.path)}
+                        pressed={selected === s.id}
+                        onPress={() => pick(s.id)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+                <LaneLegend />
+              </>
+            )}
           </section>
-        ) : null}
+          <section className="chronicle" aria-label="Chronicle">
+            <div className="chronicle-head">
+              <h3 className="region-title">Chronicle</h3>
+              {sessions.length > 0 ? <Chips chips={chips} selected={selected} onSelect={pick} /> : null}
+              {selected !== null && byId.has(selected) ? (
+                <a className="link chronicle-open" href={sessionHref(selected)}>
+                  Open the session
+                </a>
+              ) : null}
+            </div>
+            <ChronicleList
+              key={selected ?? ''}
+              rows={shown}
+              now={now}
+              who={(r: StoryRow) => {
+                const s = byId.get(r.sessionId)
+                return s ? name(s) : r.sessionId
+              }}
+            />
+          </section>
+          {children}
+        </div>
+        <div className="thread-rail">
+          <WorkingTree sessions={sessions} root={project.path} />
+          {repo?.git && repo.last_commit ? <LastCommit repo={repo} /> : null}
+        </div>
       </div>
-      {children}
+    </section>
+  )
+}
+
+function SessionLane({
+  session,
+  lane,
+  now,
+  word,
+  dir,
+  pressed,
+  onPress,
+}: {
+  session: Session
+  lane: Lane
+  now: number
+  word: { text: string; live: boolean }
+  /** Where it works, relative to the project folder; empty for the folder itself. */
+  dir: string
+  pressed: boolean
+  onPress: () => void
+}) {
+  const provider = providerLabel(session.provider)
+  const title = session.title || session.id
+  return (
+    <button type="button" className="lane" aria-pressed={pressed} onClick={onPress}>
+      <span className="lane-label">
+        <span className="lane-meta">
+          <span>{provider}</span>
+          <span className="lane-state" {...(word.live ? { 'data-live': 'true' } : {})}>
+            {word.text}
+          </span>
+        </span>
+        {/* text, never markup: the title is whatever the provider put there */}
+        <span className="lane-title">{title}</span>
+        {dir ? <span className="lane-dir">{dir}</span> : null}
+      </span>
+      <LaneTrack lane={lane} now={now} name={`${provider}, ${title}`} />
+    </button>
+  )
+}
+
+// The one accent-bordered region on the page, and only while something waits. The session groups stay
+// mounted either way: a reply's note must outlive the card the refetch removes.
+export function WaitingRail({ live, orphans, rail }: { live: boolean; orphans: number; rail: ReactNode }) {
+  return (
+    <section
+      className="thread-waiting"
+      aria-label={live ? 'Waiting for you' : undefined}
+      {...(live ? { 'data-attention': 'true' } : {})}
+    >
+      {live ? <h3 className="region-title">Waiting for you</h3> : <p className="meta">Nothing is waiting.</p>}
+      {rail}
+      {orphans > 0 ? <p className="meta">{`${orphans} pending for a session not loaded yet`}</p> : null}
+    </section>
+  )
+}
+
+function BranchLine({ repo }: { repo: RepoSummary }) {
+  return (
+    <span className="project-branch">
+      <GitIcon size={14} />
+      <span>{repo.branch}</span>
+      {repo.ahead !== undefined && repo.base ? <span className="branch-ahead">{`${repo.ahead} ahead of ${repo.base}`}</span> : null}
+    </span>
+  )
+}
+
+function LastCommit({ repo }: { repo: RepoSummary }) {
+  const c = repo.last_commit!
+  const when = age(Date.parse(c.time))
+  const head = ['Last commit', when, repo.behind !== undefined ? `${repo.behind} behind` : ''].filter(Boolean).join(' · ')
+  return (
+    <section className="last-commit" aria-label="Last commit">
+      <p className="meta">{head}</p>
+      <p className="last-commit-line">
+        {/* text, always: the subject is the repository's own */}
+        <code className="last-commit-hash">{c.hash}</code>
+        <span>{c.subject}</span>
+      </p>
     </section>
   )
 }
@@ -240,13 +370,20 @@ function ProjectHeader({
   project,
   onChanged,
   onRemoved,
+  beside,
   actions,
+  trailing,
   children,
 }: {
   project: ProjectSummary
   onChanged: () => void
   onRemoved: () => void
+  /** Beside the name: the branch. */
+  beside?: ReactNode
+  /** Before Rename and Remove. */
   actions?: ReactNode
+  /** After them: the filled button. */
+  trailing?: ReactNode
   children: ReactNode
 }) {
   const [mode, setMode] = useState<'view' | 'rename' | 'remove'>('view')
@@ -289,14 +426,14 @@ function ProjectHeader({
 
   return (
     <header className="project-header">
-      <a className="back" href="#/">
-        <BackIcon />
+      <a className="back crumb" href="#/">
         <span>Projects</span>
+        <span aria-hidden="true">/</span>
       </a>
       <div className="project-title-row">
         <div className="project-title">
-          <FolderIcon size={20} />
-          <h2 className="page-title">{project.name}</h2>
+          <h2 className="page-title serif thread-title">{project.name}</h2>
+          {beside}
         </div>
         <div className="project-actions">
           {actions}
@@ -325,6 +462,7 @@ function ProjectHeader({
           >
             <TrashIcon size={18} />
           </button>
+          {trailing}
         </div>
       </div>
       <p className="row-dir">{project.path}</p>
@@ -376,12 +514,50 @@ function ProjectHeader({
   )
 }
 
-// --- the Changes cell -----------------------------------------------------------------------------
+// --- the working tree ----------------------------------------------------------------------------
+
+// The porcelain letter and the word it stands for, git's own: ? is untracked, U is a conflict.
+const CODE: Record<string, string> = {
+  M: 'Modified',
+  A: 'Added',
+  D: 'Deleted',
+  R: 'Renamed',
+  C: 'Copied',
+  T: 'Type changed',
+  '?': 'Untracked',
+}
+
+// The unmerged pairs git status prints during a conflict: a U in either column, or both sides added
+// or both deleted.
+const CONFLICT = /U|^AA$|^DD$/
+
+function codeOf(status: string): { letter: string; title: string } {
+  if (status === '??') return { letter: '?', title: CODE['?']! }
+  if (CONFLICT.test(status)) return { letter: 'U', title: 'Conflict' }
+  const c = status[0] !== ' ' && status[0] !== undefined ? status[0] : (status[1] ?? '')
+  return { letter: c, title: CODE[c] ?? c }
+}
+
+// A rename prints "old -> new": the file is the new one. An untracked folder ends in a slash and is
+// named with it ("node/"), under its parent.
+function splitPath(path: string): { name: string; dir: string } {
+  const p = unquotePath(path.includes(' -> ') ? path.slice(path.lastIndexOf(' -> ') + 4) : path)
+  const folder = p.endsWith('/')
+  const bare = folder ? p.slice(0, -1) : p
+  const at = bare.lastIndexOf('/')
+  const name = (at === -1 ? bare : bare.slice(at + 1)) + (folder ? '/' : '')
+  return { name, dir: at === -1 ? '' : bare.slice(0, at) }
+}
+
+// Five steps of width, set by class: a proportion on a list needs no inline style.
+const step = (n: number, max: number): number => (n <= 0 || max <= 0 ? 0 : Math.max(1, Math.round((n / max) * 5)))
+
+const TREE_SHOWN = 8
 
 // The work tree is read through a member session (the Node has no project-level git status): the
 // session working at the project folder itself when there is one, else the first. git status is
 // repository-wide, so any member inside the same repository gives the same tree.
-function ChangesCell({ sessions, root }: { sessions: Session[]; root: string }) {
+function WorkingTree({ sessions, root }: { sessions: Session[]; root: string }) {
   const at = sessions.find((s) => subfolder(s.directory, root) === '') ?? sessions[0]
   const [tree, setTree] = useState<GitStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -405,23 +581,38 @@ function ChangesCell({ sessions, root }: { sessions: Session[]; root: string }) 
     }
   }, [sid])
 
-  const totals = useMemo(() => {
-    if (!tree) return { added: 0, removed: 0 }
-    return parseDiff(tree.diff, tree.truncated).reduce(
-      (t, f) => ({ added: t.added + f.added, removed: t.removed + f.removed }),
-      { added: 0, removed: 0 },
-    )
+  const counts = useMemo(() => {
+    const by = new Map<string, { added: number; removed: number }>()
+    if (tree) for (const d of parseDiff(tree.diff, tree.truncated)) by.set(d.newPath || d.oldPath, { added: d.added, removed: d.removed })
+    return by
   }, [tree])
 
   const files = tree?.files ?? []
+  const totals = [...counts.values()].reduce((t, f) => ({ added: t.added + f.added, removed: t.removed + f.removed }), {
+    added: 0,
+    removed: 0,
+  })
   // The two porcelain characters: the index first, then the work tree. An untracked file is only in
   // the work tree.
   const staged = files.filter((f) => f.status[0] !== ' ' && f.status[0] !== '?').length
   const unstaged = files.filter((f) => f.status === '??' || (f.status[1] !== undefined && f.status[1] !== ' ')).length
+  // the porcelain path and the diff section meet on the path git printed, unquoted on both sides
+  const rows = files.slice(0, TREE_SHOWN).map((f) => {
+    const { name, dir } = splitPath(f.path)
+    return { f, name, dir, n: counts.get(dir ? `${dir}/${name}` : name) }
+  })
+  const max = Math.max(0, ...rows.map((r) => Math.max(r.n?.added ?? 0, r.n?.removed ?? 0)))
 
   return (
-    <section className="cell" aria-label="Changes">
-      <h3 className="cell-name">Changes</h3>
+    <section className="working-tree" aria-label="Working tree">
+      <div className="working-tree-head">
+        <h3 className="region-title">Working tree</h3>
+        {tree && !tree.not_git_repo && files.length > 0 ? (
+          <span className="tree-totals">
+            <span className="add-ink">{`+${totals.added}`}</span> <span className="del-ink">{`−${totals.removed}`}</span>
+          </span>
+        ) : null}
+      </div>
       {at === undefined ? <p className="meta">Changes show once an agent works here.</p> : null}
       {error ? (
         <p className="notice" role="alert">
@@ -433,16 +624,35 @@ function ChangesCell({ sessions, root }: { sessions: Session[]; root: string }) 
       {tree && !tree.not_git_repo && files.length === 0 ? <p className="meta">No changes.</p> : null}
       {tree && !tree.not_git_repo && files.length > 0 ? (
         <>
-          <p className="lede">{plural(files.length, 'file changed', 'files changed')}</p>
-          <p className="cell-facts">
-            <span className="changes-count">{`+${totals.added} −${totals.removed}`}</span>
-            <span className="meta">{`${staged} staged · ${unstaged} unstaged`}</span>
+          <p className="meta">
+            {`${plural(files.length, 'file', 'files')} · ${staged} staged · ${unstaged} unstaged. One tree for every session in this repository.`}
           </p>
+          <ul className="tree-files">
+            {rows.map(({ f, name, dir, n }) => {
+              const code = codeOf(f.status)
+              return (
+                <li className="tree-file" key={f.path}>
+                  <span className="tree-code" title={code.title}>
+                    {code.letter}
+                  </span>
+                  {/* text, always: a work tree can hold a file named like markup */}
+                  <span className="tree-path">
+                    <span className="tree-name">{name}</span>
+                    {dir ? <span className="tree-dir">{dir}</span> : null}
+                  </span>
+                  <span className="tree-count">{f.status === '??' ? 'new' : `+${n?.added ?? 0} −${n?.removed ?? 0}`}</span>
+                  <span className="tree-bars" aria-hidden="true">
+                    <span className="tree-bar tree-bar--add" data-size={step(n?.added ?? 0, max)} />
+                    <span className="tree-bar tree-bar--del" data-size={step(n?.removed ?? 0, max)} />
+                  </span>
+                </li>
+              )
+            })}
+          </ul>
+          {files.length > TREE_SHOWN ? <p className="meta">{`and ${files.length - TREE_SHOWN} more`}</p> : null}
           {tree.truncated ? <p className="meta">The diff was cut: the line counts are not the whole change.</p> : null}
+          {at !== undefined ? <ChangesTab session={at} summary="Show the diff" /> : null}
         </>
-      ) : null}
-      {at !== undefined && tree && !tree.not_git_repo && files.length > 0 ? (
-        <ChangesTab session={at} summary="Show the diff" />
       ) : null}
     </section>
   )
@@ -450,7 +660,7 @@ function ChangesCell({ sessions, root }: { sessions: Session[]; root: string }) 
 
 // --- the Repository popup -------------------------------------------------------------------------
 
-// The repository facts open from a header button rather than taking a cell: they are looked up,
+// The repository facts open from a header button rather than taking a region: they are looked up,
 // not watched. The popup is not modal: Escape or a click outside closes it, and focus goes back to
 // the button that opened it.
 function RepositoryButton({ repo, error }: { repo: RepoSummary | null; error: string | null }) {
