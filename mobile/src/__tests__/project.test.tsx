@@ -77,7 +77,9 @@ async function open(n = world(), url = "/projects/a1") {
 
 it("opens from the projects list", async () => {
   await open(world(), "/");
-  await fireEvent.press(await screen.findByText("docs"));
+  // "docs" also names its approval in the home's waiting region: press its lane
+  const lane = (await screen.findAllByTestId("project-lane")).find((l) => within(l).queryByText("docs") !== null)!;
+  await fireEvent.press(lane);
   expect(await screen.findByText("/w/docs")).toBeTruthy();
   expect(await screen.findByText("rm -rf docs")).toBeTruthy();
 });
