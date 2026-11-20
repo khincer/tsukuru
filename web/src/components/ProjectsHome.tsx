@@ -114,8 +114,12 @@ export function ProjectsHome({
                 <span className="count">{`◐ ${waitingSessions.size} waiting on you`}</span>
               </>
             ) : null}
-            {' · '}
-            <span>{`● ${working.length} working`}</span>
+            {working.length > 0 ? (
+              <>
+                {' · '}
+                <span>{`● ${working.length} working`}</span>
+              </>
+            ) : null}
           </p>
         </div>
         <a className="button button--filled" href={addHref}>

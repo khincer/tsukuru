@@ -72,9 +72,9 @@ it('the header names the screen in the serif, sums it up in one line and offers 
   expect(document.querySelector('.bento')).toBeNull()
 })
 
-it('nothing waiting leaves the waiting words out of the summary', () => {
+it('nothing waiting and nothing working leaves both counts out of the summary', () => {
   show([project('a')])
-  expect(document.querySelector('.home .project-summary')).toHaveTextContent('1 project · ● 0 working')
+  expect(document.querySelector('.home .project-summary')).toHaveTextContent(/^1 project$/)
 })
 
 it('one lane per project, each a link to its project, with its name and how many sessions', () => {
