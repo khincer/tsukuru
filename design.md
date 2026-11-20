@@ -666,6 +666,9 @@ On the session screen the approval moves above the chronicle on collapse, even t
 is the longer element and sits first in the DOM. The operator should never scroll to find the thing
 that is waiting for them.
 
+The phone app draws the project thread (§9) in that same order as one column: what waits, the lanes,
+the chronicle, then the repository.
+
 ## 21. Desktop Philosophy
 
 Desktop is where the user investigates.

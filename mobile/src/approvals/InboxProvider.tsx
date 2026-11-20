@@ -18,6 +18,8 @@ const TERMINAL = new Set(["SUCCEEDED", "FAILED", "CANCELLED", "REJECTED"]);
 
 export type Inbox = {
   approvals: Approval[];
+  // the folded event log, ascending: the lanes and the chronicle read it
+  events: Event[];
   sessions: Session[];
   // newest known status per session id: snapshots and live status events folded
   statuses: Readonly<Record<string, string>>;
@@ -183,6 +185,7 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
   const value = useMemo<Inbox>(
     () => ({
       approvals: log.approvals,
+      events: log.events,
       sessions: log.sessions,
       statuses,
       loaded,
@@ -198,7 +201,7 @@ function Live(p: { base: string; token: string; client: Client; expire(): Promis
       retrySessions: loaders.retrySessions,
       retryProjects: loaders.retryProjects,
     }),
-    [log.approvals, log.sessions, statuses, loaded, sessionsLoaded, sessionsFailed, loadFailed, projects, projectsLoaded, projectsFailed, status, settled, loaders],
+    [log.approvals, log.events, log.sessions, statuses, loaded, sessionsLoaded, sessionsFailed, loadFailed, projects, projectsLoaded, projectsFailed, status, settled, loaders],
   );
   return <InboxContext.Provider value={value}>{p.children}</InboxContext.Provider>;
 }

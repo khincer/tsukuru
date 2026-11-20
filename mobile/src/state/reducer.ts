@@ -1,5 +1,5 @@
 // Ported verbatim from web/src/state/reducer.ts (events, sessions, approvals, reset,
-// needsApprovals, isReset).
+// needsApprovals, isReset, readStatus).
 import type { components } from '../api/schema'
 
 type Event = components['schemas']['Event']
@@ -86,7 +86,7 @@ function reduceEvents(s: State, events: Event[]): State {
 // payload.raw is the provider's SSE properties verbatim (commands.Ingest), so the type sits at
 // raw.status.type — the same path the Node's own SessionStatus reads. The adapter logs only
 // busy and idle, so anything else is noise and leaves the stored status alone.
-function readStatus(raw: Record<string, unknown> | undefined): string | null {
+export function readStatus(raw: Record<string, unknown> | undefined): string | null {
   const status = raw?.status as { type?: string } | undefined
   const type = status?.type
   return type === 'busy' || type === 'idle' ? type : null

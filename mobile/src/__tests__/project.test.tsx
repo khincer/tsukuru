@@ -6,6 +6,7 @@ import Projects from "../app/(app)/index";
 import Project from "../app/(app)/projects/[id]/index";
 import Detail from "../app/(app)/sessions/[id]";
 import RootLayout from "../app/_layout";
+import { askedAt, NOW, promptAt } from "../../test/events";
 import { fakeNode, json, projectOf, sessionOf, statusEvent } from "../../test/fakenode";
 import { mem, pairedSession } from "../../test/memstore";
 import { stubWebSocket } from "../../test/mockws";
@@ -81,26 +82,36 @@ it("opens from the projects list", async () => {
   expect(await screen.findByText("rm -rf docs")).toBeTruthy();
 });
 
-it("shows the header, only this project's approvals, and every provider's sessions", async () => {
+const lanes = () => screen.getAllByTestId("session-lane");
+// an event row from test/events, moved from its fixed clock to this run's
+const frame = (e: { ts: string }) => JSON.stringify({ ...e, ts: new Date(Date.now() - (NOW - Date.parse(e.ts))).toISOString() });
+
+it("shows the header, waiting first with only this project's approvals, then one lane per session", async () => {
   await open();
   expect(await screen.findByText("<b>billing</b>")).toBeTruthy();
   expect(screen.getByText("/w/billing")).toBeTruthy();
   expect(screen.getByText("2 sessions · 1 waiting · 1 working")).toBeTruthy();
   expect(screen.getByText("New session")).toBeTruthy();
+  expect(await screen.findByText("feat/x · 2 ahead of origin/main")).toBeTruthy();
 
-  expect(await screen.findByText("npm run migrate")).toBeTruthy();
+  const waiting = screen.getByLabelText("Waiting for you");
+  expect(await within(waiting).findByText("npm run migrate")).toBeTruthy();
   expect(screen.queryByText("rm -rf docs")).toBeNull(); // another project's approval
 
-  const rows = screen.getAllByTestId("session-row");
+  expect(screen.getByText("When your agents worked, last 2 hours")).toBeTruthy();
+  const rows = lanes();
   expect(rows).toHaveLength(2);
   expect(within(rows[0]!).getByText("root work")).toBeTruthy();
-  expect(within(rows[0]!).getByText("Project folder")).toBeTruthy();
   expect(within(rows[0]!).getByText("Claude")).toBeTruthy();
-  expect(within(rows[0]!).getByText("○ Idle")).toBeTruthy();
+  expect(within(rows[0]!).getByText("◐ Waiting")).toBeTruthy();
+  expect(within(rows[1]!).getByText("api work")).toBeTruthy();
   expect(within(rows[1]!).getByText("api")).toBeTruthy();
   expect(within(rows[1]!).getByText("OpenCode")).toBeTruthy();
-  expect(within(rows[1]!).getByText("● Busy")).toBeTruthy();
+  expect(within(rows[1]!).getByText("● Working")).toBeTruthy();
+  expect(rows[0]!.props.accessibilityRole).toBe("button");
+  expect(within(rows[0]!).getByRole("image").props.accessibilityLabel).toMatch(/^Claude, root work: /);
   expect(screen.queryByText("docs work")).toBeNull();
+  expect(screen.getByText("working")).toBeTruthy(); // the legend
 });
 
 it("answers an approval from the project with its own Idempotency-Key", async () => {
@@ -114,20 +125,74 @@ it("answers an approval from the project with its own Idempotency-Key", async ()
   expect(call.headers["Idempotency-Key"]).toMatch(/^key-\d+$/);
 });
 
-it("a session row opens the session screen", async () => {
-  await open();
-  await fireEvent.press(await screen.findByText("api work"));
+it("with nothing pending the waiting region is one quiet line", async () => {
+  const n = world();
+  n.world.approvals = [];
+  await open(n);
+  expect(await screen.findByText("Nothing is waiting.")).toBeTruthy();
+  expect(screen.queryByLabelText("Waiting for you")).toBeNull();
+  expect(screen.getByText("2 sessions · 1 working")).toBeTruthy(); // a zero count is left out
+  expect(screen.getByText("Nothing waited on you.")).toBeTruthy();
+  expect(screen.queryByText(/(^|\D)0 min/)).toBeNull();
+});
+
+it("a lane filters the chronicle and offers its session; a chronicle row opens the session screen", async () => {
+  const { sockets } = await open();
+  await screen.findAllByTestId("session-lane");
+  await act(async () => sockets[0]!.message(frame(promptAt(5, 30, "build it", "s1"))));
+  await act(async () => sockets[0]!.message(frame(promptAt(6, 20, "test the api", "s2"))));
+  expect(await screen.findAllByTestId("chron-row")).toHaveLength(2);
+
+  await fireEvent.press(lanes()[1]!);
+  expect(lanes()[1]!.props.accessibilityState).toMatchObject({ selected: true });
+  expect(screen.getAllByTestId("chron-row")).toHaveLength(1);
+  expect(screen.getByTestId("chron-text")).toHaveTextContent("You asked “test the api”");
+  expect(screen.getByRole("button", { name: "OpenCode" }).props.accessibilityState).toMatchObject({ selected: true });
+  await fireEvent.press(lanes()[1]!);
+  expect(screen.getAllByTestId("chron-row")).toHaveLength(2);
+
+  await fireEvent.press(lanes()[1]!);
+  await fireEvent.press(screen.getByText("Open the session"));
   expect(await screen.findByText("/w/billing/api")).toBeTruthy();
   expect(screen.getByText("Send")).toBeTruthy();
+});
+
+it("a chronicle row opens its session", async () => {
+  const { sockets } = await open();
+  await screen.findAllByTestId("session-lane");
+  await act(async () => sockets[0]!.message(frame(promptAt(5, 30, "build it", "s1"))));
+  await fireEvent.press(await screen.findByTestId("chron-row"));
+  expect(await screen.findByText("/w/billing")).toBeTruthy();
+  expect(screen.getByText("Send")).toBeTruthy();
+});
+
+it("the lanes sum up the wait in words, never 0 min", async () => {
+  const { sockets } = await open();
+  await screen.findAllByTestId("session-lane");
+  // waiting now, on an ask older than the held log: the "now" line alone, never "nothing waited"
+  expect(screen.getByText("One is waiting now.")).toBeTruthy();
+  expect(screen.queryByText("Nothing waited on you.")).toBeNull();
+  await act(async () => sockets[0]!.message(frame(askedAt(5, 10, "per_1", { command: "npm run migrate" }, "s1"))));
+  expect(await screen.findByText("They waited on you 10 min in total.")).toBeTruthy();
+  expect(screen.getByText("One is waiting now.")).toBeTruthy();
 });
 
 it("follows the stream: a status event changes the working count without a refetch", async () => {
   const { n, sockets } = await open();
   await screen.findByText("2 sessions · 1 waiting · 1 working");
   const before = n.sent("/sessions").length;
-  await act(async () => sockets[0]!.message(statusEvent(2, "s1", "busy")));
-  expect(await screen.findByText("2 sessions · 1 waiting · 2 working")).toBeTruthy();
+  await act(async () => sockets[0]!.message(statusEvent(2, "s2", "idle")));
+  expect(await screen.findByText("2 sessions · 1 waiting")).toBeTruthy();
+  expect(within(lanes()[1]!).getByText("○ Idle")).toBeTruthy();
   expect(n.sent("/sessions")).toHaveLength(before);
+});
+
+it("a busy session with a pending approval is waiting, not also working", async () => {
+  const { sockets } = await open();
+  await screen.findByText("2 sessions · 1 waiting · 1 working");
+  await act(async () => sockets[0]!.message(statusEvent(2, "s1", "busy")));
+  expect(await screen.findByText("2 sessions · 1 waiting · 1 working")).toBeTruthy();
+  expect(within(lanes()[0]!).queryByText("● Working")).toBeNull();
 });
 
 it("summarises the repository compactly, as text", async () => {
@@ -169,5 +234,7 @@ it("a project with no sessions says so", async () => {
   n.world.sessions = [];
   n.world.approvals = [];
   await open(n);
-  expect(await screen.findByText("No sessions in this project yet.")).toBeTruthy();
+  expect(await screen.findByText("The project is quiet.")).toBeTruthy();
+  expect(screen.getByText("No agent has worked in this folder yet.")).toBeTruthy();
+  expect(screen.getByText("Nothing is waiting.")).toBeTruthy();
 });
