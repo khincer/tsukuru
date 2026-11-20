@@ -162,12 +162,41 @@ it('a project’s track is the union of its sessions, and the lanes sum up the w
   const alpha = laneOf('Alpha')
   const work = alpha.querySelectorAll('.lane-work')
   expect(work).toHaveLength(1)
-  expect((work[0] as HTMLElement).style.left).toBe('50%')
+  expect((work[0] as HTMLElement).style.right).toBe('0%')
   expect((work[0] as HTMLElement).style.width).toBe('50%')
-  expect(within(alpha).getByRole('img')).toHaveAccessibleName('Alpha: worked 1 h, waited on you 15 min, 0 prompts in the last 2 hours.')
+  expect(within(alpha).getByRole('img')).toHaveAccessibleName('Alpha: worked 1 h, waited on you 15 min in the last 2 hours.')
   const summary = region('Across your projects, last 2 hours')
   expect(within(summary).getByText('Agents waited on you 25 min in 2 projects.')).toBeInTheDocument()
   expect(within(summary).getByText('One is waiting now, in Alpha.')).toHaveClass('lanes-now')
+})
+
+it('with no wait anywhere the home says nothing waited, and a short wait counts only its own project', () => {
+  const { unmount } = show([project('a'), project('b')], [one({ id: 's1', project: 'a' })], {
+    events: [statusAt(1, 30, 'busy', 's1'), statusAt(2, 10, 'idle', 's1')],
+  })
+  expect(within(region('Across your projects, last 2 hours')).getByText('Nothing waited on you.')).toBeInTheDocument()
+  expect(screen.queryByText(/(^|\D)0 (min|projects)/)).toBeNull()
+  unmount()
+  show([project('a', 'Alpha'), project('b')], [one({ id: 's1', project: 'a' }), one({ id: 's2', project: 'b' })], {
+    approvals: [approval('s1', 'w', 'a')],
+    events: [askedAt(1, 0.2, 'w', {}, 's1')],
+  })
+  expect(screen.getByText('Agents waited on you under a minute in 1 project.')).toBeInTheDocument()
+})
+
+it('a busy session with a pending approval is waiting, not working', () => {
+  show(
+    [project('a', 'Alpha')],
+    [one({ id: 's1', project: 'a', title: 'asks' }), one({ id: 's2', project: 'a', title: 'runs' })],
+    { busy: ['s1', 's2'], approvals: [approval('s1', 'w', 'a')], events: [statusAt(1, 0.2, 'busy', 's2')] },
+  )
+  expect(document.querySelector('.home .project-summary')).toHaveTextContent('1 project · ◐ 1 waiting on you · ● 1 working')
+  const lane = laneOf('Alpha')
+  expect(within(lane).getByText('◐ 1 waiting')).toBeInTheDocument()
+  expect(within(lane).getByText('● 1 working')).toBeInTheDocument()
+  const rows = within(region('Working now')).getAllByRole('link')
+  expect(rows.map((r) => r.getAttribute('href'))).toEqual(['#/sessions/s2'])
+  expect(within(rows[0]!).getByText('● under a minute')).toBeInTheDocument()
 })
 
 it('the chronicle tells every registered project’s sessions, with the project as a link, and filters by project', async () => {

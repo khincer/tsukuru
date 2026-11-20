@@ -992,9 +992,9 @@ it('a busy session shows the working glyph and the count from the snapshot', asy
   onProject()
   render(<App />)
 
-  // waiting outranks working on the lane; the header still counts both, from the snapshot
+  // a busy session with a pending approval is waiting, not working: the header counts it once
   expect(await screen.findByText('◐ Waiting', { selector: '.lane-state' })).toBeInTheDocument()
-  expect(screen.getByText('1 session · 1 waiting · 1 working')).toBeInTheDocument()
+  expect(screen.getByText('1 session · 1 waiting · 0 working')).toBeInTheDocument()
   const waiting = screen.getByRole('region', { name: 'Waiting for you' })
   expect(within(waiting).getAllByRole('button', { name: 'Approve' })).toHaveLength(2)
 })

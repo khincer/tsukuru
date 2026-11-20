@@ -140,8 +140,11 @@ const pct = (n: number): number => Math.round(n * 1000) / 1000
 /** Where a time sits on the track, as a percentage from its left edge. */
 export const at = (time: number, now: number): number => pct(((time - (now - WINDOW)) / WINDOW) * 100)
 
-export const place = (span: Span, now: number): { left: number; width: number } => ({
+// A bar is drawn from its right edge: the CSS minimum width of a short bar then grows back in time,
+// so a wait asked seconds ago is visible and never crosses the now line.
+export const place = (span: Span, now: number): { left: number; right: number; width: number } => ({
   left: at(span.start, now),
+  right: pct(((now - span.end) / WINDOW) * 100),
   width: pct(((span.end - span.start) / WINDOW) * 100),
 })
 
@@ -160,6 +163,7 @@ export function hourMarks(now: number): number[] {
 }
 
 export function duration(ms: number): string {
+  if (ms < 60_000) return 'under a minute'
   const m = Math.round(ms / 60_000)
   if (m < 60) return `${m} min`
   const h = Math.floor(m / 60)
@@ -171,8 +175,11 @@ export function laneSentence(name: string, lane: Lane): string {
   if (lane.busy.length === 0 && lane.waiting.length === 0 && lane.prompts.length === 0) {
     return `${name}: nothing in the last 2 hours.`
   }
+  // only what happened: a part that did not is left out rather than read as nothing
+  const parts: string[] = []
+  if (lane.busy.length) parts.push(`worked ${duration(total(merge(lane.busy)))}`)
+  if (lane.waiting.length) parts.push(`waited on you ${duration(total(merge(lane.waiting)))}`)
   const n = lane.prompts.length
-  return `${name}: worked ${duration(total(merge(lane.busy)))}, waited on you ${duration(total(merge(lane.waiting)))}, ${n} ${
-    n === 1 ? 'prompt' : 'prompts'
-  } in the last 2 hours.`
+  if (n) parts.push(`${n} ${n === 1 ? 'prompt' : 'prompts'}`)
+  return `${name}: ${parts.join(', ')} in the last 2 hours.`
 }

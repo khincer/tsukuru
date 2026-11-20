@@ -103,3 +103,14 @@ it('bento: a cell is quiet — border and surface, no shadow — and only waitin
   expect(css).not.toMatch(/box-shadow/)
   expect(decl(css, '.cell[data-attention]')).toMatch(/border-color:\s*var\(--accent\)/)
 })
+
+it('lanes: a short wait or run keeps a visible minimum width, grown back from its right edge', () => {
+  expect(decl(css, '.lane-wait')).toMatch(/min-width:\s*4px/)
+  expect(decl(css, '.lane-work')).toMatch(/min-width:\s*3px/)
+})
+
+it('chronicle: the time never wraps, and on a phone it keeps a column wide enough for 00:00 PM', () => {
+  expect(decl(css, '.chron-time')).toMatch(/white-space:\s*nowrap/)
+  const phone = block(css, css.indexOf('@container (max-width: 36rem)'))
+  expect(decl(phone, '.chron-row')).toMatch(/grid-template-columns:\s*max-content minmax\(0, 1fr\)/)
+})

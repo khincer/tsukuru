@@ -27,8 +27,8 @@ export function LaneAxis({ now }: { now: number }) {
 }
 
 // The track is one image to a screen reader, named by the sentence that says what it shows. The
-// computed left and width are the only inline styles in the client: a position on a time axis has no
-// class to come from.
+// computed positions are the only inline styles in the client: a place on a time axis has no class to
+// come from. Bars are anchored at their right edge so the stylesheet's minimum width never passes now.
 export function LaneTrack({ lane, now, name }: { lane: Lane; now: number; name: string }) {
   return (
     <span className="lane-track" role="img" aria-label={laneSentence(name, lane)}>
@@ -37,11 +37,11 @@ export function LaneTrack({ lane, now, name }: { lane: Lane; now: number; name: 
       ))}
       {lane.busy.map((s) => {
         const p = place(s, now)
-        return <span className="lane-work" key={`b${s.start}`} style={{ left: `${p.left}%`, width: `${p.width}%` }} />
+        return <span className="lane-work" key={`b${s.start}`} style={{ right: `${p.right}%`, width: `${p.width}%` }} />
       })}
       {lane.waiting.map((s) => {
         const p = place(s, now)
-        return <span className="lane-wait" key={`w${s.start}`} style={{ left: `${p.left}%`, width: `${p.width}%` }} />
+        return <span className="lane-wait" key={`w${s.start}`} style={{ right: `${p.right}%`, width: `${p.width}%` }} />
       })}
       {lane.prompts.map((t, i) => (
         <span className="lane-tick" key={`p${t}-${i}`} style={{ left: `${at(t, now)}%` }} />

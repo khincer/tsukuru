@@ -5,7 +5,7 @@ import { duration, laneOf, merge, total, unionLanes, type Lane } from '../state/
 import { storyRows, type StoryRow } from './chronicleModel'
 import { PlusIcon, providerLabel } from './icons'
 import { plural, projectViews, type ProjectView, type Status } from './projectModel'
-import { waitingNow, WaitingRail } from './ProjectScreens'
+import { NOTHING_WAITED, waitingNow, WaitingRail } from './ProjectScreens'
 import { Approvals, clock } from './SessionScreen'
 import { Chips, ChronicleList, LaneAxis, LaneLegend, LaneTrack, type Chip } from './Thread'
 
@@ -76,7 +76,8 @@ export function ProjectsHome({
 
   const mine = approvals.filter((a) => a.project !== null && known.has(a.project))
   const waitingSessions = new Set(mine.map((a) => a.session_id))
-  const working = members.filter(isBusy)
+  // a session with a pending approval is waiting on the operator, not working
+  const working = members.filter((s) => isBusy(s) && !pendingOf.has(s.id))
   const lanes = views.map((v) => ({
     view: v,
     lane: unionLanes(v.sessions.flatMap((s) => (sessionLanes.has(s.id) ? [sessionLanes.get(s.id)!] : []))),
@@ -167,7 +168,11 @@ export function ProjectsHome({
           <section className="region lanes" aria-label="Across your projects, last 2 hours">
             <h3 className="region-title">Across your projects, last 2 hours</h3>
             <p className="lanes-summary">
-              <span>{`Agents waited on you ${duration(waited)} in ${plural(waitedIn, 'project', 'projects')}.`}</span>
+              <span>
+                {waited > 0
+                  ? `Agents waited on you ${duration(waited)} in ${plural(waitedIn, 'project', 'projects')}.`
+                  : NOTHING_WAITED}
+              </span>
               {waitingSessions.size === 1 && firstWaiting !== undefined ? (
                 <span className="lanes-now">{`One is waiting now, in ${firstWaiting}.`}</span>
               ) : waitingSessions.size > 0 ? (
@@ -178,7 +183,12 @@ export function ProjectsHome({
             <ul className="lane-list">
               {lanes.map(({ view, lane }) => (
                 <li key={view.project.id}>
-                  <ProjectLane view={view} lane={lane} now={now} />
+                  <ProjectLane
+                    view={view}
+                    lane={lane}
+                    now={now}
+                    working={view.sessions.filter((s) => isBusy(s) && !view.waitingIds.has(s.id)).length}
+                  />
                 </li>
               ))}
             </ul>
@@ -232,11 +242,11 @@ export function ProjectsHome({
   )
 }
 
-function ProjectLane({ view, lane, now }: { view: ProjectView; lane: Lane; now: number }) {
+function ProjectLane({ view, lane, now, working }: { view: ProjectView; lane: Lane; now: number; working: number }) {
   const { project } = view
   const words: Array<{ text: string; live: boolean }> = []
   if (view.waitingIds.size > 0) words.push({ text: `◐ ${view.waitingIds.size} waiting`, live: true })
-  if (view.working > 0) words.push({ text: `● ${view.working} working`, live: true })
+  if (working > 0) words.push({ text: `● ${working} working`, live: true })
   if (words.length === 0) {
     words.push({ text: lane.idleSince === undefined ? '○ idle' : `○ idle since ${clock(new Date(lane.idleSince).toISOString())}`, live: false })
   }

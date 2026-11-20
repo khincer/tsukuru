@@ -1,4 +1,5 @@
 import type { components } from '../api/schema'
+import { duration } from '../state/lanes'
 import { readStatus } from '../state/reducer'
 import { commandTraces, TERMINAL, type Trace } from '../state/trace'
 import { providerLabel } from './icons'
@@ -163,9 +164,9 @@ export function storyRows(
         const value = readStatus(e.payload.raw)
         if (value === 'busy' && !busySince.has(sid)) busySince.set(sid, t)
         if (value === 'idle' && busySince.has(sid)) {
-          const min = Math.round((t - busySince.get(sid)!) / 60_000)
+          const ms = t - busySince.get(sid)!
           busySince.delete(sid)
-          const after = Number.isNaN(min) ? '' : min < 1 ? ' after under a minute' : ` after ${min} min`
+          const after = Number.isNaN(ms) ? '' : ` after ${duration(ms)}`
           rows.push({ ...base, parts: [who(name), { text: ` went idle${after}` }], outcome: { text: '○ Idle' } })
         }
         break

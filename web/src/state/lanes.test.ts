@@ -114,9 +114,11 @@ it('a project lane is the union of its sessions: busy if any is, waits on top, e
   expect(unionLanes([])).toEqual({ busy: [], waiting: [], prompts: [] })
 })
 
-it('place turns a span into left and width percentages of the window', () => {
-  expect(place({ start: NOW - WINDOW / 2, end: NOW - WINDOW / 4 }, NOW)).toEqual({ left: 50, width: 25 })
-  expect(place({ start: NOW - WINDOW, end: NOW }, NOW)).toEqual({ left: 0, width: 100 })
+it('place turns a span into percentages of the window, measured from both edges', () => {
+  // a bar is anchored at its right edge, so a minimum width grows back in time, never past now
+  expect(place({ start: NOW - WINDOW / 2, end: NOW - WINDOW / 4 }, NOW)).toEqual({ left: 50, right: 25, width: 25 })
+  expect(place({ start: NOW - WINDOW, end: NOW }, NOW)).toEqual({ left: 0, right: 0, width: 100 })
+  expect(place({ start: NOW - 20_000, end: NOW }, NOW).right).toBe(0)
 })
 
 it('hour marks are the whole local hours inside the window', () => {
@@ -130,7 +132,8 @@ it('hour marks are the whole local hours inside the window', () => {
 })
 
 it('durations read in minutes, then hours and minutes', () => {
-  expect(duration(0)).toBe('0 min')
+  expect(duration(0)).toBe('under a minute')
+  expect(duration(59_000)).toBe('under a minute')
   expect(duration(12 * 60_000 + 20_000)).toBe('12 min')
   expect(duration(60 * 60_000)).toBe('1 h')
   expect(duration(95 * 60_000)).toBe('1 h 35 min')
@@ -146,4 +149,7 @@ it('a lane says in one sentence what its track shows', () => {
     'Claude, fix login: worked 30 min, waited on you 10 min, 1 prompt in the last 2 hours.',
   )
   expect(laneSentence('Codex', laneOf([], 's1', opts()))).toBe('Codex: nothing in the last 2 hours.')
+  // a part that did not happen is left out, never read as "0 min"; a short one is "under a minute"
+  const short = laneOf([askedAt(1, 0.3, 'q')], 's1', opts({ pending: new Set(['q']) }))
+  expect(laneSentence('Codex', short)).toBe('Codex: waited on you under a minute in the last 2 hours.')
 })

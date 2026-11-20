@@ -263,11 +263,13 @@ it('a lane draws work, waits and prompts in the window, and its track is one ima
   const lane = lanes()[0]!
   const track = within(lane).getByRole('img')
   expect(track).toHaveAccessibleName('Claude, fix login: worked 1 h, waited on you 30 min, 1 prompt in the last 2 hours.')
+  // bars are placed from the right edge (now), so their CSS minimum width never crosses the now line
   const work = lane.querySelector('.lane-work') as HTMLElement
-  expect(work.style.left).toBe('50%')
+  expect(work.style.right).toBe('0%')
   expect(work.style.width).toBe('50%')
+  expect(work.style.left).toBe('')
   const wait = lane.querySelector('.lane-wait') as HTMLElement
-  expect(wait.style.left).toBe('75%')
+  expect(wait.style.right).toBe('0%')
   expect(wait.style.width).toBe('25%')
   expect((lane.querySelector('.lane-tick') as HTMLElement).style.left).toBe('50%')
   expect(lane.querySelector('.lane-now')).not.toBeNull()
@@ -286,6 +288,32 @@ it('the lanes sum up the wait, and say how many wait now', () => {
   unmount()
   show([member(1), member(2)], { approvals: [approval('s1', 'x'), approval('s2', 'y')], events: [] })
   expect(screen.getByText('2 are waiting now.')).toBeInTheDocument()
+})
+
+it('a wait asked seconds ago still shows: it ends at now and the stylesheet gives it a minimum width', () => {
+  stubQueuedFetch()
+  show([member(1)], { approvals: [approval('s1', 'per_new')], events: [askedAt(1, 0.2, 'per_new')] })
+  const wait = lanes()[0]!.querySelector('.lane-wait') as HTMLElement
+  expect(wait).not.toBeNull()
+  expect(wait.style.right).toBe('0%')
+  expect(parseFloat(wait.style.width)).toBeLessThan(1)
+  expect(within(lanes()[0]!).getByRole('img')).toHaveAccessibleName('Fake, work 1: waited on you under a minute in the last 2 hours.')
+  expect(screen.getByText('They waited on you under a minute in total.')).toBeInTheDocument()
+})
+
+it('with no wait at all the lanes say nothing waited, never "0 min"', () => {
+  stubQueuedFetch()
+  show([member(1)], { events: [statusAt(1, 30, 'busy'), statusAt(2, 10, 'idle')] })
+  expect(screen.getByText('Nothing waited on you.')).toBeInTheDocument()
+  expect(screen.queryByText(/(^|\D)0 min/)).toBeNull()
+})
+
+it('a busy session with a pending approval is waiting, not also working', () => {
+  stubQueuedFetch()
+  show([member(1), member(2)], { busy: ['s1', 's2'], approvals: [approval('s1', 'a')] })
+  expect(screen.getByText('2 sessions · 1 waiting · 1 working')).toBeInTheDocument()
+  expect(within(lanes()[0]!).getByText('◐ Waiting')).toBeInTheDocument()
+  expect(within(lanes()[0]!).queryByText('● Working')).toBeNull()
 })
 
 it('a project with no sessions is quiet, in the editorial voice', () => {
@@ -405,7 +433,7 @@ it('the working tree reads through the session at the project folder, sums it up
   expect(files.map((f) => f.querySelector('.tree-name')?.textContent)).toEqual(['a.ts', 'b.ts', 'c.md'])
   expect(files.map((f) => f.querySelector('.tree-dir')?.textContent ?? '')).toEqual(['', 'web', 'docs'])
   expect(files.map((f) => f.querySelector('.tree-code')?.getAttribute('title'))).toEqual(['Modified', 'Modified', 'Untracked'])
-  expect(files.map((f) => f.querySelector('.tree-code')?.textContent)).toEqual(['M', 'M', 'U'])
+  expect(files.map((f) => f.querySelector('.tree-code')?.textContent)).toEqual(['M', 'M', '?'])
   expect(files.map((f) => f.querySelector('.tree-count')?.textContent)).toEqual(['+2 −1', '+1 −2', 'new'])
   expect(within(tree).getByText('Show the diff')).toBeInTheDocument()
   expect(side.filter((c) => c.url.startsWith('/api/v1/git/status')).map((c) => c.url)).toEqual([
@@ -422,6 +450,36 @@ it('the working tree lists eight files, then says how many more', async () => {
   expect(await within(tree).findByText('and 3 more')).toBeInTheDocument()
   expect(within(tree).getAllByRole('listitem')).toHaveLength(8)
   expect(within(tree).getByText('The diff was cut: the line counts are not the whole change.')).toBeInTheDocument()
+})
+
+it('an untracked folder keeps its trailing slash as the name, and the letters follow git', async () => {
+  stubQueuedFetch()
+  const files = [
+    { path: 'node/', status: '??' },
+    { path: 'web/dist/', status: '??' },
+    { path: 'a.ts', status: 'UU' },
+    { path: 'b.ts', status: 'AA' },
+    { path: 'c.ts', status: 'DD' },
+    { path: 'd.ts', status: 'DU' },
+    { path: 'e.ts', status: 'A ' },
+  ]
+  stubSide({ git: [json(200, { ...TREE, files, diff: '' })] })
+  show([member(1)])
+  const tree = cellNamed('Working tree')
+  await within(tree).findByText('node/')
+  const rows = within(tree).getAllByRole('listitem')
+  expect(rows.map((f) => f.querySelector('.tree-name')?.textContent)).toEqual(['node/', 'dist/', 'a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts'])
+  expect(rows.map((f) => f.querySelector('.tree-dir')?.textContent ?? '')).toEqual(['', 'web', '', '', '', '', ''])
+  expect(rows.map((f) => f.querySelector('.tree-code')?.textContent)).toEqual(['?', '?', 'U', 'U', 'U', 'U', 'A'])
+  expect(rows.map((f) => f.querySelector('.tree-code')?.getAttribute('title'))).toEqual([
+    'Untracked',
+    'Untracked',
+    'Conflict',
+    'Conflict',
+    'Conflict',
+    'Conflict',
+    'Added',
+  ])
 })
 
 it('the working tree says when the folder is not a repository, and waits for a session otherwise', async () => {

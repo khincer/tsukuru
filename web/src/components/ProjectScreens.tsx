@@ -84,6 +84,10 @@ function namer(sessions: Session[]): (s: Session) => string {
 
 export const waitingNow = (n: number): string => (n === 1 ? 'One is waiting now.' : `${n} are waiting now.`)
 
+export const NOTHING_WAITED = 'Nothing waited on you.'
+
+const waitedLine = (ms: number): string => (ms > 0 ? `They waited on you ${duration(ms)} in total.` : NOTHING_WAITED)
+
 // design.md 9: the project overview is a thread. The main column holds the lanes (the large region:
 // when each agent worked and when it waited on the operator) and the chronicle told in sentences; the
 // rail holds what waits on the operator, the working tree and the last commit. The DOM order is the
@@ -154,7 +158,8 @@ export function ProjectScreen({
   const orphans = mine.filter((a) => !ids.has(a.session_id)).length
   const waiting = pending.size
   const isBusy = (s: Session) => (status[s.id]?.value ?? s.status) === 'busy'
-  const working = sessions.filter(isBusy).length
+  // a session with a pending approval is waiting on the operator, not working, whatever its status says
+  const working = sessions.filter((s) => isBusy(s) && !pending.has(s.id)).length
   const name = namer(sessions)
 
   const lanes = sessions.map((s) => ({
@@ -225,7 +230,7 @@ export function ProjectScreen({
             ) : (
               <>
                 <p className="lanes-summary">
-                  <span>{`They waited on you ${duration(waited)} in total.`}</span>
+                  <span>{waitedLine(waited)}</span>
                   {waiting > 0 ? <span className="lanes-now">{waitingNow(waiting)}</span> : null}
                 </p>
                 <LaneAxis now={now} />
@@ -511,7 +516,7 @@ function ProjectHeader({
 
 // --- the working tree ----------------------------------------------------------------------------
 
-// The porcelain letter and the word it stands for. Untracked reads as U, as most editors write it.
+// The porcelain letter and the word it stands for, git's own: ? is untracked, U is a conflict.
 const CODE: Record<string, string> = {
   M: 'Modified',
   A: 'Added',
@@ -519,21 +524,29 @@ const CODE: Record<string, string> = {
   R: 'Renamed',
   C: 'Copied',
   T: 'Type changed',
-  U: 'Unmerged',
   '?': 'Untracked',
 }
 
+// The unmerged pairs git status prints during a conflict: a U in either column, or both sides added
+// or both deleted.
+const CONFLICT = /U|^AA$|^DD$/
+
 function codeOf(status: string): { letter: string; title: string } {
-  if (status === '??') return { letter: 'U', title: CODE['?']! }
+  if (status === '??') return { letter: '?', title: CODE['?']! }
+  if (CONFLICT.test(status)) return { letter: 'U', title: 'Conflict' }
   const c = status[0] !== ' ' && status[0] !== undefined ? status[0] : (status[1] ?? '')
   return { letter: c, title: CODE[c] ?? c }
 }
 
-// A rename prints "old -> new": the file is the new one.
+// A rename prints "old -> new": the file is the new one. An untracked folder ends in a slash and is
+// named with it ("node/"), under its parent.
 function splitPath(path: string): { name: string; dir: string } {
   const p = unquotePath(path.includes(' -> ') ? path.slice(path.lastIndexOf(' -> ') + 4) : path)
-  const at = p.lastIndexOf('/')
-  return at === -1 ? { name: p, dir: '' } : { name: p.slice(at + 1), dir: p.slice(0, at) }
+  const folder = p.endsWith('/')
+  const bare = folder ? p.slice(0, -1) : p
+  const at = bare.lastIndexOf('/')
+  const name = (at === -1 ? bare : bare.slice(at + 1)) + (folder ? '/' : '')
+  return { name, dir: at === -1 ? '' : bare.slice(0, at) }
 }
 
 // Five steps of width, set by class: a proportion on a list needs no inline style.
